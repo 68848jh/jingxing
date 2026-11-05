@@ -1,0 +1,159 @@
+/**
+ * 京行地图 - 搜索历史服务
+ *
+ * 本地持久化最近搜索的关键字，供搜索框下拉面板展示。
+ * 与 FavoriteService 同一套 Preferences 模式：初始化失败不抛异常，返回空列表。
+ *
+ * 去重规则：同一个词重复搜索只留一条，并把它提到最前面（时间刷新）。
+ * 大小写和首尾空格不影响判重——"回龙观" 和 " 回龙观 " 是同一条。
+ */
+
+import { preferences } from '@kit.ArkData'
+import { common } from '@kit.AbilityKit'
+import { hilog } from '@kit.PerformanceAnalysisKit'
+
+const DOMAIN: number = 0x0001
+const TAG: string = 'SearchHistoryService'
+
+/** 存储库名称（与收藏分开，互不影响） */
+const STORE_NAME: string = 'jingxing_search_history'
+/** 数据键名 */
+const KEY_ITEMS: string = 'items'
+/** 最多保留多少条：太多下拉面板要滚很久，也没人会翻 */
+const MAX_ITEMS: number = 20
+
+/** 一条搜索历史 */
+export interface SearchHistoryItem {
+  /** 去重后的键（trim + 小写），判重用 */
+  key: string
+  /** 原样保留用户输入的文字，展示用 */
+  text: string
+  /** 最近一次搜索时间戳（毫秒） */
+  searchedAt: number
+}
+
+export class SearchHistoryService {
+  private store: preferences.Preferences | null = null
+  private items: SearchHistoryItem[] = []
+
+  /** 初始化并载入磁盘数据。必须在使用前调用一次。 */
+  async init(context: common.Context): Promise<void> {
+    try {
+      this.store = await preferences.getPreferences(context, STORE_NAME)
+      const raw: string = await this.store.get(KEY_ITEMS, '[]') as string
+      const parsed: SearchHistoryItem[] = JSON.parse(raw) as SearchHistoryItem[]
+      this.items = Array.isArray(parsed) ? this.sanitize(parsed) : []
+    } catch (err) {
+      hilog.error(DOMAIN, TAG, 'Failed to init search history: %{public}s', JSON.stringify(err))
+      this.items = []
+    }
+  }
+
+  /** 全部历史，按最近搜索时间倒序 */
+  list(): SearchHistoryItem[] {
+    return this.items.slice().sort(
+      (a: SearchHistoryItem, b: SearchHistoryItem) => b.searchedAt - a.searchedAt)
+  }
+
+  /** 记录一次搜索。空词直接忽略（清空搜索框不算一次搜索）。 */
+  async record(keyword: string): Promise<void> {
+    const text: string = keyword.trim()
+    if (text.length === 0) {
+      return
+    }
+    const key: string = text.toLowerCase()
+    const rest: SearchHistoryItem[] = this.items.filter(
+      (item: SearchHistoryItem) => item.key !== key)
+    const head: SearchHistoryItem = {
+      key: key,
+      text: text,
+      searchedAt: Date.now()
+    }
+    const next: SearchHistoryItem[] = [head].concat(rest)
+    this.items = next.length > MAX_ITEMS ? next.slice(0, MAX_ITEMS) : next
+    await this.persist()
+  }
+
+  /** 删除单条 */
+  async remove(key: string): Promise<void> {
+    const next: SearchHistoryItem[] = this.items.filter(
+      (item: SearchHistoryItem) => item.key !== key)
+    if (next.length === this.items.length) {
+      return
+    }
+    this.items = next
+    await this.persist()
+  }
+
+  /** 清空全部 */
+  async clear(): Promise<void> {
+    if (this.items.length === 0) {
+      return
+    }
+    this.items = []
+    await this.persist()
+  }
+
+  /**
+   * 按输入给出候选历史。
+   *
+   * 空输入 → 返回空：点搜索框只是想打字，此时弹一屏历史会把地图和键盘之间
+   * 塞满，反而挡住用户想输入的内容。历史只在"开始打字"之后作为补全出现。
+   * 有输入 → 只返回匹配项（前缀命中优先，其次包含）。
+   */
+  suggest(keyword: string): SearchHistoryItem[] {
+    const kw: string = keyword.trim().toLowerCase()
+    if (kw.length === 0) {
+      return []
+    }
+    const all: SearchHistoryItem[] = this.list()
+    const prefix: SearchHistoryItem[] = []
+    const contains: SearchHistoryItem[] = []
+    for (let i = 0; i < all.length; i++) {
+      if (all[i].key.indexOf(kw) === 0) {
+        prefix.push(all[i])
+      } else if (all[i].key.indexOf(kw) >= 0) {
+        contains.push(all[i])
+      }
+    }
+    return prefix.concat(contains)
+  }
+
+  /** 读盘数据可能被改坏（手工改文件、版本升级），逐条校验字段类型 */
+  private sanitize(raw: SearchHistoryItem[]): SearchHistoryItem[] {
+    const out: SearchHistoryItem[] = []
+    for (let i = 0; i < raw.length; i++) {
+      const it: SearchHistoryItem = raw[i]
+      if (it === undefined || it === null) {
+        continue
+      }
+      if (typeof it.text !== 'string' || it.text.trim().length === 0) {
+        continue
+      }
+      out.push({
+        key: typeof it.key === 'string' && it.key.length > 0
+          ? it.key : it.text.trim().toLowerCase(),
+        text: it.text.trim(),
+        searchedAt: typeof it.searchedAt === 'number' && isFinite(it.searchedAt)
+          ? it.searchedAt : 0
+      })
+    }
+    return out.slice(0, MAX_ITEMS)
+  }
+
+  private async persist(): Promise<void> {
+    if (this.store === null) {
+      hilog.error(DOMAIN, TAG, '%{public}s', 'Store not initialized')
+      return
+    }
+    try {
+      await this.store.put(KEY_ITEMS, JSON.stringify(this.items))
+      await this.store.flush()
+    } catch (err) {
+      hilog.error(DOMAIN, TAG, 'Failed to persist search history: %{public}s', JSON.stringify(err))
+    }
+  }
+}
+
+/** 全局单例，供各页面共享同一份历史 */
+export const searchHistoryService: SearchHistoryService = new SearchHistoryService()

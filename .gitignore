@@ -1,0 +1,20 @@
+/node_modules
+/oh_modules
+/local.properties
+/.idea
+**/build
+/.hvigor
+.cxx
+/.clangd
+/.clang-format
+/.clang-tidy
+**/.test
+/.appanalyzer
+entry/nameCache.txt
+# 本地临时产物（截图、layout dump、优化快照、构建报告）
+/.tmp
+/.tmp_shots
+/.cache
+/dfx-reports
+/.backup
+/.kunlunxiaozhi
