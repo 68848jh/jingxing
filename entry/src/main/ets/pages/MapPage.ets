@@ -44,7 +44,12 @@
 
 import { common } from '@kit.AbilityKit'
 import { display } from '@kit.ArkUI'
-import { mapCommon, map, MapComponent, petalMaps } from '@kit.MapKit'
+import {
+  mapCommon,
+  map,
+  MapComponent,
+  petalMaps
+} from '@kit.MapKit'
 import { AsyncCallback, BusinessError } from '@kit.BasicServicesKit'
 import { makeLogger } from '../utils/AppLog'
 import { image } from '@kit.ImageKit'
@@ -53,26 +58,19 @@ import { ToastTip } from '../components/ToastTip'
 import { MarkerInfoCard } from '../components/MarkerInfoCard'
 import { MarkerEditPanel } from '../components/MarkerEditPanel'
 import { SmsParsePanel } from '../components/SmsParsePanel'
-import {
-  RoutePanel,
-  ROUTE_PANEL_MAX_HEIGHT_RATIO
-} from '../components/RoutePanel'
+import { RoutePanel, ROUTE_PANEL_MAX_HEIGHT_RATIO } from '../components/RoutePanel'
 import { NavPanel } from '../components/NavPanel'
 import {
   BEIJING_CENTER,
   BEIJING_ZOOM,
-  MapCommand,
   MapCommandType,
   MapEngine,
-  MapPoiHit,
   MapReadyState,
-  MapViewState,
   zoomLabel
 } from '../map/MapEngine'
 import {
   CAMERA_FILTERS,
   CameraFilterKind,
-  CameraPointStatus,
   cameraFilterLabel,
   CoordSystem,
   GeoPoint,
@@ -83,56 +81,17 @@ import {
   MarkerKind
 } from '../models/MapDataSource'
 import { VerifyStatus } from '../models/RoadModel'
-import {
-  BEIJING_LANDMARKS,
-  LandmarkEntry,
-  SmsViolationParse,
-  extractDirection,
-  landmarkPoint,
-  maskVehicleInfo,
-  parseLocationOnly,
-  parseSharedPointText,
-  parseViolationSms,
-  resolveLandmark
-} from '../models/ViolationSmsParser'
 import { LocateResult, LocateState, LocationService } from '../services/LocationService'
-import {
-  placeSearchService,
-  PlaceHit,
-  PlaceSearchResult,
-  PoiDetailName,
-  ReverseAddressInfo
-} from '../services/PlaceSearchService'
-import { FavoriteType, buildFavoriteId } from '../models/FavoriteModel'
-import { favoriteService } from '../services/FavoriteService'
-import { cameraShotService } from '../services/CameraShotService'
-import { formatDistance, haversineMeters } from '../components/MarkerInfoCard'
 import { SearchHistoryItem, searchHistoryService } from '../services/SearchHistoryService'
 import {
-  dismissSelectedMarkerState,
-  resetPlaceInfoState
-} from './MapSelectionState'
-import {
   fillPlaceInfo as fillPlaceInfoAction,
-  focusSearchResult as focusSearchResultAction,
   placeDisplayTitle as placeDisplayTitleAction,
   resetPlaceInfo as resetPlaceInfoAction,
-  searchPlaceFallback as searchPlaceFallbackAction,
   togglePlaceFavorite as togglePlaceFavoriteAction,
   upgradePoiTitle as upgradePoiTitleAction
 } from './MapPlaceActions'
-import {
-  prepareRoutePlanningState,
-  resetRoutePlanState
-} from './MapRouteState'
-import {
-  prepareNavTrackingState,
-  resetNavTrackingState
-} from './MapNavState'
-import {
-  closeRouteMode,
-  stopNavTracking
-} from './MapNavActions'
+import { prepareRoutePlanningState } from './MapRouteState'
+import { closeRouteMode, stopNavTracking } from './MapNavActions'
 import {
   applyRouteSelection,
   buildRouteCameraPool,
@@ -141,29 +100,39 @@ import {
   describeSelectedRoute,
   pickAvoidBases
 } from './MapRouteActions'
-import {
-  firstCameraAhead,
-  navTickFlow,
-  startNavFlow
-} from './MapNavFlow'
-import {
-  clearEndpointEditorState,
-  hideSearchHistory,
-  resetSearchHistory,
-  setEndpointEditorState,
-  updateSearchHistoryBoard
-} from './MapSearchState'
+import { firstCameraAhead, navTickFlow, startNavFlow } from './MapNavFlow'
+import { updateSearchHistoryBoard } from './MapSearchState'
 import { bindEngineCallbacks } from './MapEngineBindings'
+import { submitViolationSms } from './MapSmsActions'
+import {
+  closeShotViewer,
+  loadCameraShot,
+  openShotViewer,
+  removeCameraShot,
+  uploadCameraShot
+} from './MapShotActions'
+import {
+  changeSearchText,
+  clearSearchHistory,
+  pickSearchHistory,
+  removeSearchHistory,
+  submitSearch
+} from './MapSearchActions'
+import { openMarkerEditor, requestDeleteMarker, saveMarkerEdit } from './MapMarkerActions'
+import {
+  beginEndpointEdit,
+  cancelEndpointEdit,
+  changeEndpointText,
+  confirmEndpoint,
+  useMyLocationAsOrigin
+} from './MapEndpointActions'
 import {
   prepareMapLifecycle,
   reloadMapLifecycle,
   sendMapCommand,
   teardownMapLifecycle
 } from './MapLifecycle'
-import {
-  cameraJsonService,
-  mergedCameraProvider
-} from '../services/CameraJsonService'
+import { cameraJsonService, mergedCameraProvider } from '../services/CameraJsonService'
 import {
   AvoidFailedCluster,
   AvoidPlanOutcome,
@@ -176,12 +145,7 @@ import {
   routeService
 } from '../services/RouteService'
 import { ROLE_ADMIN, ROLE_USER } from '../services/RoleService'
-import {
-  MODE_NORMAL,
-  RouteModeSpec,
-  routeModeSpec
-} from '../services/RoutePlanModeService'
-import { NavProgress, NavService, RouteProjection } from '../services/NavService'
+import { MODE_NORMAL, RouteModeSpec, routeModeSpec } from '../services/RoutePlanModeService'
 import {
   COLOR_ACCENT,
   COLOR_ACCENT_FILL,
@@ -204,32 +168,26 @@ import {
   COLOR_TEXT_SECONDARY,
   SIZE_BUTTON_RADIUS,
   SIZE_CARD_RADIUS,
-  SIZE_MAP_AREA_RADIUS,
   SPACE_PAGE_PADDING,
   TEXT_BODY,
-  TEXT_BRAND_TITLE,
   TEXT_BUTTON,
   TEXT_CAPTION_SMALL,
   TEXT_CHIP_TIGHT,
   TEXT_DOT,
   TEXT_NAV
 } from '../utils/AppTheme'
-
 const log = makeLogger('MapPage')
 
 /** 日志出口，见 utils/AppLog 说明：单参数输出，避免多参 hilog 抛异常被原生层吞掉。 */
 function logi(msg: string): void {
   log.i(msg)
 }
-
 function loge(msg: string): void {
   log.e(msg)
 }
-
 function logw(msg: string): void {
   log.w(msg)
 }
-
 /**
  * 尽力而为地读取错误码。
  * err.code 在部分版本上访问即抛异常，这里吞掉并保证永远返回字符串。
@@ -244,7 +202,6 @@ function safeErrCode(err: BusinessError): string {
     return ''
   }
 }
-
 /** 任意值安全转字符串，永不抛异常 */
 function sv(value: Object): string {
   if (value === undefined) {
@@ -255,7 +212,6 @@ function sv(value: Object): string {
   }
   return String(value)
 }
-
 /** 定位成功后相机拉近到的级别 */
 const LOCATE_ZOOM: number = 16
 
@@ -452,7 +408,8 @@ export struct MapPage {
 
   // 违法短信解析面板
   @State smsPanelVisible: boolean = false
-  private smsMarkerSeq: number = 0
+  /** 供 MapSmsActions 通过 host 接口读写，不能声明为 private */
+  smsMarkerSeq: number = 0
 
   // 管理员角色（"我的"页口令开启后全局生效，控制写操作入口可见性）
   @StorageProp('userRole') userRole: string = ROLE_USER
@@ -499,8 +456,9 @@ export struct MapPage {
   @State routeResultOk: boolean = false
   /** 本次规划的终点（开始导航时用它拉起花瓣地图） */
   routeTarget: MapMarkerData | null = null
-  /** 手改终点生成的虚拟标记序号：id 必须每次唯一，同名地点连改两次不能撞 */
-  private endpointSeq: number = 0
+  /** 手改终点生成的虚拟标记序号：id 必须每次唯一，同名地点连改两次不能撞。
+   *  供 MapEndpointActions 通过 host 接口读写，不能声明为 private */
+  endpointSeq: number = 0
   /** 摄像头数据集对齐到底图坐标系后的比对池（一次规划内复用，切换方案不重算） */
   routeCameraPool: Array<CameraCandidate> = []
   /** 规避失败时仍无法避开的在拍点位簇（地图红圈标出失败位置；空 = 无失败标记） */
@@ -629,33 +587,8 @@ export struct MapPage {
   }
 
   /**
-   * 加载某摄像头点位的实景缩略图。
-   * 加载完成时用户可能已经切到别的点位，所以回来要校验 id 仍然是当前选中的那个。
-   */
-  private loadCameraShot(markerId: string): void {
-    cameraShotService.loadThumbnail(markerId)
-      .then((pixel: image.PixelMap | undefined): void => {
-        if (this.selectedMarker !== null && this.selectedMarker.id === markerId) {
-          this.selectedMarkerShotPixel = pixel
-          this.selectedMarkerShotVersion = this.selectedMarkerShotVersion + 1
-        } else if (pixel !== undefined) {
-          // 用户已切走：这份 PixelMap 没人用了，立即释放，避免连续点多个点位攒内存
-          pixel.release()
-        }
-      })
-      .catch((err: Object): void => {
-        loge('load camera shot threw: ' + sv(err))
-      })
-  }
-
-  /**
-   * 用地点详情把底图 POI 卡标题升级成正式名称。
-   *
-   * 底图 poiClick 只给标注短名（地铁站是"西单"，不带"地铁站"后缀）；
-   * 花瓣地图展示的全称是拿 POI ID 查地点详情（site.searchById）得到的。
-   * 这里补齐同一环：详情返回且用户仍停在同一张卡时整体换掉 selectedMarker——
+   * 用地点详情把底图 POI 卡标题升级成正式名称（实现见 MapPlaceActions）。
    * MarkerInfoCard 的 data 是 @Prop 深拷贝，只改属性不会同步，必须换对象。
-   * 查不到/超时保持短名；markerId 不变，收藏仍按原 POI ID 记。
    */
   upgradePoiTitle(markerId: string, poiId: string, shortName: string): void {
     upgradePoiTitleAction(this, markerId, poiId, shortName)
@@ -671,114 +604,38 @@ export struct MapPage {
 
   /**
    * 补齐底图要素卡片的附加信息：距离（本地算，同步）、收藏态（本地读，同步）、
-   * 地址段（网络反查，异步）。
-   *
-   * 距离与收藏态先落，用户立刻能看全；地址要等一次网络往返，晚到就晚显示，
-   * 不阻塞卡片弹出。三者的写入都带 markerId 校验——快速连点两个 POI 时，
-   * 前一个的异步结果很可能后到，直接写会串到后一个卡片上。
+   * 地址段（网络反查，异步）。三者写入都带 markerId 校验——
+   * 快速连点两个 POI 时前一个的异步结果可能后到，直接写会串到后一个卡片上。
    */
   fillPlaceInfo(markerId: string, point: GeoPoint, title: string): void {
     fillPlaceInfoAction(this, markerId, point, title)
   }
 
-  /**
-   * 收藏 / 取消收藏当前底图要素。
-   *
-   * 收藏名用卡片的展示标题（cardTitle 已经把 SDK 内部代号换成「地图地点」），
-   * 副标题优先用地址，没有地址就退回坐标——保证收藏列表里每一项都能认出来。
-   */
+  /** 收藏 / 取消收藏当前底图要素 */
   private async togglePlaceFavorite(): Promise<void> {
     await togglePlaceFavoriteAction(this)
   }
 
-  /**
-   * 给当前摄像头点位上传/更新实景图。
-   *
-   * 流程：拉起系统相册 → 拿到临时 uri → 拷进沙箱（按点位 id 命名）→ 刷新状态。
-   * 用户取消选图时 pickImage 返回空串，静默返回，不提示（取消不是错误）。
-   */
-  /**
-   * 打开全屏实景图。
-   *
-   * 先置可见再解码：全屏层立刻出现（带"加载中"占位），解码几十毫秒后才出图，
-   * 比"等图好了再弹层"感觉更快，也不会让用户以为点击没生效。
-   */
+  // --- 摄像头实景图（实现见 MapShotActions） ---
+
+  private loadCameraShot(markerId: string): void {
+    loadCameraShot(this, markerId)
+  }
+
   private openShotViewer(): void {
-    const marker: MapMarkerData | null = this.selectedMarker
-    if (marker === null) {
-      return
-    }
-    this.shotViewerTitle = marker.title
-    this.shotViewerPixel = undefined
-    this.shotViewerVisible = true
-    const id: string = marker.id
-    cameraShotService.loadPreview(id)
-      .then((pixel: image.PixelMap | undefined): void => {
-        if (!this.shotViewerVisible) {
-          // 用户已关掉：这份图没人用了，立即释放
-          if (pixel !== undefined) {
-            pixel.release()
-          }
-          return
-        }
-        this.shotViewerPixel = pixel
-      })
-      .catch((err: Object): void => {
-        loge('open shot viewer threw: ' + sv(err))
-      })
+    openShotViewer(this)
   }
 
-  /** 关闭全屏实景图，顺手释放 PixelMap（大图不释放会一直占着内存） */
   private closeShotViewer(): void {
-    this.shotViewerVisible = false
-    const pixel: image.PixelMap | undefined = this.shotViewerPixel
-    this.shotViewerPixel = undefined
-    if (pixel !== undefined) {
-      try {
-        pixel.release()
-      } catch (err) {
-        loge('release preview pixel failed: ' + sv(err))
-      }
-    }
+    closeShotViewer(this)
   }
 
-  private async uploadCameraShot(): Promise<void> {
-    const marker: MapMarkerData | null = this.selectedMarker
-    if (marker === null) {
-      return
-    }
-    const srcUri: string = await cameraShotService.pickImage()
-    if (srcUri === '') {
-      return
-    }
-    const context: common.Context = this.getUIContext().getHostContext() as common.Context
-    const ok: boolean = await cameraShotService.saveShot(context, marker.id, srcUri)
-    if (!ok) {
-      this.showToast('图片保存失败，请重试', true)
-      return
-    }
-    // 先清掉旧图，让卡片立刻回到"无图"（否则换图时新旧图会短暂并存）
-    this.selectedMarkerShotPixel = undefined
-    this.selectedMarkerShotVersion = this.selectedMarkerShotVersion + 1
-    // 再解码新图。文件已经换过，必须重新解，Image 拿的是 PixelMap 引用不是路径
-    this.loadCameraShot(marker.id)
-    this.showToast('实景图已保存', false)
+  private uploadCameraShot(): Promise<void> {
+    return uploadCameraShot(this)
   }
 
-  /** 删除当前摄像头点位的实景图 */
-  private async removeCameraShot(): Promise<void> {
-    const marker: MapMarkerData | null = this.selectedMarker
-    if (marker === null) {
-      return
-    }
-    const ok: boolean = await cameraShotService.removeShot(marker.id)
-    if (ok) {
-      this.selectedMarkerShotPixel = undefined
-      this.selectedMarkerShotVersion = this.selectedMarkerShotVersion + 1
-      this.showToast('实景图已删除', false)
-    } else {
-      this.showToast('删除失败，请重试', true)
-    }
+  private removeCameraShot(): Promise<void> {
+    return removeCameraShot(this)
   }
 
   /**
@@ -981,294 +838,37 @@ export struct MapPage {
    * 刷新搜索历史候选。
    * 输入为空 → 空列表（不弹历史）；有输入 → 匹配项（前缀优先）。
    * 由输入变化与增删历史时调用。
+   * 供 MapEndpointActions 等拆分模块通过 host 接口调用，不能声明为 private。
    */
-  private refreshSearchHistory(): void {
+  refreshSearchHistory(): void {
     updateSearchHistoryBoard(this, searchHistoryService.suggest(this.searchText))
   }
 
-  /**
-   * 输入变化：历史候选跟着变（父页面不需要感知输入内容，只用来过滤历史）。
-   *
-   * 面板只在这个函数里"显式打开"：清空输入时明确关掉，而不是留着一个空面板。
-   * 聚焦搜索框本身不弹历史（见 SearchBar.onFocus），避免一进搜索就糊一屏历史。
-   */
+  // --- 搜索框输入与历史（实现见 MapSearchActions） ---
+
   private onSearchTextChange(value: string): void {
-    const items: SearchHistoryItem[] = searchHistoryService.suggest(value)
-    updateSearchHistoryBoard(this, items)
+    changeSearchText(this, value)
   }
 
-  /** 点选一条历史：立即按该词搜索 */
   private onPickSearchHistory(item: SearchHistoryItem): void {
-    hideSearchHistory(this)
-    this.onSearchSubmit(item.text)
+    pickSearchHistory(this, item)
   }
 
-  /** 删除单条历史 */
   private onRemoveSearchHistory(key: string): void {
-    searchHistoryService.remove(key).then((): void => {
-      this.refreshSearchHistory()
-    }).catch((err: Object): void => {
-      loge('remove search history failed: ' + sv(err))
-    })
+    removeSearchHistory(this, key)
   }
 
-  /** 清空全部历史 */
   private onClearSearchHistory(): void {
-    searchHistoryService.clear().then((): void => {
-      resetSearchHistory(this)
-    }).catch((err: Object): void => {
-      loge('clear search history failed: ' + sv(err))
-    })
+    clearSearchHistory(this)
   }
 
-  /**
-   * 搜索提交：三级查找。
-   * 1) 内置点位数据集（监控/检查站）→ 弹信息卡并移动相机；
-   * 2) 内置地标库 → 移动相机；
-   * 3) Map Kit 地点检索（site.searchByText）兜底 → 支持任意地点输入，
-   *    这是地图应用的默认搜索能力，不再局限于内置数据；
-   * 未命中如实提示。空关键字视为清空：收起信息卡，不提示。
-   */
   private onSearchSubmit(keyword: string): void {
-    const kw: string = keyword.trim()
-    if (kw.length === 0) {
-      this.selectedMarker = null
-      return
-    }
-    // 有实际搜索动作才记历史：空词、纯空格不算（清空搜索框不该污染历史）
-    this.searchHistoryVisible = false
-    searchHistoryService.record(kw).then((): void => {
-      this.refreshSearchHistory()
-    }).catch((err: Object): void => {
-      loge('record search history failed: ' + sv(err))
-    })
-    if (!this.engine.isReady()) {
-      this.showToast('地图尚未就绪，暂时无法搜索', true)
-      return
-    }
-    this.markerProvider.fetchMarkers(null, BEIJING_ZOOM)
-      .then((result: MarkerFetchResult): void => {
-        if (result.available) {
-          for (let i = 0; i < result.markers.length; i++) {
-            const m: MapMarkerData = result.markers[i]
-            if (m.title.indexOf(kw) >= 0 || m.subtitle.indexOf(kw) >= 0) {
-              this.selectMarker(m, false)
-              this.showToast('已定位点位：' + m.title, false)
-              this.focusSearchResult(m.position, 14)
-              return
-            }
-          }
-        }
-        const lm: LandmarkEntry | null = this.searchLandmarkByKeyword(kw)
-        if (lm !== null) {
-          this.selectMarker(this.buildLandmarkSearchResult(lm), true)
-          this.showToast('已定位地标：' + lm.name, false)
-          this.focusSearchResult(landmarkPoint(lm, ''), 13)
-          return
-        }
-        // 内置数据未命中：Map Kit 地点检索兜底（任意地点）
-        this.searchPlaceFallback(kw).catch((err: BusinessError): void => {
-          loge('place search unexpected: ' + sv(err))
-          this.showToast('搜索失败，请重试', true)
-        })
-      })
-      .catch((err: BusinessError): void => {
-        loge('search fetch unexpected: ' + sv(err))
-        this.showToast('搜索失败，请重试', true)
-      })
+    submitSearch(this, keyword)
   }
 
-  /**
-   * 地点检索兜底：调用 Map Kit 地点检索查找任意地点。
-   * 服务级失败（网络/鉴权）与"没有命中"分开如实提示。
-   */
-  private async searchPlaceFallback(kw: string): Promise<void> {
-    await searchPlaceFallbackAction(this, kw)
-  }
-
-  /** 构造地点检索结果的信息卡数据（仅用于展示，不上图、不入点位表） */
-  private buildPlaceSearchResult(hit: PlaceHit): MapMarkerData {
-    return {
-      id: 'poi-' + hit.name,
-      title: hit.name,
-      subtitle: '地点检索 · ' + (hit.address !== '' ? hit.address : '搜索结果'),
-      position: { latitude: hit.latitude, longitude: hit.longitude, coord: CoordSystem.GCJ02 },
-      kind: MarkerKind.CUSTOM,
-      verifyStatus: VerifyStatus.VERIFIED,
-      description: hit.address !== '' ? hit.address : 'Map Kit 地点检索结果',
-      sourceLabel: 'Map Kit 地点检索',
-      updatedAt: 0
-    }
-  }
-
-  /**
-   * 搜索结果聚焦：高亮靶心标记 + 相机移动。
-   * 数据点都画着同款小圆点，光跳转认不出目标；
-   * 这里在结果位置叠一个醒目的 24vp 靶心点帮助定位。
-   */
-  private focusSearchResult(point: GeoPoint, zoom: number): void {
-    focusSearchResultAction(this, point, zoom)
-  }
-
-  /** 构造地标搜索结果的信息卡数据（仅用于展示，不上图、不入点位表） */
-  private buildLandmarkSearchResult(lm: LandmarkEntry): MapMarkerData {
-    return {
-      id: 'search-' + lm.name,
-      title: lm.name,
-      subtitle: '搜索结果 · ' + lm.district + (lm.withinSixRing ? ' · 六环内' : ' · 六环外'),
-      position: landmarkPoint(lm, ''),
-      kind: MarkerKind.CUSTOM,
-      verifyStatus: VerifyStatus.PENDING,
-      description: '内置地标库整理位置（近似坐标），非精确定位' +
-        (lm.captureDirection !== undefined && lm.captureDirection !== ''
-          ? '；抓拍方向：' + lm.captureDirection : ''),
-      sourceLabel: '内置地标库',
-      updatedAt: Date.now()
-    }
-  }
-
-  /** 在内置地标库中按关键字匹配（双向子串，长名优先） */
-  private searchLandmarkByKeyword(kw: string): LandmarkEntry | null {
-    let best: LandmarkEntry | null = null
-    for (let i = 0; i < BEIJING_LANDMARKS.length; i++) {
-      const lm: LandmarkEntry = BEIJING_LANDMARKS[i]
-      if (kw.indexOf(lm.name) >= 0 || lm.name.indexOf(kw) >= 0) {
-        if (best === null || lm.name.length > best.name.length) {
-          best = lm
-        }
-      }
-    }
-    return best
-  }
-
-  /**
-   * 解析违法告知短信、分享点位文本或裸路段文本，在地图标注违法地点：
-   * 1. 先按完整短信解析（"…在<路段>，被…记录了『<违法行为>』…"）；
-   * 2. 识别不出时按分享点位文本解析
-   *    （如"回龙观西大街风雅园三区口 东向西---更新时间：2022/1/19 0:16:19"）；
-   * 3. 再识别不出时把整段输入当作告知路段兜底（如"房山区六环路阎村桥北"）；
-   * 4. 定位：内置地标库优先（直接锚定地标近似坐标），
-   *    未命中时调用 Map Kit 地点检索兜底，并尽量向道路就近贴合
-   *    （摄像头在道路上，路侧 POI 锚点贴合到其门前道路范围内）。
-   *
-   * 【能力边界】两种定位都是近似定位，不是精确定位；
-   * 点位如实标记"待核实"，来源注明定位方式。
-   * 地标库与地点检索均未命中时如实提示，绝不编坐标。
-   */
+  /** 解析短信/分享文本/裸路段并在地图标注（实现见 MapSmsActions） */
   private onSmsSubmit(raw: string): void {
-    this.smsPanelVisible = false
-    if (raw.trim().length === 0) {
-      this.showToast('请先粘贴短信内容或输入路段', true)
-      return
-    }
-    if (!this.engine.isReady()) {
-      this.showToast('地图尚未就绪，暂时无法标注', true)
-      return
-    }
-
-    let parse: SmsViolationParse | null = parseViolationSms(raw)
-    const isFullSms: boolean = parse !== null
-    if (parse === null) {
-      parse = parseSharedPointText(raw)
-    }
-    if (parse === null) {
-      parse = parseLocationOnly(raw)
-      if (parse === null) {
-        this.showToast('未识别出告知路段，请粘贴短信或输入如"房山区六环路阎村桥北"', true)
-        return
-      }
-    }
-    const landmark: LandmarkEntry | null = resolveLandmark(parse.locationText, parse.district)
-    if (landmark !== null) {
-      this.annotateSmsByLandmark(parse, landmark, isFullSms)
-      return
-    }
-    // 内置地标库未命中：Map Kit 地点检索兜底（任意路段文本）
-    this.annotateSmsByPlaceSearch(parse, isFullSms).catch((err: BusinessError): void => {
-      loge('sms place search unexpected: ' + sv(err))
-      this.showToast('标注失败，请重试', true)
-    })
-  }
-
-  /** 地标库命中路径：直接锚定地标近似坐标标注（摄像头在道路上，不再人为偏移） */
-  private annotateSmsByLandmark(parse: SmsViolationParse, landmark: LandmarkEntry, isFullSms: boolean): void {
-    const direction: string = extractDirection(parse.locationText, landmark.name)
-    const point: GeoPoint = landmarkPoint(landmark, direction)
-    const now: number = Date.now()
-    this.smsMarkerSeq += 1
-    const data: MapMarkerData = {
-      id: 'sms-' + this.smsMarkerSeq,
-      title: parse.locationText,
-      subtitle: isFullSms
-        ? ('违法记录' + (parse.timeText !== '' ? ' · ' + parse.timeText : ''))
-        : '违法地点标注',
-      position: point,
-      kind: MarkerKind.CUSTOM,
-      verifyStatus: VerifyStatus.PENDING,
-      description: this.buildSmsDescription(parse, landmark, isFullSms, now, false),
-      sourceLabel: isFullSms ? '交警短信解析（近似定位）' : '路段解析（近似定位）',
-      updatedAt: now
-    }
-    this.placeSmsMarker(data, point)
-  }
-
-  /** 地点检索兜底路径：按路段文本调用 Map Kit 地点检索（道路优先贴合）后标注 */
-  private async annotateSmsByPlaceSearch(parse: SmsViolationParse, isFullSms: boolean): Promise<void> {
-    const context: common.Context = this.getUIContext().getHostContext() as common.Context
-    const bias: mapCommon.LatLng = {
-      latitude: this.currentCenter.latitude,
-      longitude: this.currentCenter.longitude
-    }
-    const outcome: PlaceSearchResult =
-      await placeSearchService.searchRoadOriented(context, parse.locationText, bias)
-    if (!outcome.serviceOk) {
-      this.showToast(outcome.message, true)
-      return
-    }
-    const hit: PlaceHit | null = outcome.place
-    if (hit === null) {
-      this.showToast('已识别路段"' + parse.locationText + '"，但内置地标库与地点检索均未命中', true)
-      return
-    }
-    const point: GeoPoint = {
-      latitude: hit.latitude,
-      longitude: hit.longitude,
-      coord: CoordSystem.GCJ02
-    }
-    const now: number = Date.now()
-    this.smsMarkerSeq += 1
-    const data: MapMarkerData = {
-      id: 'sms-' + this.smsMarkerSeq,
-      title: parse.locationText,
-      subtitle: isFullSms
-        ? ('违法记录' + (parse.timeText !== '' ? ' · ' + parse.timeText : ''))
-        : '违法地点标注',
-      position: point,
-      kind: MarkerKind.CUSTOM,
-      verifyStatus: VerifyStatus.PENDING,
-      description: this.buildSmsDescription(parse, null, isFullSms, now, outcome.snappedToRoad === true),
-      sourceLabel: (isFullSms ? '交警短信解析' : '路段解析') + ' · 地点检索（近似定位）',
-      updatedAt: now
-    }
-    this.placeSmsMarker(data, point)
-  }
-
-  /** 把短信/路段标注点上图：信息卡选中 + 相机移动，结果如实提示 */
-  private placeSmsMarker(data: MapMarkerData, point: GeoPoint): void {
-    this.engine.addMarkerData(data).then((ok: boolean): void => {
-      if (ok) {
-        this.selectMarker(data, false)
-        this.showToast('已在近似位置标注违法记录点', false)
-        this.engine.moveCameraTo(point, 14).catch((err: BusinessError): void => {
-          loge('moveCameraTo unexpected: ' + sv(err))
-        })
-      } else {
-        this.showToast('标注失败，请重试', true)
-      }
-    }).catch((err: BusinessError): void => {
-      loge('addMarker unexpected: ' + sv(err))
-      this.showToast('标注失败，请重试', true)
-    })
+    submitViolationSms(this, raw)
   }
 
   /** 当前是否管理员（决定加标记/解析/编辑/删除入口是否渲染） */
@@ -1324,136 +924,26 @@ export struct MapPage {
   // 应用内路线规划（navi 驾车规划 + 途经拍摄点比对）
   // ==============================
 
-  /**
-   * 起终点就地编辑。
-   *
-   * 设计取舍：只改一端就重规划一次，不做"两端都填完再规划"。
-   * 理由是这个面板本质是查询结果页——用户改起点是想看"从这里走会不会被拍"，
-   * 立刻重规划能马上看到红圈变化；攒着改完再点确定反而多一步。
-   *
-   * 坐标口径：地点检索返回的就是底图坐标系（GCJ02），直接拿来当起终点，
-   * 不再走 alignPointToMap（那是数据集的 WGS84 点位才需要的）。
-   */
+  // --- 起终点就地编辑（实现见 MapEndpointActions） ---
+
   private onEditEndpoint(which: string): void {
-    let text: string = which === 'origin' ? this.routeOriginLabel : this.routeDestinationName
-    // 起点标签是"当前位置"这类描述而不是地名，直接带进输入框会让用户以为要删
-    if (which === 'origin' && (this.routeOriginLabel === '当前位置'
-      || this.routeOriginLabel.indexOf('未能获取定位') >= 0)) {
-      text = ''
-    }
-    setEndpointEditorState(this, which, text,
-      searchHistoryService.suggest(text).map((item: SearchHistoryItem): string => item.text))
+    beginEndpointEdit(this, which)
   }
 
   private onEditTextChange(text: string): void {
-    this.editingText = text
-    this.editSuggestions = searchHistoryService.suggest(text)
-      .map((item: SearchHistoryItem): string => item.text)
+    changeEndpointText(this, text)
   }
 
   private onCancelEdit(): void {
-    clearEndpointEditorState(this)
+    cancelEndpointEdit(this)
   }
 
-  /** 「使用我的位置」：清掉手改起点，退回定位默认值 */
   private onUseMyLocation(): void {
-    this.routeOriginOverride = null
-    this.routeOriginLabel = ''
-    this.onCancelEdit()
-    if (this.routeTarget !== null) {
-      this.planRouteForSelected(this.routeTarget, true)
-        .catch((err: Object): void => {
-          loge('replan by use-my-location failed: ' + sv(err))
-        })
-    }
+    useMyLocationAsOrigin(this)
   }
 
-  /**
-   * 确认某一端的新值并重规划。
-   * 解析失败（地点检索没命中 / 服务不可用）时保留编辑态，让用户直接改，
-   * 不静默退出编辑——那样用户会以为改成功了。
-   */
-  private async onConfirmEndpoint(which: string, text: string): Promise<void> {
-    const kw: string = text.trim()
-    if (kw === '') {
-      if (which === 'origin') {
-        this.onUseMyLocation()
-      } else {
-        this.showToast('终点不能为空', true)
-      }
-      return
-    }
-    if (this.routeTarget === null) {
-      return
-    }
-    // 这里不能拿 routeLoading 当锁：规划请求一发起就是 true，而规避重规划要跑好几秒，
-    // 用户改完起点想马上再改终点时会被静默吞掉。真正要防的是"两端同时提交"，
-    // 用 editingEnd 已清空来判定即可（提交瞬间就清了）。
-    const ctx: common.Context = this.getUIContext().getHostContext() as common.Context
-    const bias: mapCommon.LatLng = {
-      latitude: this.currentCenter.latitude,
-      longitude: this.currentCenter.longitude
-    }
-    let hit: PlaceHit | null = null
-    try {
-      const outcome: PlaceSearchResult = await placeSearchService.searchPlace(ctx, kw, bias)
-      if (!outcome.serviceOk) {
-        this.showToast(outcome.message, true)
-        return
-      }
-      hit = outcome.place
-    } catch (err) {
-      loge('confirm endpoint search failed: ' + sv(err))
-      this.showToast('地点检索失败，请重试', true)
-      return
-    }
-    if (hit === null) {
-      this.showToast('未找到"' + kw + '"，换个说法试试', true)
-      return
-    }
-    // 检索期间用户可能已关掉面板或换了终点：此时这次结果已经过期，不能拿它去覆盖现状
-    if (!this.routePanelVisible || this.routeTarget === null) {
-      return
-    }
-    const point: mapCommon.LatLng = { latitude: hit.latitude, longitude: hit.longitude }
-    clearEndpointEditorState(this)
-    // 起终点写进搜索历史：这两处是用户真正想导航去的地方，比纯搜索更值得复用
-    searchHistoryService.record(kw).then((): void => {
-      this.refreshSearchHistory()
-    }).catch((err: Object): void => {
-      loge('record endpoint history failed: ' + sv(err))
-    })
-
-    if (which === 'origin') {
-      // 先记下起点再取终点：planRouteForSelected 内部会改 routeTarget，
-      // 取值必须发生在调用之前，否则拿到的是被覆盖后的新终点。
-      const target: MapMarkerData = this.routeTarget
-      this.routeOriginOverride = point
-      this.routeOriginLabel = hit.name
-      this.planRouteForSelected(target, true)
-        .catch((err: Object): void => {
-          loge('replan by origin failed: ' + sv(err))
-        })
-      return
-    }
-    // 改终点：把点位换成一个虚拟标记，复用原有规划入口（终点对齐/信息卡都走同一条路）。
-    // id 必须每次唯一（不能用地点名拼），否则连续两次设成同名地点会撞同一个 id。
-    this.endpointSeq++
-    const newTarget: MapMarkerData = {
-      id: 'route-dest-' + this.endpointSeq,
-      title: hit.name,
-      subtitle: '路线终点 · ' + (hit.address !== '' ? hit.address : '地点检索结果'),
-      position: { latitude: hit.latitude, longitude: hit.longitude, coord: CoordSystem.GCJ02 },
-      kind: MarkerKind.CUSTOM,
-      verifyStatus: VerifyStatus.VERIFIED,
-      description: hit.address !== '' ? hit.address : 'Map Kit 地点检索结果',
-      sourceLabel: 'Map Kit 地点检索',
-      updatedAt: Date.now()
-    }
-    this.planRouteForSelected(newTarget, true)
-      .catch((err: Object): void => {
-        loge('replan by destination failed: ' + sv(err))
-      })
+  private onConfirmEndpoint(which: string, text: string): Promise<void> {
+    return confirmEndpoint(this, which, text)
   }
 
   /**
@@ -1467,7 +957,7 @@ export struct MapPage {
    * @param keepOrigin 改终点重算时为 true：沿用当前起点（含用户手改过的），
    *   不再重新定位。首次规划不传，起点按"用户指定 → 当前位置 → 地图中心"取值。
    */
-  private async planRouteForSelected(targetOverride?: MapMarkerData,
+  async planRouteForSelected(targetOverride?: MapMarkerData,
     keepOrigin: boolean = false): Promise<void> {
     const target: MapMarkerData | null = targetOverride !== undefined
       ? targetOverride : this.selectedMarker
@@ -1823,163 +1313,18 @@ export struct MapPage {
     this.editingText = ''
   }
 
-  /** 管理员：打开标记点编辑面板（仅用户添加的点位） */
+  // --- 标记点编辑/删除（管理员，实现见 MapMarkerActions） ---
+
   private onEditMarker(): void {
-    if (this.selectedMarker === null || this.selectedMarker.kind !== MarkerKind.CUSTOM
-      || this.selectedMarkerCompact) {
-      return
-    }
-    this.editingMarker = this.selectedMarker
-    this.editPanelVisible = true
+    openMarkerEditor(this)
   }
 
-  /** 管理员：保存标记点编辑（名称/备注），成功后刷新信息卡 */
   private onEditMarkerSave(title: string, description: string): void {
-    this.editPanelVisible = false
-    const editing: MapMarkerData | null = this.editingMarker
-    this.editingMarker = null
-    if (editing === null) {
-      return
-    }
-    const name: string = title.trim()
-    if (name.length === 0) {
-      this.showToast('标记名称不能为空', true)
-      return
-    }
-    if (!this.engine.isReady()) {
-      this.showToast('地图尚未就绪，暂时无法保存', true)
-      return
-    }
-    const updated: MapMarkerData = {
-      id: editing.id,
-      title: name,
-      subtitle: editing.subtitle,
-      position: editing.position,
-      kind: editing.kind,
-      verifyStatus: editing.verifyStatus,
-      description: description.trim(),
-      enforcementTypes: editing.enforcementTypes,
-      pointStatus: editing.pointStatus,
-      sourceLabel: editing.sourceLabel,
-      updatedAt: Date.now()
-    }
-    this.engine.addMarkerData(updated).then((ok: boolean): void => {
-      if (ok) {
-        this.selectMarker(updated, false)
-        this.showToast('已保存修改', false)
-      } else {
-        this.showToast('保存失败，请重试', true)
-      }
-    }).catch((err: BusinessError): void => {
-      loge('edit marker unexpected: ' + sv(err))
-      this.showToast('保存失败，请重试', true)
-    })
+    saveMarkerEdit(this, title, description)
   }
 
-  /** 管理员：删除当前标记点（确认框二次确认后删除；仅用户添加的点位） */
   private onDeleteMarker(): void {
-    const marker: MapMarkerData | null = this.selectedMarker
-    if (marker === null || marker.kind !== MarkerKind.CUSTOM || this.selectedMarkerCompact) {
-      return
-    }
-    this.getUIContext().showAlertDialog({
-      title: '删除标记点',
-      message: '确定删除"' + marker.title + '"？删除后不可恢复。',
-      primaryButton: {
-        value: '取消',
-        action: (): void => {}
-      },
-      secondaryButton: {
-        value: '删除',
-        action: (): void => {
-          this.confirmDeleteMarker(marker.id)
-        }
-      },
-      cancel: (): void => {}
-    })
-  }
-
-  private confirmDeleteMarker(id: string): void {
-    if (this.engine.removeMarkerData(id)) {
-      this.selectedMarker = null
-      this.showToast('已删除标记点', false)
-    } else {
-      this.showToast('删除失败，请重试', true)
-    }
-  }
-
-  /**
-   * 组装短信/路段标注点的描述文本，格式参考社区违章点位分享文案：
-   *   【六环外】房山区六环路阎村桥北 双向 ---更新时间：2024/4/11 13:12:10
-   *   违法行为：…
-   *   车辆：…（车牌已脱敏）
-   *   违法时间：…
-   *   注：更新时间系首次添加时间；位置按地标"…"近似解析，非精确定位。
-   * 抓拍方向优先级：分享文本解析 > 地标库整理值 > "方向未知"；
-   * 更新时间优先级：分享文本提供 > 首次添加时间；
-   * landmark 为 null 表示走地点检索定位，此时不标注六环内外与地标名；
-   * roadSnapped 表示检索命中点已就近贴合道路范围。
-   */
-  private buildSmsDescription(parse: SmsViolationParse, landmark: LandmarkEntry | null,
-    isFullSms: boolean, addedAt: number, roadSnapped: boolean): string {
-    // 抓拍方向：分享文本 > 地标库整理值 > 方向未知
-    let captureDir: string = '方向未知'
-    let captureDirFromShare: boolean = false
-    if (parse.captureDirection !== undefined && parse.captureDirection !== '') {
-      captureDir = parse.captureDirection
-      captureDirFromShare = true
-    } else if (landmark !== null && landmark.captureDirection !== undefined &&
-      landmark.captureDirection !== '') {
-      captureDir = landmark.captureDirection
-    }
-    // 更新时间：分享文本提供 > 首次添加时间
-    const hasShareTime: boolean = parse.updatedAtText !== undefined && parse.updatedAtText !== ''
-    const updatedLine: string = hasShareTime
-      ? ' ---更新时间：' + parse.updatedAtText
-      : ' ---更新时间：' + this.formatTimestamp(addedAt)
-    const ringLabel: string = landmark !== null ? (landmark.withinSixRing ? '【六环内】' : '【六环外】') : ''
-    let desc: string = ringLabel + parse.locationText + ' ' + captureDir + updatedLine
-    if (parse.violation !== '') {
-      desc += '\n违法行为：' + parse.violation
-    }
-    if (parse.travelDirection !== '') {
-      desc += '\n行车方向：' + parse.travelDirection + '（短信解析）'
-    }
-    if (parse.vehicleText !== '') {
-      desc += '\n车辆：' + maskVehicleInfo(parse.vehicleText) + '（车牌已脱敏）'
-    }
-    if (parse.timeText !== '') {
-      desc += '\n违法时间：' + parse.timeText
-    }
-    let note: string = '注：' + (hasShareTime ? '更新时间来自分享文本' : '更新时间系首次添加时间')
-    if (captureDirFromShare) {
-      note += '；抓拍方向来自分享文本'
-    } else if (landmark !== null && landmark.captureDirection !== undefined &&
-      landmark.captureDirection !== '') {
-      note += '；抓拍方向为网友提供的整理值'
-    }
-    if (!isFullSms) {
-      note += '；未提供完整短信，违法行为等要素未知'
-    }
-    if (landmark !== null) {
-      const direction: string = extractDirection(parse.locationText, landmark.name)
-      note += '；位置按地标"' + landmark.name + direction + '"近似解析，非精确定位'
-    } else if (roadSnapped) {
-      note += '；位置按地点检索并就近贴合道路近似解析，非精确定位'
-    } else {
-      note += '；位置按地点检索结果近似解析，非精确定位'
-    }
-    desc += '\n' + note + '。'
-    return desc
-  }
-
-  /** 时间戳 → "2024/4/11 13:12:10"（月日不补零，时分秒补零） */
-  private formatTimestamp(ts: number): string {
-    const d: Date = new Date(ts)
-    const h: string = d.getHours() < 10 ? '0' + d.getHours() : '' + d.getHours()
-    const m: string = d.getMinutes() < 10 ? '0' + d.getMinutes() : '' + d.getMinutes()
-    const s: string = d.getSeconds() < 10 ? '0' + d.getSeconds() : '' + d.getSeconds()
-    return d.getFullYear() + '/' + (d.getMonth() + 1) + '/' + d.getDate() + ' ' + h + ':' + m + ':' + s
+    requestDeleteMarker(this)
   }
 
   build() {
