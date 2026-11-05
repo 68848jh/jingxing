@@ -194,6 +194,8 @@ import {
   COLOR_CAMERA_STOPPED,
   COLOR_CARD_BACKGROUND,
   COLOR_PAGE_BACKGROUND,
+  COLOR_SCRIM_LIGHT,
+  COLOR_SCRIM_NAV,
   COLOR_STATUS_ERROR,
   COLOR_STATUS_WARNING,
   COLOR_TEXT_BRAND_BUTTON,
@@ -440,7 +442,8 @@ export struct MapPage {
    * 存着而不是每次点击都重新定位：定位是几秒级的系统调用，
    * 为了给卡片补一个距离去等它，卡片就得卡住不弹。
    */
-  private lastKnownPosition: GeoPoint | null = null
+  /** 供 MapPlaceActions 等拆分模块通过 host 接口读写，不能声明为 private */
+  lastKnownPosition: GeoPoint | null = null
   @State markerCount: number = 0
   private customMarkerSeq: number = 0
 
@@ -487,7 +490,7 @@ export struct MapPage {
    * 不为 null 时重规划不再调定位——否则每次改终点都会把起点拽回当前位置，
    * 用户刚设好的起点看着像是"改了没生效"。
    */
-  private routeOriginOverride: mapCommon.LatLng | null = null
+  routeOriginOverride: mapCommon.LatLng | null = null
   /**
    * 本轮规划结果横幅（成功/部分失败）。直接显示在路线面板里，不靠 2.6 秒就消失的轻提示：
    * 规避重规划要跑好几秒，提示往往在用户低头看面板前就没了，导致"成功了却以为失败"。
@@ -495,13 +498,13 @@ export struct MapPage {
   @State routeResultText: string = ''
   @State routeResultOk: boolean = false
   /** 本次规划的终点（开始导航时用它拉起花瓣地图） */
-  private routeTarget: MapMarkerData | null = null
+  routeTarget: MapMarkerData | null = null
   /** 手改终点生成的虚拟标记序号：id 必须每次唯一，同名地点连改两次不能撞 */
   private endpointSeq: number = 0
   /** 摄像头数据集对齐到底图坐标系后的比对池（一次规划内复用，切换方案不重算） */
-  private routeCameraPool: Array<CameraCandidate> = []
+  routeCameraPool: Array<CameraCandidate> = []
   /** 规避失败时仍无法避开的在拍点位簇（地图红圈标出失败位置；空 = 无失败标记） */
-  private routeFailedClusters: Array<AvoidFailedCluster> = []
+  routeFailedClusters: Array<AvoidFailedCluster> = []
 
   // 应用内导航（沿已规划路线跟踪进度，不做 turn-by-turn 引导）
   @State navActive: boolean = false
@@ -515,16 +518,16 @@ export struct MapPage {
   @State navWarn: string = ''
   @State navNextCamera: MatchedCamera | null = null
   /** 上次成功投影的已行驶弧长（米）：作为防回退基准，也是描线重画的比较基准 */
-  private navAnchorM: number = 0
+  navAnchorM: number = 0
   /** 上次刷新导航描线的已行驶弧长（米）：变化不到阈值就不重画 */
-  private navDrawnM: number = -1
+  navDrawnM: number = -1
   /** 是否已提示过偏航（只在首次偏航时提示一次，避免每轮都弹） */
-  private navOffRouteNotified: boolean = false
+  navOffRouteNotified: boolean = false
   /** 到达提示只弹一次 */
-  private navArrivedNotified: boolean = false
-  private navTimer: number = -1
+  navArrivedNotified: boolean = false
+  navTimer: number = -1
   /** 导航被手动停止的标志：阻止进行中的异步跟踪继续改状态 */
-  private navStopFlag: boolean = false
+  navStopFlag: boolean = false
 
   // 轻提示
   @State toastVisible: boolean = false
@@ -533,11 +536,11 @@ export struct MapPage {
   private toastTimer: number = -1
 
   // 标记点数据源：当前为空实现，不产生任何点位
-  private markerProvider: MapMarkerProvider = mergedCameraProvider
+  markerProvider: MapMarkerProvider = mergedCameraProvider
 
   /** 地图内核逻辑。不参与 UI 观察，只负责操作 controller。 */
-  private engine: MapEngine = new MapEngine()
-  private commandSeq: number = 0
+  engine: MapEngine = new MapEngine()
+  commandSeq: number = 0
 
   /**
    * 地图初始化参数。
@@ -607,7 +610,7 @@ export struct MapPage {
    * @param compact 精简内容（搜索结果、底图要素这类临时展示）
    * @param placeOnly 底图要素模式：去掉核实徽标与路线/导航按钮，只留名称与坐标
    */
-  private selectMarker(data: MapMarkerData, compact: boolean, placeOnly: boolean = false): void {
+  selectMarker(data: MapMarkerData, compact: boolean, placeOnly: boolean = false): void {
     if (this.routePanelVisible) {
       this.closeRouteMode()
     }
@@ -654,7 +657,7 @@ export struct MapPage {
    * MarkerInfoCard 的 data 是 @Prop 深拷贝，只改属性不会同步，必须换对象。
    * 查不到/超时保持短名；markerId 不变，收藏仍按原 POI ID 记。
    */
-  private upgradePoiTitle(markerId: string, poiId: string, shortName: string): void {
+  upgradePoiTitle(markerId: string, poiId: string, shortName: string): void {
     upgradePoiTitleAction(this, markerId, poiId, shortName)
   }
 
@@ -662,7 +665,7 @@ export struct MapPage {
    * 清空底图要素的附加信息。换选一个新 POI 前必须调用，
    * 否则上一个地点的地址/距离会挂到新卡片上（state 不会自动归零）。
    */
-  private resetPlaceInfo(): void {
+  resetPlaceInfo(): void {
     resetPlaceInfoAction(this)
   }
 
@@ -674,7 +677,7 @@ export struct MapPage {
    * 不阻塞卡片弹出。三者的写入都带 markerId 校验——快速连点两个 POI 时，
    * 前一个的异步结果很可能后到，直接写会串到后一个卡片上。
    */
-  private fillPlaceInfo(markerId: string, point: GeoPoint, title: string): void {
+  fillPlaceInfo(markerId: string, point: GeoPoint, title: string): void {
     fillPlaceInfoAction(this, markerId, point, title)
   }
 
@@ -858,7 +861,7 @@ export struct MapPage {
       })
   }
 
-  private showToast(message: string, isError: boolean): void {
+  showToast(message: string, isError: boolean): void {
     if (this.toastTimer !== -1) {
       clearTimeout(this.toastTimer)
     }
@@ -886,7 +889,7 @@ export struct MapPage {
    * 申请权限 → 拿当前位置 → 开启 Map Kit 蓝色定位点图层 → 移动相机到当前位置。
    * 任何失败都如实提示，但不阻塞地图使用。
    */
-  private async autoLocate(): Promise<void> {
+  async autoLocate(): Promise<void> {
     if (this.locating) {
       return
     }
@@ -1705,7 +1708,7 @@ export struct MapPage {
   }
 
   /** 按当前选中方案画折线（备选灰细 + 主选蓝粗）、比对途经摄像头、移动视野到整条路线 */
-  private async applyRouteSelection(fit: boolean): Promise<void> {
+  async applyRouteSelection(fit: boolean): Promise<void> {
     const items: Array<RoutePlanItem> = this.routeItems
     if (items.length === 0) {
       return
@@ -1796,7 +1799,7 @@ export struct MapPage {
   }
 
   /** 结束导航（backToRoute=true 时回到路线面板，false 时只停跟踪） */
-  private stopNav(backToRoute: boolean): void {
+  stopNav(backToRoute: boolean): void {
     stopNavTracking(this, backToRoute)
     this.navDrawnM = -1
   }
@@ -1815,7 +1818,7 @@ export struct MapPage {
   }
 
   /** 退出路线模式：清折线、清面板状态 */
-  private closeRouteMode(): void {
+  closeRouteMode(): void {
     closeRouteMode(this)
     this.editingText = ''
   }

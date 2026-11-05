@@ -1,43 +1,36 @@
+import { UIContext } from '@kit.ArkUI'
 import { common } from '@kit.AbilityKit'
+import { MapEngine } from '../map/MapEngine'
 import { mapCommon } from '@kit.MapKit'
 import { LocateResult, LocateState, LocationService } from '../services/LocationService'
 import { NavProgress, NavService, RouteProjection } from '../services/NavService'
 import { CameraPointStatus, MapMarkerData } from '../models/MapDataSource'
 import { CameraCandidate, MatchedCamera, RoutePlanItem, RouteService, ROUTE_CAMERA_THRESHOLD_M } from '../services/RouteService'
 import { makeLogger } from '../utils/AppLog'
-import { prepareNavTrackingState } from './MapNavState'
+import { NavTrackingState, prepareNavTrackingState } from './MapNavState'
 
 const log = makeLogger('MapNavFlow')
 const NAV_TICK_MS: number = 2000
 const NAV_REDRAW_STEP_M: number = 40
 
-export interface NavFlowHost {
+export interface NavFlowHost extends NavTrackingState {
   routeSelectedIndex: number
   routeItems: Array<RoutePlanItem>
   routeCameraPool: Array<CameraCandidate>
   navStopFlag: boolean
   navTimer: number
-  navActive: boolean
   navAnchorM: number
   navDrawnM: number
   navOffRouteNotified: boolean
   navArrivedNotified: boolean
-  navLocating: boolean
-  navWarn: string
-  navNextCamera: MatchedCamera | null
-  navTraveledM: number
-  navRemainM: number
-  navRemainS: number
-  navOffRoute: boolean
-  navArrived: boolean
   routePanelVisible: boolean
   editingEnd: string
   editingText: string
   editSuggestions: Array<string>
-  engine: any
+  engine: MapEngine
   showToast(message: string, isError: boolean): void
   stopNav(backToRoute: boolean): void
-  getUIContext(): any
+  getUIContext(): UIContext
 }
 
 export async function startNavFlow(host: NavFlowHost): Promise<void> {

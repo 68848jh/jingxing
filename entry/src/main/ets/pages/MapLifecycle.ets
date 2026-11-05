@@ -1,7 +1,8 @@
+import { UIContext } from '@kit.ArkUI'
 import { common } from '@kit.AbilityKit'
 import { BusinessError } from '@kit.BasicServicesKit'
-import { GeoPoint, MapCommand, MapCommandType, MapEngine, MapReadyState } from '../map/MapEngine'
-import { MapMarkerProvider } from '../models/MapDataSource'
+import { MapCommand, MapCommandType, MapEngine, MapReadyState } from '../map/MapEngine'
+import { GeoPoint, MapMarkerProvider } from '../models/MapDataSource'
 import { cameraJsonService } from '../services/CameraJsonService'
 import { makeLogger } from '../utils/AppLog'
 
@@ -16,7 +17,7 @@ export interface MapLifecycleHost {
   mapFailDetail: string
   commandSeq: number
   showToast(message: string, isError?: boolean): void
-  getUIContext(): any
+  getUIContext(): UIContext
 }
 
 export function prepareMapLifecycle(page: MapLifecycleHost, appContext: common.Context): void {

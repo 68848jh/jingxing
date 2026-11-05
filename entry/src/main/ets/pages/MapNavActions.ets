@@ -1,19 +1,14 @@
-import { RoutePlanItem } from '../services/RouteService'
+import { MapEngine } from '../map/MapEngine'
 import { makeLogger } from '../utils/AppLog'
-import { resetNavTrackingState } from './MapNavState'
-import { resetRoutePlanState } from './MapRouteState'
+import { resetNavTrackingState, NavTrackingState } from './MapNavState'
+import { resetRoutePlanState, RoutePanelState } from './MapRouteState'
 
 const log = makeLogger('MapNavActions')
 
-export interface NavActionHost {
+export interface NavActionHost extends NavTrackingState, RoutePanelState {
   navStopFlag: boolean
   navTimer: number
-  navActive: boolean
-  navTraveledM: number
-  routeItems: Array<RoutePlanItem>
-  routeSelectedIndex: number
-  routePanelVisible: boolean
-  engine: any
+  engine: MapEngine
   applyRouteSelection(fit: boolean): Promise<void>
   showToast(message: string, isError: boolean): void
 }

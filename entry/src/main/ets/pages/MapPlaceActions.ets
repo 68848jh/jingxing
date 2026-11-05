@@ -1,4 +1,6 @@
-﻿import { common } from '@kit.AbilityKit'
+import { UIContext } from '@kit.ArkUI'
+import { MapEngine } from '../map/MapEngine'
+import { common } from '@kit.AbilityKit'
 import { mapCommon } from '@kit.MapKit'
 import { BusinessError } from '@kit.BasicServicesKit'
 import { FavoriteType, buildFavoriteId } from '../models/FavoriteModel'
@@ -9,23 +11,17 @@ import { favoriteService } from '../services/FavoriteService'
 import { placeSearchService, PlaceHit, PlaceSearchResult, PoiDetailName, ReverseAddressInfo } from '../services/PlaceSearchService'
 import { haversineMeters } from '../components/MarkerInfoCard'
 import { makeLogger } from '../utils/AppLog'
-import { resetPlaceInfoState } from './MapSelectionState'
+import { resetPlaceInfoState, MarkerInfoState } from './MapSelectionState'
 
 const log = makeLogger('MapPlaceActions')
 
-export interface MapPlaceActionHost {
-  getUIContext(): any
+export interface MapPlaceActionHost extends MarkerInfoState {
+  getUIContext(): UIContext
   currentCenter: GeoPoint
   selectedMarker: MapMarkerData | null
   lastKnownPosition: GeoPoint | null
-  selectedMarkerDistanceM: number
-  selectedMarkerFavorited: boolean
-  selectedMarkerAddress: string
-  selectedMarkerRegion: string
-  selectedMarkerStreet: string
-  selectedMarkerRoad: string
   showToast(message: string, isError: boolean): void
-  engine: any
+  engine: MapEngine
 }
 
 export function placeDisplayTitle(marker: MapMarkerData): string {

@@ -1,8 +1,10 @@
-import { display } from '@kit.ArkUI'
+import { MapEngine } from '../map/MapEngine'
+import { display, UIContext } from '@kit.ArkUI'
 import { mapCommon } from '@kit.MapKit'
 import { ROUTE_PANEL_MAX_HEIGHT_RATIO } from '../components/RoutePanel'
-import { GeoPoint, MapMarkerData, MarkerKind, isRegionHint } from '../models/MapDataSource'
-import { AvoidFailedCluster, CameraCandidate, MatchedCamera, RoutePlanItem, RouteService, ROUTE_CAMERA_THRESHOLD_M } from '../services/RouteService'
+import { GeoPoint, MapMarkerData, MapMarkerProvider, MarkerFetchResult, MarkerKind, isRegionHint } from '../models/MapDataSource'
+import { AvoidFailedCluster, AvoidPlanOutcome, CameraCandidate, MatchedCamera, RoutePlanItem, RouteService, ROUTE_CAMERA_THRESHOLD_M } from '../services/RouteService'
+import { RouteModeSpec } from '../services/RoutePlanModeService'
 import { cameraJsonService } from '../services/CameraJsonService'
 import { makeLogger } from '../utils/AppLog'
 
@@ -12,8 +14,8 @@ const CAMERA_LOAD_POLL_MS: number = 100
 const AVOID_MAX_BASES: number = 3
 
 export interface RouteActionHost {
-  engine: any
-  markerProvider: any
+  engine: MapEngine
+  markerProvider: MapMarkerProvider
   routeItems: Array<RoutePlanItem>
   routeSelectedIndex: number
   routeCameraPool: Array<CameraCandidate>
@@ -22,7 +24,7 @@ export interface RouteActionHost {
   routeMessage: string
   routeResultText: string
   routeResultOk: boolean
-  getUIContext(): any
+  getUIContext(): UIContext
   showToast(message: string, isError: boolean): void
 }
 
@@ -31,7 +33,7 @@ export async function buildRouteCameraPool(host: RouteActionHost): Promise<void>
     const ok: boolean = await waitCameraData(host, CAMERA_LOAD_WAIT_MS)
     log.i('route camera pool: wait camera data done, loaded=' + ok)
   }
-  const result: any = await host.markerProvider.fetchMarkers(null, 10.5)
+  const result: MarkerFetchResult = await host.markerProvider.fetchMarkers(null, 10.5)
   const cameras: MapMarkerData[] = []
   if (result.available) {
     for (let i = 0; i < result.markers.length; i++) {
@@ -127,7 +129,7 @@ export function describeClearance(clearM: number): string {
   return '路线离点位最近 ' + Math.round(clearM) + ' 米'
 }
 
-export function describeAvoidSuccess(spec: any, outcome: any): string {
+export function describeAvoidSuccess(spec: RouteModeSpec, outcome: AvoidPlanOutcome): string {
   if (outcome.waypoints.length === 0) {
     return '规划成功（' + spec.label + '）：这条路线本来就不经过在拍点位，无需绕行，'
       + describeClearance(outcome.minClearM)
