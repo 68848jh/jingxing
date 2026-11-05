@@ -43,7 +43,6 @@
  */
 
 import { common } from '@kit.AbilityKit'
-import { display } from '@kit.ArkUI'
 import {
   mapCommon,
   map,
@@ -58,7 +57,7 @@ import { ToastTip } from '../components/ToastTip'
 import { MarkerInfoCard } from '../components/MarkerInfoCard'
 import { MarkerEditPanel } from '../components/MarkerEditPanel'
 import { SmsParsePanel } from '../components/SmsParsePanel'
-import { RoutePanel, ROUTE_PANEL_MAX_HEIGHT_RATIO } from '../components/RoutePanel'
+import { RoutePanel } from '../components/RoutePanel'
 import { NavPanel } from '../components/NavPanel'
 import {
   BEIJING_CENTER,
@@ -74,10 +73,8 @@ import {
   cameraFilterLabel,
   CoordSystem,
   GeoPoint,
-  isRegionHint,
   MapMarkerData,
   MapMarkerProvider,
-  MarkerFetchResult,
   MarkerKind
 } from '../models/MapDataSource'
 import { VerifyStatus } from '../models/RoadModel'
@@ -93,8 +90,8 @@ import {
 import { prepareRoutePlanningState } from './MapRouteState'
 import { closeRouteMode, stopNavTracking } from './MapNavActions'
 import {
-  applyRouteSelection,
-  buildRouteCameraPool,
+  applyRouteSelection as applyRouteSelectionAction,
+  buildRouteCameraPool as buildRouteCameraPoolAction,
   describeAvoidSuccess,
   describeClearance,
   describeSelectedRoute,
@@ -132,7 +129,7 @@ import {
   sendMapCommand,
   teardownMapLifecycle
 } from './MapLifecycle'
-import { cameraJsonService, mergedCameraProvider } from '../services/CameraJsonService'
+import { mergedCameraProvider } from '../services/CameraJsonService'
 import {
   AvoidFailedCluster,
   AvoidPlanOutcome,
@@ -177,7 +174,6 @@ import {
   TEXT_NAV
 } from '../utils/AppTheme'
 const log = makeLogger('MapPage')
-
 /** 日志出口，见 utils/AppLog 说明：单参数输出，避免多参 hilog 抛异常被原生层吞掉。 */
 function logi(msg: string): void {
   log.i(msg)
@@ -214,7 +210,6 @@ function sv(value: Object): string {
 }
 /** 定位成功后相机拉近到的级别 */
 const LOCATE_ZOOM: number = 16
-
 /**
  * 顶部悬浮栏占用的高度（vp）。
  * 地图全屏后顶栏是浮层，角标和缩放按钮必须让开这段，
@@ -225,10 +220,8 @@ const LOCATE_ZOOM: number = 16
  * 改动 TopFloatingBar 的内边距/控件高度时要同步调这里。
  */
 const TOP_BAR_RESERVED: number = 46
-
 /** 重载地图时，卸载与重挂 MapComponent 之间的间隔 */
 const RELOAD_GAP_MS: number = 150
-
 /**
  * 地图控件自带"我的位置"按钮在右下角占用的宽度（vp）。
  * 该按钮由地图内部绘制、层级压不住，底部图例卡片必须横向让开这段，
@@ -237,14 +230,12 @@ const RELOAD_GAP_MS: number = 150
  * 实测按钮横向占 1145~1280px（135px ≈ 34vp），取 36 留 2vp 保险。
  */
 const MAP_LOCATE_BTN_RESERVED: number = 36
-
 /**
  * 色标卡内容宽度（vp）。两列各占 50%，最长一项是"高峰期限行"4 个字，
  * 11 号字约 44vp + 圆点 14vp = 58，取 132 让两列各 66、左右各留 10 内边距，
  * 卡片总宽约 152 —— 刚好贴住内容，不会被拉成一条通栏。
  */
 const LEGEND_CARD_WIDTH: number = 132
-
 /**
  * 底部色标卡占用的高度（vp），供其他浮层让位。
  *
@@ -253,7 +244,6 @@ const LEGEND_CARD_WIDTH: number = 132
  * 再留 8 的呼吸，取 62 —— 太小会让信息卡按钮压回色标上，太大浪费地图视野。
  */
 const LEGEND_BAR_RESERVED: number = 62
-
 /**
  * 层级（zIndex）：地图全屏后所有 UI 都是浮在地图上的兄弟节点，
  * 而 MapComponent 内部自带一个铺满全屏的可点击容器，
@@ -298,23 +288,15 @@ const Z_MODAL_SCRIM: number = 35
 const Z_MARKER_CARD_TOP: number = 36
 const Z_PANEL: number = 30
 const Z_TOAST: number = 40
-
-/** 规划路线前等待摄像头数据文件加载的上限（毫秒）：等不到就用当前已有数据建池，
- *  不阻塞规划（超时后池里可能只有内置点位，日志会如实记录） */
-const CAMERA_LOAD_WAIT_MS: number = 3000
-/** 等待轮询间隔 */
-const CAMERA_LOAD_POLL_MS: number = 100
-
 /** 应用内导航的定位刷新间隔（毫秒）：驾车城区场景 2 秒足够，太密会白耗电 */
 const NAV_TICK_MS: number = 2000
 /** 导航描线重画的最小进度变化（米）：变化不到这个量就不重建折线 */
 const NAV_REDRAW_STEP_M: number = 40
-
 /** 规避重规划最多尝试的基准方案数：每条基准要跑一轮多策略重规划（多次网络请求），
  *  取 3 条（最快 + 2 条备选）在"多给机会"与"不卡界面"之间折中。 */
 const AVOID_MAX_BASES: number = 3
-
 @Component
+
 export struct MapPage {
   // 与其他页面共享的搜索内容
   @Link searchText: string
@@ -1143,96 +1125,14 @@ export struct MapPage {
     }
   }
 
-  /**
-   * 等待摄像头数据文件加载完成（最多 timeoutMs）。
-   * 这里主动触发一次 load()（服务内部幂等，并发复用同一次加载），
-   * 再轮询 isLoaded()：加载本身是异步的，页面 aboutToAppear 里那次不保证已完成。
-   */
-  private async waitCameraData(timeoutMs: number): Promise<boolean> {
-    cameraJsonService.load().catch((err: Object): void => {
-      loge('camera data load threw: ' + sv(err))
-    })
-    const deadline: number = Date.now() + timeoutMs
-    while (Date.now() < deadline) {
-      if (cameraJsonService.isLoaded()) {
-        return true
-      }
-      await new Promise<void>((resolve: () => void): void => {
-        setTimeout(resolve, CAMERA_LOAD_POLL_MS)
-      })
-    }
-    return cameraJsonService.isLoaded()
-  }
-
-  /**
-   * 构建途经比对池：内置数据集 + 数据文件的全部摄像头点位
-   * （排除 D 类区域提示，非实体摄像头）对齐到底图坐标系。
-   */
+  /** 构建途经比对池（实现见 MapRouteActions，台账口径统一在那里维护） */
   private async buildRouteCameraPool(): Promise<void> {
-    // 数据文件是异步加载的：没等它完成就建池，池里只有内置十余条，
-    // 比对口径会在"只算内置"和"算全量 6327 条"之间跳变，规避算法据此
-    // 生成的绕行点也会失效。这里先等加载完成（最多 CAMERA_LOAD_WAIT_MS）。
-    if (!cameraJsonService.isLoaded()) {
-      const ok: boolean = await this.waitCameraData(CAMERA_LOAD_WAIT_MS)
-      logi('route camera pool: wait camera data done, loaded=' + ok)
-    }
-    const result: MarkerFetchResult = await this.markerProvider.fetchMarkers(null, BEIJING_ZOOM)
-    const cameras: MapMarkerData[] = []
-    if (result.available) {
-      for (let i = 0; i < result.markers.length; i++) {
-        const m: MapMarkerData = result.markers[i]
-        if (m.kind === MarkerKind.CAMERA && !isRegionHint(m)) {
-          cameras.push(m)
-        }
-      }
-    }
-    const positions: GeoPoint[] = cameras.map((c: MapMarkerData): GeoPoint => c.position)
-    const aligned: Array<mapCommon.LatLng | null> = await this.engine.alignPointsToMap(positions)
-    const pool: Array<CameraCandidate> = []
-    for (let i = 0; i < cameras.length; i++) {
-      pool.push({ data: cameras[i], aligned: aligned[i] })
-    }
-    logi('route camera pool: ' + pool.length + ' cameras, aligned='
-      + pool.filter((c: CameraCandidate): boolean => c.aligned !== null).length)
-    this.routeCameraPool = pool
+    await buildRouteCameraPoolAction(this)
   }
 
-  /** 按当前选中方案画折线（备选灰细 + 主选蓝粗）、比对途经摄像头、移动视野到整条路线 */
+  /** 按当前选中方案画折线、比对途经摄像头、移动视野到整条路线（实现见 MapRouteActions） */
   async applyRouteSelection(fit: boolean): Promise<void> {
-    const items: Array<RoutePlanItem> = this.routeItems
-    if (items.length === 0) {
-      return
-    }
-    const idx: number = this.routeSelectedIndex
-    const primary: Array<mapCommon.LatLng> = items[idx].polyline
-    const alts: Array<Array<mapCommon.LatLng>> = []
-    for (let i = 0; i < items.length; i++) {
-      if (i !== idx) {
-        alts.push(items[i].polyline)
-      }
-    }
-    const drawn: boolean = await this.engine.showRouteLines(primary, alts)
-    if (!drawn) {
-      this.routeMessage = '路线绘制失败，请关闭后重试'
-      return
-    }
-    this.routeCameras = RouteService.matchCamerasOnRoute(primary, this.routeCameraPool, ROUTE_CAMERA_THRESHOLD_M)
-    // 规避失败红圈：本次规划有失败簇就保持圈出（切换方案对比时仍可见），无则清掉
-    if (this.routeFailedClusters.length > 0) {
-      await this.engine.showAvoidFailureCircles(this.routeFailedClusters)
-    } else {
-      this.engine.clearAvoidFailureCircles()
-    }
-    if (fit) {
-      // 底部预留路线面板高度：路线画线完整落在面板上方的可见地图区域内
-      let bottomInsetPx: number = 0
-      try {
-        bottomInsetPx = Math.round(display.getDefaultDisplaySync().height * ROUTE_PANEL_MAX_HEIGHT_RATIO) + 40
-      } catch (err) {
-        loge('read display for fitPolyline failed: ' + sv(err))
-      }
-      this.engine.fitPolyline(primary, 100, bottomInsetPx)
-    }
+    await applyRouteSelectionAction(this, fit)
   }
 
   /**
