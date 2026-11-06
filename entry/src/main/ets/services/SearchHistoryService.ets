@@ -97,16 +97,19 @@ export class SearchHistoryService {
   /**
    * 按输入给出候选历史。
    *
-   * 空输入 → 返回空：点搜索框只是想打字，此时弹一屏历史会把地图和键盘之间
-   * 塞满，反而挡住用户想输入的内容。历史只在"开始打字"之后作为补全出现。
+   * 空输入 → 返回全部历史（按时间倒序）：点搜索框最常见的诉求就是"重复上次那个搜索"，
+   * 此时不给历史等于让用户凭记忆重打一遍。
    * 有输入 → 只返回匹配项（前缀命中优先，其次包含）。
+   *
+   * 条数由调用方按面板可视高度截断（SearchBar.HISTORY_VISIBLE_MAX），
+   * 这里不受限，否则"继续输入可筛选"的提示会算错总数。
    */
   suggest(keyword: string): SearchHistoryItem[] {
+    const all: SearchHistoryItem[] = this.list()
     const kw: string = keyword.trim().toLowerCase()
     if (kw.length === 0) {
-      return []
+      return all
     }
-    const all: SearchHistoryItem[] = this.list()
     const prefix: SearchHistoryItem[] = []
     const contains: SearchHistoryItem[] = []
     for (let i = 0; i < all.length; i++) {

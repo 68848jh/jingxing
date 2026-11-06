@@ -27,16 +27,16 @@ export interface SearchActionHost extends SearchUiState, MapPlaceActionHost {
   refreshSearchHistory(): void
 }
 
-/** 刷新搜索历史候选：输入为空 → 空列表；有输入 → 匹配项（前缀优先） */
+/** 刷新搜索历史候选：输入为空 → 全部历史；有输入 → 匹配项（前缀优先） */
 export function refreshHistory(host: SearchActionHost): void {
   updateSearchHistoryBoard(host, searchHistoryService.suggest(host.searchText))
 }
 
 /**
- * 输入变化：历史候选跟着变（父页面不需要感知输入内容，只用来过滤历史）。
+ * 输入变化：历史候选跟着变（空输入回落到全部历史，而不是清空面板）。
  *
- * 面板只在这个函数里"显式打开"：清空输入时明确关掉，而不是留着一个空面板。
- * 聚焦搜索框本身不弹历史（见 SearchBar.onFocus），避免一进搜索就糊一屏历史。
+ * 面板可见性由 updateSearchHistoryBoard 按"有没有历史"决定，
+ * 这里不再额外关面板——清空输入框应当看到全部历史，而不是看到一片空白。
  */
 export function changeSearchText(host: SearchActionHost, value: string): void {
   const items: SearchHistoryItem[] = searchHistoryService.suggest(value)

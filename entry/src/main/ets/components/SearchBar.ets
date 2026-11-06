@@ -114,14 +114,14 @@ export struct SearchBar {
   }
 
   /**
-   * 面板可见条件：有内容 + 输入框里确实打了字。
+   * 面板可见条件：父页面说显示 + 确实有历史可列。
    *
-   * 为什么还要判 text：历史候选由父页面按输入过滤，理论上空输入时 historyItems
-   * 就是空的。但候选是异步刷新的（@Prop 回来晚一拍），清空输入框的那一瞬间
-   * 可能还挂着上一次的结果，会把面板闪出来一下。这里以输入框当前文字为准。
+   * 【不再要求输入框里有字】历史面板的用途是"重复上次那个搜索"，
+   * 刚展开搜索框时输入框本来就是空的，按旧条件判空等于让人凭记忆重打。
+   * 输入有内容时只是把列表筛成匹配项，面板照常显示。
    */
   private panelVisible(): boolean {
-    return this.showHistory && this.text.trim().length > 0 && this.historyItems.length > 0
+    return this.showHistory && this.historyItems.length > 0
   }
 
   /** 实际渲染的条目（超出上限截断） */
@@ -141,8 +141,9 @@ export struct SearchBar {
 
   /** 历史列表刷新时保持面板展开：用户边打字边看到候选变少，是预期行为 */
   onHistoryChanged(): void {
-    // 空输入不展开：候选为空时展开一个空面板没有意义（父页面此时也不给候选）
-    if (this.historyItems.length > 0 && this.text.trim().length > 0 && !this.showHistory) {
+    // 只看有没有候选：候选为空时展开一个空面板没有意义。
+    // 不再判 text —— 刚展开搜索框时输入框本来就是空的，那正是要看历史的时候。
+    if (this.historyItems.length > 0 && !this.showHistory) {
       this.onHistoryVisibleChange(true)
     }
   }
@@ -247,9 +248,9 @@ export struct SearchBar {
             .margin({ left: 6 })
             .enterKeyType(EnterKeyType.Search)
             .onFocus(() => {
-              // 聚焦不弹历史：点搜索框的目的是打字，先弹一屏历史会挤掉地图和
-              // 键盘之间的可视区域。历史等用户真正开始输入后再作为补全出现。
-              if (this.text.trim().length > 0 && this.historyItems.length > 0) {
+              // 聚焦即给历史：点搜索框最想做的事往往是"重搜上次那个词"。
+              // 有历史就展开，没有就让父页面给个空数组，面板自己不渲染（不留空板）。
+              if (this.historyItems.length > 0) {
                 this.onHistoryVisibleChange(true)
               }
             })
