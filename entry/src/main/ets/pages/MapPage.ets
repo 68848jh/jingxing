@@ -1411,7 +1411,7 @@ export struct MapPage {
   }
 
   /**
-   * 搜索框展开时的地图触摸屏蔽层（透明、全屏）。
+   * 搜索框展开时的地图手势守卫层（透明、全屏）。
    *
    * 【解决什么问题】花瓣地图 SDK 自带"双击放大"，且不提供关闭开关
    * （@hms.core.mapCommon.d.ts 里只有 zoomControlsEnabled，那是 +/- 按钮的开关）。
@@ -1421,22 +1421,42 @@ export struct MapPage {
    * 【为什么在 SDK 之外下手】试过在搜索框上挂 TapGesture(count:2) 并让它
    * parallelGesture 并行识别：TextInput 内部自己消费了触摸序列，手势拿不到
    * 第二次点击的完整触点，实测双击后地图照样放大。唯一可靠的是别让触摸
-   * 到达地图——在它上面压一层透明、可命中的全屏容器。
+   * 到达地图——在它上面压一层透明容器。
+   *
+   * 【为什么不用 HitTestMode.Block】Block 会把**整个触摸序列**都截住，
+   * 于是搜索态下地图彻底拖不动——用户输完关键字想先把视野挪到目的地附近，
+   * 只能先关掉搜索，很别扭。这里改成"只吃掉点击类手势、放行拖拽"：
+   *   - 这层自己挂 TapGesture(count:1) / TapGesture(count:2)，
+   *     点击与双击都在这里被消费，不再下传到 MapComponent（双击放大被挡住）；
+   *   - 拖拽手势不注册，判定失败后触摸继续下传给地图，滑动、缩放照常可用。
+   * 注意不能用 HitTestMode.None：那样连 Tap 都收不到，双击照旧落到地图上。
    *
    * 【只在地图区生效，不挡搜索框】层级卡在 Z_OVERLAY 与 Z_TOPBAR 之间：
    * 盖住地图，但搜索框和它下面的候选面板仍在上面，正常接收输入。
-   *
-   * 【为什么用 Block 而不是 Transparent】Transparent 是"自己不吃、继续下传"，
-   * 那样地图照样收到双击。这里要的就是把触摸截住。
    */
   @Builder
   SearchTouchMask() {
     Column()
       .width('100%')
       .height('100%')
-      // 必须完全透明且没有背景色：这层只是用来挡触摸，不能改变视觉
+      // 必须完全透明且没有背景色：这层只是用来挡手势，不能改变视觉
       .backgroundColor(Color.Transparent)
-      .hitTestBehavior(HitTestMode.Block)
+      .hitTestBehavior(HitTestMode.Transparent)
+      // 单击：搜索态下点地图空白处，收起历史面板，让用户看清被挡住的区域。
+      // 不在这里清空搜索词——用户可能只是想看看地图，回来接着输入。
+      .gesture(
+        GestureGroup(GestureMode.Exclusive,
+          TapGesture({ count: 2 })
+            .onAction((): void => {
+              // 双击：什么都不做，唯一目的就是把它吃掉，别让 SDK 放大地图
+              logi('search mask: double tap swallowed')
+            }),
+          TapGesture({ count: 1 })
+            .onAction((): void => {
+              this.searchHistoryVisible = false
+            })
+        )
+      )
       .zIndex(Z_SEARCH_MASK)
   }
 
