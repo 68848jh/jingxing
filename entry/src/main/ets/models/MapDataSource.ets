@@ -1,15 +1,15 @@
 /**
- * 京行地图 - 地图数据分层接口
+ * 京行 - 地图数据分层接口
  *
  * 【为什么要有这一层】
  * 地图渲染层只认识"要在地图上画哪些点"，不认识"点从哪来"。
- * 道路数据、监控点位数据将来可能来自本地文件、后端接口、甚至离线包，
- * 每一种来源的数据结构、核实状态、更新时间都不一样。
- * 如果让渲染层直接 import RoadService，那么换数据源就要动渲染代码，
+ * 摄像头点位、收藏点、未来可能的道路/POI 数据，来源各不相同
+ * （本地 cameras.json、远端接口、离线包……），字段结构与核实状态都不一样。
+ * 渲染层如果直接 import 具体 Service，换数据源就要动渲染代码，
  * 这正是要避免的耦合。
  *
  * 【分层关系】
- *   数据源实现（RoadService / 未来的 CameraService ...）
+ *   数据源实现（CameraJsonService / FavoriteService / 未来的其他 Service ...）
  *          ↓ 实现
  *   MapMarkerProvider（本文件定义的接口）
  *          ↓ 被消费
@@ -124,6 +124,28 @@ export function enforcementTypeLabel(type: EnforcementType): string {
 }
 
 /**
+ * 用户当前的进京证持证状态。
+ *
+ * 【为什么需要它】政策上：
+ *   - 未办理：进六环内、六环外都会被拍 → 全量点位都要规避；
+ *   - 六环外证：只允许在六环外行驶，进六环内仍会被拍 → 六环内的执法点位仍要规避；
+ *   - 六环内证：六环内、六环外都合法 → 只剩"高峰期限行"这类与证无关的执法会拍。
+ * 证类型决定"哪些执法类型还会抓拍本车"，进而决定参与规避计算的点位池范围。
+ *
+ * 【INNER 本期不开放】办了六环内证的用户大概率不会用这个应用（六环内已合法，
+ * 没什么可规避的），所以 UI 上把该档位置灰不可点，但枚举值保留——
+ * 逻辑层已经按它算好，将来要开放只需去掉置灰。
+ */
+export enum PermitStatus {
+  /** 未办理（默认）：所有执法类型都会拍，全量点位参与计算 */
+  NONE = 'none',
+  /** 已办六环内进京证：仅"高峰期限行"仍会拍（本期 UI 未开放） */
+  INNER = 'inner',
+  /** 已办六环外进京证：六环内执法点位仍会拍 */
+  OUTER = 'outer'
+}
+
+/**
  * 点位执法状态（仅 kind=CAMERA 的点位有意义）。
  *
  * 与执法属性标签正交：停拍/个例点位可以仍保留标签（保留查询能力），
@@ -150,6 +172,43 @@ export function cameraPointStatusLabel(status: CameraPointStatus): string {
     default:
       return '状态未知'
   }
+}
+
+/**
+ * 摄像头是否确认有效（严格 ACTIVE）。
+ * UNCERTAIN（待确认）与 INACTIVE（停拍）都不算"确认有效"。
+ * 用于 UI 执法筛选等需要"确认状态"的场景。
+ */
+export function isCameraActive(status: CameraPointStatus | undefined): boolean {
+  return status === CameraPointStatus.ACTIVE
+}
+
+/**
+ * 摄像头是否参与路线避让。
+ * 保守策略（2026-11-09 定）：只有确认停用（INACTIVE）才不参与；
+ * ACTIVE、UNCERTAIN、未知（undefined）都参与，宁可多绕不漏。
+ * 算法侧（空间索引 / 评估 / 搜索 / 最终复检）统一用它，避免各模块自行判断。
+ */
+export function shouldAvoidCamera(status: CameraPointStatus | undefined): boolean {
+  return status !== CameraPointStatus.INACTIVE
+}
+
+/**
+ * 摄像头状态的 UI 展示分类：'active' / 'inactive' / 'uncertain' / 'unknown'。
+ * 三个维度分开：确认有效、确认停用、待确认，UI 据此区分展示，
+ * 不把 UNCERTAIN 等同 ACTIVE，也不与 INACTIVE 混同；状态缺失（undefined）单独归 unknown。
+ */
+export function getCameraDisplayCategory(status: CameraPointStatus | undefined): string {
+  if (status === CameraPointStatus.ACTIVE) {
+    return 'active'
+  }
+  if (status === CameraPointStatus.INACTIVE) {
+    return 'inactive'
+  }
+  if (status === CameraPointStatus.UNCERTAIN) {
+    return 'uncertain'
+  }
+  return 'unknown'
 }
 
 /**
@@ -205,8 +264,8 @@ export function cameraClassOf(data: MapMarkerData): CameraClass {
   if (data.kind !== MarkerKind.CAMERA) {
     return CameraClass.NONE
   }
-  const status: CameraPointStatus | undefined = data.pointStatus
-  if (status === CameraPointStatus.INACTIVE || status === CameraPointStatus.UNCERTAIN) {
+  const category: string = getCameraDisplayCategory(data.pointStatus)
+  if (category === 'inactive' || category === 'uncertain') {
     return CameraClass.C_STOPPED_OR_CASE
   }
   if (hasEnforcement(data, EnforcementType.INNER_PERMIT)) {
@@ -320,7 +379,7 @@ export function matchesCameraFilter(data: MapMarkerData, filter: CameraFilterKin
   if (data.kind === MarkerKind.REGION_HINT) {
     return false
   }
-  if (data.pointStatus !== CameraPointStatus.ACTIVE) {
+  if (!isCameraActive(data.pointStatus)) {
     return false
   }
   switch (filter) {
@@ -337,14 +396,80 @@ export function matchesCameraFilter(data: MapMarkerData, filter: CameraFilterKin
 }
 
 /**
+ * 「最近新增」的判定窗口（天）。
+ *
+ * 【为什么是 1 天】抓取脚本按天跑（每天一次），一天一批。
+ * 窗口取 1 天就是"今天抓到的才是新增"，语义最直接：
+ * 昨天以前抓到的点位对用户来说已经不是新东西了，一直挂着标识反而失信。
+ *
+ * 边界按自然日算（见 isRecentlyAdded），不是滚动 24 小时——
+ * 用户凌晨和深夜看到的标识应当一致，不能用"距现在不足 24h"这种漂移判定。
+ */
+const RECENT_ADDED_DAYS: number = 1
+
+/** 把毫秒时间戳截到当天 0 点，用于按自然日比较 */
+function startOfDay(ts: number): number {
+  const d: Date = new Date(ts)
+  d.setHours(0, 0, 0, 0)
+  return d.getTime()
+}
+
+/**
+ * 判断点位是否是「最近新增」，用于信息卡的视觉标识。
+ *
+ * 依据是 firstSeenAt（抓取脚本第一次见到该坐标的时间），不是 updatedAt：
+ * 老点位被源站重新编辑也会让 updatedAt 变新，那样会把"改过"误标成"新增"。
+ *
+ * 按自然日比较：firstSeenAt 落在"今天"或"最近 N 天"就标。
+ * 用自然日而不是滚动毫秒差，是为了让同一天的判定结果稳定——否则
+ * 昨天 23:50 抓的点位，今天 00:10 还算"24 小时内"，10 分钟后就突然不算了。
+ *
+ * @param firstSeenAt 首次抓取时间（毫秒）；0 表示无此信息（老数据），不标
+ * @param now 当前时间（毫秒），显式传入便于测试
+ */
+export function isRecentlyAdded(firstSeenAt: number | undefined, now: number): boolean {
+  if (firstSeenAt === undefined || firstSeenAt <= 0) {
+    return false
+  }
+  // 未来时间说明数据有问题，不当作新增（也不编造，直接不显示）
+  if (firstSeenAt > now) {
+    return false
+  }
+  const dayMs: number = 24 * 60 * 60 * 1000
+  const diffDays: number = Math.round((startOfDay(now) - startOfDay(firstSeenAt)) / dayMs)
+  return diffDays < RECENT_ADDED_DAYS
+}
+
+/**
  * 待渲染的一个标记点。
  *
  * 注意这里刻意不包含"数据从哪个接口来"这类信息——
  * 渲染层不需要知道，只需要知道该画在哪、画成什么样、点了显示什么。
  */
+/**
+ * 坐标 → 点位稳定键。
+ *
+ * 【格式必须与后台一字不差】服务端 tools/admin_server.py 的 stable_key() 是
+ * `'%.6f,%.6f' % (lng, lat)`：经度在前、6 位小数。这里少一位或多一位，
+ * 实景图和评论就查不到，而且表现为"服务端明明有数据，App 就是没有"。
+ */
+export function pointKeyOf(lat: number, lng: number): string {
+  return lng.toFixed(6) + ',' + lat.toFixed(6)
+}
+
 export interface MapMarkerData {
   /** 全局唯一 id，用于收藏、去重、增量更新 */
   id: string
+  /**
+   * 点位稳定键：坐标 6 位小数，形如「116.397128,39.916527」（经度在前）。
+   *
+   * 【为什么不能用 id】id 是抓取脚本每次重抓重新编号的（json-cam-4747 这种），
+   * 数据一更新就全变。实景图缓存、用户评论、后台订正三处必须落在同一个键上，
+   * 否则「传了新图但 App 查不到」「订正对不上点位」这类问题无解。
+   *
+   * 只有摄像头点位有；底图 POI、长按选点这些没有稳定身份，保持 undefined。
+   */
+  pointKey?: string
   /** 显示名称 */
   title: string
   /** 副标题，通常是所属道路或区域 */
@@ -361,8 +486,27 @@ export interface MapMarkerData {
   enforcementTypes?: EnforcementType[]
   /** 点位执法状态（仅 kind=CAMERA 有意义） */
   pointStatus?: CameraPointStatus
-  /** 抓拍方向整理值（如"西向东"/"双向"）；来源未提供为 undefined，界面如实省略 */
+  /**
+   * 抓拍方向整理值（如"西向东"/"双向"），**只放能参与方向计算的规范值**。
+   *
+   * 用途分两路，不能混：
+   *   - captureDirection（本字段）：给算法用（isDirectionRelevant / 路线命中判断），
+   *     必须是"东西南北 + 向"能解析的形式，否则会算出错误结论；
+   *   - captureDirectionText（下一字段）：给用户看，可以放原文。
+   * 来源未提供或无法规范化时为 undefined，算法按"相关"保守处理。
+   */
   captureDirection?: string
+  /**
+   * 抓拍方向展示文案：**没有明确拍向时按源站原文显示**。
+   *
+   * 【为什么要有这个字段】源站有 238 条点位名称里没有规范方向表达，例如
+   * 「（方向待确认）」「南北双向（下图为南向北）」「北向北」。把这些原文塞进
+   * captureDirection 会让方向计算把它当合法方向解析，算出来的"是否会被拍"
+   * 就是错的。所以算法字段留空、文案字段放原文，展示与计算彻底分开。
+   *
+   * 为空表示源站确实什么都没写，界面如实省略方向行。
+   */
+  captureDirectionText?: string
   /**
    * 数据来源说明，例如"市公安局交管局公开信息"。
    * 这属于展示字段（要告诉用户信息可信度），不属于实现细节。
@@ -373,6 +517,17 @@ export interface MapMarkerData {
    * 0 表示来源未提供更新时间，界面上不显示时间，不能编一个。
    */
   updatedAt: number
+  /**
+   * 首次抓取到该点位的时间（毫秒时间戳），用于「最近新增」标识。
+   *
+   * 【为什么独立于 updatedAt】updatedAt 是源站记录的更新/核实时间，
+   * 老点位被源站重新编辑过也会变新；而 firstSeenAt 只在抓取脚本第一次
+   * 见到该坐标时写入，之后一直保留（见 tools/fetch-cameras.py）。
+   * 只有后者才能回答"这个点位是不是最近才出现的"。
+   *
+   * 0 表示无此信息（老数据还没跑过带 firstSeenAt 的抓取脚本），此时不显示标识。
+   */
+  firstSeenAt?: number
 }
 
 /** 一次取点的结果 */

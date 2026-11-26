@@ -1,5 +1,5 @@
 /**
- * 京行地图 - 地图内核封装（纯逻辑，不含 UI）
+ * 京行 - 地图内核封装（纯逻辑，不含 UI）
  *
  * 【为什么是 class 而不是 @Component】
  * 实测结论：MapComponent 放在独立的 @Component struct 里时（哪怕那个 struct 的 build()
@@ -53,13 +53,9 @@ import { BusinessError } from '@kit.BasicServicesKit'
 import { hilog } from '@kit.PerformanceAnalysisKit'
 import { image } from '@kit.ImageKit'
 import {
-  COLOR_ACCENT_LIGHT,
-  COLOR_CAMERA_INNER_PERMIT,
-  COLOR_CAMERA_OUTER_PERMIT,
-  COLOR_CAMERA_PEAK_HOURS,
-  COLOR_CAMERA_STOPPED,
-  COLOR_STATUS_SUCCESS,
-  COLOR_STATUS_WARNING
+  CANVAS_ACCENT_LIGHT,
+  CANVAS_ENDPOINT_DEST,
+  CANVAS_ENDPOINT_START
 } from '../utils/AppTheme'
 import {
   CameraClass,
@@ -76,6 +72,8 @@ import {
 } from '../models/MapDataSource'
 import { VerifyStatus } from '../models/RoadModel'
 import { AvoidFailedCluster } from '../services/RouteService'
+// 抽稀算法与地图引擎无关，抽到独立文件供点位管线共用
+import { thinByGrid as thinGridShared } from './MarkerThinning'
 import {
   BASE_DPI,
   buildIconPixels,
@@ -164,17 +162,55 @@ const HIGHLIGHT_DOT_SIZE: number = 24
 /** 圆点内芯与光晕的半径差（vp），即白边宽度 */
 const MARKER_DOT_RING: number = 2
 
-/** 路线折线颜色（ARGB）：主选为主题蓝，备选为半透明灰蓝 */
-const ROUTE_LINE_MAIN_COLOR: number = 0xFF65B8FF
-const ROUTE_LINE_ALT_COLOR: number = 0x6690A4B5
+/**
+ * 路线折线配色（ARGB）。
+ *
+ * 【为什么是"白描边 + 蓝线芯"双层】底图里灰色道路、浅色街区、水系都偏灰白，
+ * 单层蓝色线在浅色底图上对比度不足，缩远后几乎糊成一条。主流地图（高德/百度/
+ * 花瓣）都用地色描边把线从底图上"抠"出来，这里用白色描边（比深色描边更贴合
+ * 浅色底图，也不会在夜间深色底图上变成一条黑边）。描边比线芯宽 4vp，两侧各露
+ * 2vp，视觉上是一条干净的白边蓝线。
+ */
+const ROUTE_LINE_MAIN_COLOR: number = 0xFF1A73E8
+const ROUTE_LINE_MAIN_CASING_COLOR: number = 0xFFFFFFFF
+const ROUTE_LINE_ALT_COLOR: number = 0xCC8E9AA6
+const ROUTE_LINE_ALT_CASING_COLOR: number = 0xE6FFFFFF
 /** 路线折线宽度（vp）：主选粗、备选细，视觉区分主备方案 */
-const ROUTE_LINE_MAIN_WIDTH: number = 9
-const ROUTE_LINE_ALT_WIDTH: number = 5
-/** 应用内导航中"已走过 / 尚未到达"整段路线的底色（ARGB）：淡蓝，压在亮蓝导航段下面 */
-const ROUTE_LINE_NAV_BASE_COLOR: number = 0x9964B4F0
-/** 应用内导航"剩余路径"段颜色（ARGB）：亮蓝，与整条路线底色形成对比 */
-const ROUTE_LINE_NAV_HEAD_COLOR: number = 0xFF1F7FE8
-const ROUTE_LINE_NAV_HEAD_WIDTH: number = 11
+const ROUTE_LINE_MAIN_WIDTH: number = 14
+const ROUTE_LINE_ALT_WIDTH: number = 9
+/** 描边宽度 = 线芯 + 4vp（每侧露出 2vp） */
+const ROUTE_LINE_CASING_EXTRA_WIDTH: number = 4
+/**
+ * 路线层级：描边在下、线芯在上，且整体高于全部标记点（标记 zIndex 默认 0），
+ * 保证路口密集处线不会被图标盖断。主选与备选各自一组，主选数值更大。
+ */
+const ROUTE_Z_ALT_CASING: number = 100
+const ROUTE_Z_ALT_LINE: number = 101
+const ROUTE_Z_MAIN_CASING: number = 110
+const ROUTE_Z_MAIN_LINE: number = 111
+
+/**
+ * 路线端点图钉（起 / 终）的尺寸与层级。
+ *
+ * 【为什么图钉的 zIndex 要高于折线】折线是 100+，本来就压在所有标记点之上
+ * （见上面 ROUTE_Z_* 的说明），目的是让密集路口的线不被摄像头图标切断。
+ * 端点图钉如果沿用标记默认的 0，尖端会被 14vp 宽的线芯盖住，看着像悬空色块。
+ * 给它 120，线端藏进图钉底部，视觉上"这条线从这个钉接到那个钉"。
+ */
+const ROUTE_ENDPOINT_PIN_WIDTH: number = 34
+const ROUTE_ENDPOINT_PIN_HEIGHT: number = 44
+const ROUTE_Z_ENDPOINT_MARKER: number = 120
+/** 尖端在图标高度上的位置（图钉尖对准坐标点，不是图标中心） */
+const ROUTE_ENDPOINT_ANCHOR_V: number = 0.95
+
+/**
+ * 应用内导航：已行驶段置灰、未行驶段亮蓝，剩余段再叠一层白描边。
+ * 进度切片与主选线同宽同色，切换"规划 → 导航"时视觉不跳变。
+ */
+const ROUTE_LINE_NAV_BASE_COLOR: number = 0xFFBFC8D2
+const ROUTE_LINE_NAV_REMAIN_CASING_COLOR: number = 0xFFFFFFFF
+const ROUTE_LINE_NAV_HEAD_COLOR: number = 0xFF1A73E8
+const ROUTE_LINE_NAV_HEAD_WIDTH: number = 14
 
 /** 弧长折算用的地球近似半径（米）与弧度换算（导航进度描线切片用） */
 const NAV_EARTH_RADIUS_M: number = 6371000
@@ -185,8 +221,6 @@ const AVOID_FAIL_CIRCLE_STROKE: number = 0xFFE64340
 const AVOID_FAIL_CIRCLE_FILL: number = 0x26E64340
 const AVOID_FAIL_CIRCLE_STROKE_WIDTH: number = 6
 
-/** 标记碰撞优先级（Map Kit MarkerOptions.priority：值越小越优先，范围 0~65535）。 */
-const MARKER_PRIORITY: number = 100
 /** "我的位置"标记优先级，高于全部业务点位 */
 const MY_LOCATION_PRIORITY: number = 0
 
@@ -218,7 +252,6 @@ class DataClusterItem extends mapCommon.ClusterItem {
     this.data = data
   }
 }
-
 /** 看门狗：超过该时长仍未就绪就判定失败，给出可操作的提示 */
 const WATCHDOG_MS: number = 20000
 
@@ -319,18 +352,50 @@ export class MapEngine {
   onMarkerCountChange: (count: number) => void = () => {}
 
   private ctrl: map.MapComponentController | undefined = undefined
+  /**
+   * 生命周期代际：attach/dispose/resetForReload 每次递增。
+   * 健康检查在 await 坐标转换期间、事件回调在重载之后触发时，
+   * 捕获的旧代际与当前不一致就说明控制器已换/页面已销毁，
+   * 旧回调不得再把新生命周期标 READY 或触发旧视口加载。
+   */
+  private lifecycleSeq: number = 0
   private ready: MapReadyState = MapReadyState.INITIALIZING
   private detail: string = ''
   /** 路线模式当前画在图上的折线（备选 + 主选），退出/重画时整体移除 */
   private routePolylines: Array<map.MapPolyline> = []
+  /**
+   * 路线端点图钉（起 / 终）。随 clearRouteLines 一起清（退出路线模式/切换方案）。
+   * 导航过程中不会被动到：导航描线走 beginNavProgressLine / updateNavProgressLine，
+   * 只碰自己那三条线，不经过 clearRouteLines。
+   * 起点图钉只在"手改过起点"时才放：起点默认是当前位置，那里已经有蓝色定位点，
+   * 再压一个绿钉是重复信息。
+   */
+  private routeDestMarker: map.Marker | undefined = undefined
+  private routeOriginMarker: map.Marker | undefined = undefined
+  private routeDestIcon: image.PixelMap | undefined = undefined
+  private routeOriginIcon: image.PixelMap | undefined = undefined
+  /**
+   * 导航描线的三条线：描边（整条）/ 已走段（整条）/ 剩余段。
+   * 导航开始时建一次，之后每次进度更新只对剩余段 setPoints——不重建，才不会闪。
+   */
+  private navCasingLine: map.MapPolyline | undefined = undefined
+  private navBaseLine: map.MapPolyline | undefined = undefined
+  private navHeadLine: map.MapPolyline | undefined = undefined
   /** 规避失败时圈出的在拍点位簇红圈，切换方案/退出路线模式时移除 */
   private avoidCircles: Array<map.MapCircle> = []
+  /** 红圈绘制代际：addCircle 返回前发生清理时，迟到句柄立即移除 */
+  private avoidDrawSeq: number = 0
   private watchdogTimer: number = -1
   private healthTimer: number = -1
   private healthAttempt: number = 0
   private lastCommandSeq: number = 0
   private markersEnabled: boolean = true
   private trafficEnabled: boolean = false
+  /**
+   * 当前底图类型（Map Kit 自带"地图图层"：标准/地形/卫星/混合）。
+   * 记住选择是为了地图重载（销毁重建）后能恢复，不回退到默认标准图。
+   */
+  private mapType: mapCommon.MapType = mapCommon.MapType.STANDARD
   /** 摄像头类别筛选：渲染前按它过滤数据源点位（自定义点位不受影响） */
   private cameraFilter: CameraFilterKind = CameraFilterKind.ALL
   private provider: MapMarkerProvider | null = null
@@ -345,24 +410,48 @@ export class MapEngine {
   private myLocationMarkerPos: GeoPoint | undefined = undefined
   /** Map Kit 自带"我的位置"图层（蓝色定位点）是否已开启。开启后不再重复画自定义标记。 */
   private myLocationLayerOn: boolean = false
-  private appliedMarkers: Map<string, map.Marker> = new Map<string, map.Marker>()
-  private sdkIdToDataId: Map<string, string> = new Map<string, string>()
-  /** dataId → 点位完整数据，点击标记时据此识别对应地点 */
-  private dataById: Map<string, MapMarkerData> = new Map<string, MapMarkerData>()
   /**
-   * 用户主动添加的点位（"加标记"、违法短信解析结果）。
-   * 刷新、类别筛选只同步数据源点位；用户点位在每次同步后补画，
-   * 不会因刷新凭空消失。
+   * 应用当前是否在前台。由页面根据 EntryAbility 的前后台信号写入。
+   * 退后台必须关掉"我的位置"图层——连续定位与方向跟随都会持有定位/传感器资源，
+   * 应用市场按"应用退后台禁止使用传感器"直接驳回（见 setForeground）。
    */
-  private userMarkers: Map<string, MapMarkerData> = new Map<string, MapMarkerData>()
+  private foreground: boolean = true
   /** 圆点图标缓存（颜色 → PixelMap），密集点位复用同一份图标，不逐点重画 */
   private dotIconCache: Map<string, image.PixelMap> = new Map<string, image.PixelMap>()
+  /**
+   * WGS84 → 底图坐标的对齐缓存（坐标串 → 对齐结果）。
+   * 【为什么必须缓存】对齐走的是 map.rectifyCoordinate，那是一次服务端调用；
+   * 点位坐标永远不变，却每次重渲染都要重新问一遍——它一旦慢（真机走网络时
+   * 可能是几百毫秒到秒级），整个点位刷新就被它拖住，表现就是"点位半天不出来"。
+   * 按坐标串缓存后，同一批点位只在第一次渲染付一次代价。
+   */
+  private rectifyCache: Map<string, mapCommon.LatLng> = new Map<string, mapCommon.LatLng>()
   /** 数据源点位的聚合图层（ClusterOverlay，拆分显示：距离阈值 1vp，仅近完全重叠点合并成双层圆点提示） */
   private clusterOverlay: map.ClusterOverlay | null = null
-  /** 聚合图层内的数据源点位数（计数时与 appliedMarkers 相加） */
+  /**
+   * 坐标串 → 点位数据。点击回调里**只能靠坐标回查**，不能靠 `instanceof DataClusterItem`：
+   * 聚合图层跑在独立的 mapservice 进程里，回传的 ClusterItem 是重新构造的普通对象，
+   * 子类身份和自定义字段（data）都已经丢了——靠 instanceof 判定的点击处理会静默什么都不做。
+   */
+  private clusterItemData: Map<string, MapMarkerData> = new Map<string, MapMarkerData>()
+  /** 聚合图层内的数据源点位数 */
   private clusterItemCount: number = 0
   /** 聚合同步序号：防止多次 syncMarkers 并发交错导致旧结果覆盖新结果 */
   private clusterSyncSeq: number = 0
+  /**
+   * 点位请求序号：renderMarkers 发起 fetch 之前分配。
+   * 慢旧视口的 fetch 晚完成时会拿到比快新视口更大的序号（若在完成后分配），
+   * 导致旧数据清除并覆盖新视口点位；提前分配后，fetch 完成时先比对序号，
+   * 不是最新的请求直接丢弃，无权调用 applyEmpty/syncMarkers。
+   */
+  private markerRequestSeq: number = 0
+  /**
+   * 路线折线绘制代际：showRouteLines/beginNavProgressLine/clearRouteLines/dispose
+   * 每次调用都递增。addPolyline 是异步的，清理后旧绘制仍可能继续向
+   * routePolylines 追加句柄——捕获序号的旧绘制在每个 await 后校验，
+   * 失效时立即移除刚创建的句柄并返回。
+   */
+  private routeDrawSeq: number = 0
   /** getCustomIcon 回调累计次数（性能打点：观察 SDK 图标请求的总量与节奏） */
   private clusterIconCallCount: number = 0
   /** getCustomIcon 首次回调时间戳（配合次数算速率） */
@@ -381,6 +470,10 @@ export class MapEngine {
   private highlightMarker: map.Marker | undefined
   /** 搜索结果高亮图标（靶心样式，单例缓存） */
   private highlightIcon: image.PixelMap | undefined
+  /** 手动途经点标记（与路线面板联动，按添加顺序编号） */
+  private viaWaypointMarkers: Array<map.Marker> = []
+  /** 手动避让点标记（与路线面板联动，按添加顺序编号，琥珀色与途经点的品牌蓝区分） */
+  private avoidPointMarkers: Array<map.Marker> = []
 
   /** 当前是否已就绪。页面用它决定按钮是否可点。 */
   isReady(): boolean {
@@ -391,9 +484,9 @@ export class MapEngine {
     return this.ready
   }
 
-  /** 当前已画上的数据源标记数量（"我的位置"标记不计入）。聚合图层与普通标记合计。 */
+  /** 当前已画上的数据源标记数量（"我的位置"标记不计入）。 */
   markerCount(): number {
-    return this.clusterItemCount + this.appliedMarkers.size
+    return this.clusterItemCount
   }
 
   /** 调试用：内部状态的可读快照 */
@@ -425,8 +518,11 @@ export class MapEngine {
    * 任何一处抛异常都会被原生层静默吞掉，导致后面全部逻辑"人间蒸发"。
    */
   attach(ctrl: map.MapComponentController): void {
+    // 新控制器 = 新生命周期：旧控制器的事件/健康检查回调全部作废
+    this.lifecycleSeq += 1
+    const attachSeq: number = this.lifecycleSeq
     this.ctrl = ctrl
-    logi('attach uid=' + this.uid)
+    logi('attach uid=' + this.uid + ' seq=' + attachSeq)
     try {
       this.bindEvents(ctrl)
     } catch (err) {
@@ -437,9 +533,44 @@ export class MapEngine {
     } catch (err) {
       logw('setTrafficEnabled on attach failed: ' + sv(err))
     }
+    // 恢复用户上一次选择的底图类型（默认 STANDARD 时也无副作用）
+    try {
+      ctrl.setMapType(this.mapType)
+    } catch (err) {
+      logw('setMapType on attach failed: ' + sv(err))
+    }
+    // 启用 Map Kit 内置"回到当前位置"按钮：
+    // 它在地图上常驻右下角（系统默认位置）。
+    //
+    // 【权限必须由应用申请，SDK 不会代劳】SDK 跑在独立 mapservice 进程里，
+    // 拿不到应用的 UIAbility 上下文，无法替应用拉起权限弹窗——
+    // 未授权时点击内置按钮 SDK 只会静默失败（表现就是"点了没反应"）。
+    // 权限申请由下方 myLocationButtonClick 回调交给应用层处理
+    // （见 MapEngineBindings.onNativeMyLocationClick → autoLocate(false)）。
+    //
+    // 【必须同时开 myLocationEnabled】只开 setMyLocationControlsEnabled(true)
+    // 按钮会显示但点击没反应——SDK 内部要拿到定位图层开启状态才响应点击。
+    // 未授予权限时调用 setMyLocationEnabled(true) 是安全的：不会自动弹框。
+    try {
+      ctrl.setMyLocationControlsEnabled(true)
+    } catch (err) {
+      logw('setMyLocationControlsEnabled failed: ' + sv(err))
+    }
+    this.myLocationLayerOn = true
+    this.applyMyLocationLayer(ctrl)
+
+    // 内置按钮点击回调：SDK 不申请权限也不定位（未授权时），
+    // 一切交给应用层（onNativeMyLocationClick → autoLocate(false)）。
+    try {
+      ctrl.on('myLocationButtonClick', () => {
+        this.handleNativeMyLocationClick()
+      })
+    } catch (err) {
+      logw('on myLocationButtonClick failed: ' + sv(err))
+    }
     // mapLoad 可能已在控制器回调前派发完（缓存命中的快路径），健康检查兜底
     try {
-      this.scheduleHealthCheck()
+      this.scheduleHealthCheck(attachSeq)
     } catch (err) {
       loge('scheduleHealthCheck threw: ' + sv(err))
     }
@@ -473,12 +604,21 @@ export class MapEngine {
 
   /** 页面销毁时清理，避免动画/定时器在组件销毁后继续跑 */
   dispose(): void {
+    // 生命周期代际 +1：旧控制器的事件/健康检查回调一律作废
+    this.lifecycleSeq += 1
+    // 绘制代际 +1：dispose 后还在 await 的折线绘制不得再登记句柄
+    this.routeDrawSeq += 1
+    this.markerRequestSeq += 1
+    this.clusterSyncSeq += 1
+    this.clearRouteLines()
+    this.clearAvoidFailureCircles()
     this.clearTimers()
     this.applyEmpty()
     this.clearSearchHighlight()
     this.removeMyLocationMarker()
     this.releaseDotIcons()
     this.releaseHighlightIcon()
+    this.releaseEndpointIcons()
     const ctrl = this.ctrl
     if (ctrl !== undefined) {
       try {
@@ -497,6 +637,14 @@ export class MapEngine {
    * 与 dispose 的区别：不清 provider / 开关等配置，只是回到"等待新控制器"的状态。
    */
   resetForReload(): void {
+    // 生命周期代际 +1：旧控制器的事件/健康检查回调一律作废
+    this.lifecycleSeq += 1
+    // 绘制代际 +1：重载后旧控制器的折线绘制一律失效
+    this.routeDrawSeq += 1
+    this.markerRequestSeq += 1
+    this.clusterSyncSeq += 1
+    this.clearRouteLines()
+    this.clearAvoidFailureCircles()
     this.clearTimers()
     this.applyEmpty()
     this.removeMyLocationMarker()
@@ -529,20 +677,26 @@ export class MapEngine {
    * 为什么不能只靠 getCameraPosition：鉴权失败时它照样返回正常值（PROBE-2 实测）。
    * 所以这里组合两个信号：内核活着（camera 可读）+ 云端可达且鉴权通过（rectify 成功）。
    */
-  private scheduleHealthCheck(): void {
+  private scheduleHealthCheck(lifeSeq?: number): void {
     if (this.healthTimer !== -1) {
       clearTimeout(this.healthTimer)
       this.healthTimer = -1
     }
+    const seq: number = lifeSeq === undefined ? this.lifecycleSeq : lifeSeq
     this.healthTimer = setTimeout(() => {
       this.healthTimer = -1
-      this.runHealthCheck().catch((err: Object) => {
+      this.runHealthCheck(seq).catch((err: Object) => {
         loge('runHealthCheck threw: ' + sv(err))
       })
     }, HEALTH_DELAY_MS)
   }
 
-  private async runHealthCheck(): Promise<void> {
+  private async runHealthCheck(lifeSeq: number): Promise<void> {
+    // 代际不符：重载/销毁已经把这一轮健康检查作废，旧控制器不得再干预新生命周期
+    if (lifeSeq !== this.lifecycleSeq) {
+      logi('health check dropped: stale lifecycle seq=' + lifeSeq + ' current=' + this.lifecycleSeq)
+      return
+    }
     if (this.ready !== MapReadyState.INITIALIZING) {
       return
     }
@@ -557,7 +711,7 @@ export class MapEngine {
       if (this.healthAttempt >= HEALTH_MAX_ATTEMPTS) {
         this.fail('地图控件初始化异常，请点击下方"重载地图"重试')
       } else {
-        this.scheduleHealthCheck()
+        this.scheduleHealthCheck(lifeSeq)
       }
       return
     }
@@ -576,7 +730,7 @@ export class MapEngine {
       if (this.healthAttempt >= HEALTH_MAX_ATTEMPTS) {
         this.fail('地图引擎长时间未就绪，请点击下方"重载地图"重试')
       } else {
-        this.scheduleHealthCheck()
+        this.scheduleHealthCheck(lifeSeq)
       }
       return
     }
@@ -588,6 +742,12 @@ export class MapEngine {
           { coordinateType: mapCommon.CoordinateType.WGS84, location: BEIJING_CENTER }
         ]
         const out: Array<mapCommon.CoordinateLatLng> = await map.rectifyCoordinate(this.context, ask)
+        // await 期间可能发生重载/销毁：代际与控制器身份都要重新确认，
+        // 否则旧控制器会把新生命周期错误标记为 READY
+        if (lifeSeq !== this.lifecycleSeq || this.ctrl !== ctrl) {
+          logi('health catch-up dropped: lifecycle changed during rectify')
+          return
+        }
         if (out !== undefined && out.length > 0 && out[0].location !== undefined) {
           logi('health catch-up: kernel alive + cloud auth ok, mapLoad missed (race)')
           this.markReady(ctrl, 'health catch-up')
@@ -595,6 +755,10 @@ export class MapEngine {
         }
         logw('health check: rectify returned empty, keep waiting')
       } catch (err) {
+        if (lifeSeq !== this.lifecycleSeq || this.ctrl !== ctrl) {
+          logi('health failure dropped: lifecycle changed during rectify')
+          return
+        }
         const e = err as BusinessError
         if (e.code === MAP_ERR_AUTH_FAILED || e.code === MAP_ERR_NOT_ENABLED) {
           this.fail('地图服务鉴权未通过（错误码 ' + sv(e.code) + '），请检查 AGC 地图服务配置与签名')
@@ -607,11 +771,14 @@ export class MapEngine {
     }
 
     // 网络/其他原因：不算失败，继续等下一轮或看门狗
+    if (lifeSeq !== this.lifecycleSeq || this.ctrl !== ctrl) {
+      return
+    }
     this.healthAttempt += 1
     if (this.healthAttempt >= HEALTH_MAX_ATTEMPTS) {
       this.fail('地图加载超时，请检查网络后重试')
     } else {
-      this.scheduleHealthCheck()
+      this.scheduleHealthCheck(lifeSeq)
     }
   }
 
@@ -629,8 +796,10 @@ export class MapEngine {
     logi('[READY] source=' + source)
     this.onReadyStateChange(MapReadyState.READY, '')
     this.pushViewState(ctrl)
-    // 不立即按初始相机（城市视野）全量加载——那会把六千点位全交给 ClusterOverlay，
-    // SDK 出首点要等数秒。挂起首刷，等定位把相机带到目标位置后由 cameraIdle 按视口加载。
+    // 【就绪即画，不等定位】原实现挂起首刷、等定位把相机带走后由 cameraIdle 加载，
+    // 等不到就走 3 秒兜底——用户看到的就是"地图出来了、点位半天不来"。
+    // 现在地图就绪时视口已经可用，直接按当前视口画一遍（实测 40~50ms，
+    // 城市视野 6000 多点经网格抽稀后约 470 个，addClusterOverlay 4ms）。
     this.scheduleInitialRender()
   }
 
@@ -654,11 +823,20 @@ export class MapEngine {
     logi('bindEvents: eventManager=' + (events === undefined ? 'undef' : 'ok'))
 
     events.on('mapLoad', () => {
+      // 旧控制器迟到的 mapLoad 不得把新生命周期标 READY（重载后两个控制器并存）
+      if (this.ctrl !== ctrl) {
+        logi('event mapLoad dropped: stale controller')
+        return
+      }
       logi('event mapLoad')
       this.markReady(ctrl, 'mapLoad event')
     })
 
     events.on('cameraIdle', () => {
+      // 同上：旧控制器的 cameraIdle 不得触发新生命周期的视口加载
+      if (this.ctrl !== ctrl) {
+        return
+      }
       this.pushViewState(ctrl)
       this.onCameraIdle(ctrl)
     })
@@ -666,6 +844,9 @@ export class MapEngine {
     logi('bindEvents: mapLoad + cameraIdle registered')
 
     events.on('markerClick', (marker: map.Marker) => {
+      if (this.ctrl !== ctrl) {
+        return
+      }
       if (this.myLocationMarker !== undefined && marker.getId() === this.myLocationMarker.getId()) {
         const pos = this.myLocationMarkerPos
         if (pos !== undefined) {
@@ -683,13 +864,6 @@ export class MapEngine {
           this.onMarkerClick(myLocData)
         }
         return
-      }
-      const dataId: string | undefined = this.sdkIdToDataId.get(marker.getId())
-      if (dataId !== undefined) {
-        const data: MapMarkerData | undefined = this.dataById.get(dataId)
-        if (data !== undefined) {
-          this.onMarkerClick(data)
-        }
       }
     })
 
@@ -709,6 +883,9 @@ export class MapEngine {
     // 内部一旦抛异常会被原生层静默吞掉，表现为"事件根本没派发"——
     // 排查时极易误判成 SDK 不支持。日志里必须留得下痕迹。
     events.on('poiClick', (poi: mapCommon.Poi) => {
+      if (this.ctrl !== ctrl) {
+        return
+      }
       try {
         logi('event poiClick: id=' + sv(poi.id) + ' name=' + sv(poi.name))
         this.onPoiClick({
@@ -728,6 +905,9 @@ export class MapEngine {
 
     // 长按地图空白处：回调位置坐标，由页面决定弹位置信息卡
     events.on('mapLongClick', (pos: mapCommon.LatLng) => {
+      if (this.ctrl !== ctrl) {
+        return
+      }
       try {
         logi('event mapLongClick: ' + sv(pos.latitude) + ',' + sv(pos.longitude))
         this.onMapLongClick({
@@ -742,6 +922,9 @@ export class MapEngine {
 
     // 单击地图空白处：页面用它收起信息卡
     events.on('mapClick', (pos: mapCommon.LatLng) => {
+      if (this.ctrl !== ctrl) {
+        return
+      }
       try {
         logi('event mapClick: ' + sv(pos.latitude) + ',' + sv(pos.longitude))
         this.onMapClick({
@@ -795,6 +978,11 @@ export class MapEngine {
     if (point.coord !== CoordSystem.WGS84) {
       return input
     }
+    const key: string = MapEngine.coordKey(point.latitude, point.longitude)
+    const hit: mapCommon.LatLng | undefined = this.rectifyCache.get(key)
+    if (hit !== undefined) {
+      return { latitude: hit.latitude, longitude: hit.longitude }
+    }
 
     if (this.context !== undefined) {
       try {
@@ -806,7 +994,9 @@ export class MapEngine {
           const fixed: mapCommon.LatLng = out[0].location
           logi('rectify wgs84(' + input.latitude + ',' + input.longitude + ') -> type=' +
             sv(out[0].coordinateType) + ' (' + fixed.latitude + ',' + fixed.longitude + ')')
-          return { latitude: fixed.latitude, longitude: fixed.longitude }
+          const result: mapCommon.LatLng = { latitude: fixed.latitude, longitude: fixed.longitude }
+          this.rectifyCache.set(key, result)
+          return { latitude: result.latitude, longitude: result.longitude }
         }
         logw('rectifyCoordinate returned empty result')
       } catch (err) {
@@ -820,12 +1010,22 @@ export class MapEngine {
         map.convertCoordinateSync(mapCommon.CoordinateType.WGS84, mapCommon.CoordinateType.GCJ02, input)
       logi('fallback convert wgs84(' + input.latitude + ',' + input.longitude + ') -> (' +
         local.latitude + ',' + local.longitude + ')')
-      return { latitude: local.latitude, longitude: local.longitude }
+      const result: mapCommon.LatLng = { latitude: local.latitude, longitude: local.longitude }
+      this.rectifyCache.set(key, result)
+      return { latitude: result.latitude, longitude: result.longitude }
     } catch (err) {
       const e = err as BusinessError
       loge('convertCoordinateSync failed: ' + sv(e.code) + ' ' + sv(e.message))
       return null
     }
+  }
+
+  /**
+   * 坐标缓存键：保留 6 位小数（约 0.1 米），足以区分不同点位，
+   * 又不会被浮点末位差异拆成两个键。
+   */
+  private static coordKey(lat: number, lng: number): string {
+    return lat.toFixed(6) + ',' + lng.toFixed(6)
   }
 
   /**
@@ -847,9 +1047,18 @@ export class MapEngine {
       out.push(null)
     }
     const wgsIndexes: Array<number> = []
+    // 命中缓存的不再进批量请求：点位坐标不变，对齐结果一次算定即可
+    const pending: Array<number> = []
     for (let i = 0; i < points.length; i++) {
       if (points[i].coord === CoordSystem.WGS84) {
         wgsIndexes.push(i)
+        const hit: mapCommon.LatLng | undefined =
+          this.rectifyCache.get(MapEngine.coordKey(points[i].latitude, points[i].longitude))
+        if (hit !== undefined) {
+          out[i] = { latitude: hit.latitude, longitude: hit.longitude }
+        } else {
+          pending.push(i)
+        }
       } else {
         out[i] = { latitude: points[i].latitude, longitude: points[i].longitude }
       }
@@ -859,9 +1068,9 @@ export class MapEngine {
     }
 
     // 批量权威换算（一次网络调用）
-    if (this.context !== undefined && wgsIndexes.length > 0) {
+    if (this.context !== undefined && pending.length > 0) {
       try {
-        const ask: Array<mapCommon.CoordinateLatLng> = wgsIndexes.map((idx: number): mapCommon.CoordinateLatLng => {
+        const ask: Array<mapCommon.CoordinateLatLng> = pending.map((idx: number): mapCommon.CoordinateLatLng => {
           return {
             coordinateType: mapCommon.CoordinateType.WGS84,
             location: { latitude: points[idx].latitude, longitude: points[idx].longitude }
@@ -869,9 +1078,13 @@ export class MapEngine {
         })
         const fixed: Array<mapCommon.CoordinateLatLng> = await map.rectifyCoordinate(this.context, ask)
         if (fixed !== undefined && fixed.length === ask.length) {
-          for (let i = 0; i < wgsIndexes.length; i++) {
+          for (let i = 0; i < pending.length; i++) {
             if (fixed[i].location !== undefined) {
-              out[wgsIndexes[i]] = { latitude: fixed[i].location.latitude, longitude: fixed[i].location.longitude }
+              const aligned: mapCommon.LatLng =
+                { latitude: fixed[i].location.latitude, longitude: fixed[i].location.longitude }
+              out[pending[i]] = aligned
+              this.rectifyCache.set(
+                MapEngine.coordKey(points[pending[i]].latitude, points[pending[i]].longitude), aligned)
             }
           }
         } else {
@@ -901,13 +1114,19 @@ export class MapEngine {
   // ==============================
 
   /**
-   * 画路线：备选灰细线先画、主选蓝粗线后画（后画的覆盖在上层）。
+   * 画路线：先画全部备选、再画主选（主选在最上层，不会被备选压住）。
    * 重复调用自动清掉旧线再画。折线坐标必须是底图坐标系
    * （navi 路径规划返回的 overviewPolyline 本身就是，直接可用）。
+   *
+   * showOriginPin 为 true 时给起点也放一个绿「起」钉。调用方按
+   * "起点是否手改过"（routeOriginOverride !== null）传值：默认起点是当前位置，
+   * 那里已经有蓝色定位点，再压一个绿钉是重复信息。
    */
   async showRouteLines(primary: mapCommon.LatLng[],
-    alternatives: Array<mapCommon.LatLng[]>): Promise<boolean> {
+    alternatives: Array<mapCommon.LatLng[]>,
+    showOriginPin: boolean = false): Promise<boolean> {
     this.clearRouteLines()
+    const drawSeq: number = this.routeDrawSeq
     const ctrl = this.ctrl
     if (ctrl === undefined || this.ready !== MapReadyState.READY) {
       logw('showRouteLines dropped: not ready')
@@ -919,24 +1138,33 @@ export class MapEngine {
         if (pts.length < 2) {
           continue
         }
-        const alt: map.MapPolyline = await ctrl.addPolyline({
-          points: pts,
-          clickable: false,
-          color: ROUTE_LINE_ALT_COLOR,
-          width: ROUTE_LINE_ALT_WIDTH
-        })
-        this.routePolylines.push(alt)
+        await this.drawCasedLine(ROUTE_LINE_ALT_COLOR, ROUTE_LINE_ALT_CASING_COLOR,
+          ROUTE_LINE_ALT_WIDTH, ROUTE_Z_ALT_CASING, ROUTE_Z_ALT_LINE, pts, drawSeq)
+        if (drawSeq !== this.routeDrawSeq) {
+          return false
+        }
       }
       if (primary.length >= 2) {
-        const main: map.MapPolyline = await ctrl.addPolyline({
-          points: primary,
-          clickable: false,
-          color: ROUTE_LINE_MAIN_COLOR,
-          width: ROUTE_LINE_MAIN_WIDTH
-        })
-        this.routePolylines.push(main)
+        await this.drawCasedLine(ROUTE_LINE_MAIN_COLOR, ROUTE_LINE_MAIN_CASING_COLOR,
+          ROUTE_LINE_MAIN_WIDTH, ROUTE_Z_MAIN_CASING, ROUTE_Z_MAIN_LINE, primary, drawSeq)
+        if (drawSeq !== this.routeDrawSeq) {
+          return false
+        }
+        // 终点图钉取主选折线的最后一个点：那是 navi 把终点吸附到路网后的真实落点，
+        // 比用户输入的地址坐标更贴合画出来的线（输入点常常落在路中间或院内）。
+        await this.showRouteDestMarker(primary[primary.length - 1], drawSeq)
+        if (drawSeq !== this.routeDrawSeq) {
+          return false
+        }
+        // 起点同理取第一个点；只有手改过起点才放钉
+        if (showOriginPin) {
+          await this.showRouteOriginMarker(primary[0], drawSeq)
+          if (drawSeq !== this.routeDrawSeq) {
+            return false
+          }
+        }
       }
-      logi('route lines drawn: alt=' + (this.routePolylines.length - 1) + ' primary=1')
+      logi('route lines drawn: alt=' + (this.routePolylines.length - 2) + ' primary=1')
       return true
     } catch (err) {
       const e = err as BusinessError
@@ -945,8 +1173,65 @@ export class MapEngine {
     }
   }
 
-  /** 清除路线折线（进入/退出路线模式、切换方案时调用） */
+  /**
+   * 画一条"白描边 + 彩色线芯"的双层折线，句柄全部收进 routePolylines。
+   *
+   * 【为什么不是画完再 append】Map Kit 的 addPolyline 是异步的，两个 await 并行
+   * 时返回顺序不保证，反了就会出现"描边盖住线芯、整条路变白"。这里严格
+   * 顺序 await，描边先落地。
+   */
+  private async drawCasedLine(color: number, casingColor: number, width: number,
+    zCasing: number, zLine: number, points: mapCommon.LatLng[], drawSeq: number): Promise<void> {
+    const ctrl = this.ctrl
+    if (ctrl === undefined) {
+      return
+    }
+    const casing: map.MapPolyline = await ctrl.addPolyline({
+      points: points,
+      clickable: false,
+      color: casingColor,
+      width: width + ROUTE_LINE_CASING_EXTRA_WIDTH,
+      zIndex: zCasing,
+      startCap: mapCommon.CapStyle.ROUND,
+      endCap: mapCommon.CapStyle.ROUND,
+      jointType: mapCommon.JointType.ROUND
+    })
+    // await 返回时代际可能已变（清理/重画/销毁）：句柄不再登记，
+    // 立即移除，防止"清理后旧线落地"的残留
+    if (drawSeq !== this.routeDrawSeq) {
+      this.removePolylineQuietly(casing)
+      return
+    }
+    this.routePolylines.push(casing)
+    const line: map.MapPolyline = await ctrl.addPolyline({
+      points: points,
+      clickable: false,
+      color: color,
+      width: width,
+      zIndex: zLine,
+      startCap: mapCommon.CapStyle.ROUND,
+      endCap: mapCommon.CapStyle.ROUND,
+      jointType: mapCommon.JointType.ROUND
+    })
+    if (drawSeq !== this.routeDrawSeq) {
+      this.removePolylineQuietly(line)
+      return
+    }
+    this.routePolylines.push(line)
+  }
+
+  private removePolylineQuietly(polyline: map.MapPolyline): void {
+    try {
+      polyline.remove()
+    } catch (err) {
+      logw('stale polyline remove failed: ' + sv(err))
+    }
+  }
+
+  /** 清除路线折线、两端图钉与导航描线（进入/退出路线模式、切换方案时调用） */
   clearRouteLines(): void {
+    // 代际 +1：任何还在 await addPolyline 的旧绘制不得再登记句柄
+    this.routeDrawSeq += 1
     for (let i = 0; i < this.routePolylines.length; i++) {
       try {
         this.routePolylines[i].remove()
@@ -955,63 +1240,315 @@ export class MapEngine {
       }
     }
     this.routePolylines = []
+    this.clearRouteDestMarker()
+    this.clearRouteOriginMarker()
+    this.clearNavProgressLine()
   }
 
   /**
-   * 应用内导航描线：整条路线铺一层淡蓝底，再把"起点 → 当前投影点"已行驶段叠亮蓝，
-   * 走到哪、还剩多远一眼可见。Map Kit 单条 polyline 只有一种颜色，所以进度段按
-   * 折线点切片单独画一条（两段共用同一批点位，接缝处严丝合缝）。
-   * 传空数组即清除；与 showRouteLines 共用 routePolylines 句柄，切换方案/退出
-   * 路线时由 clearRouteLines 统一清掉，不会残留。
+   * 放一个端点图钉。坐标已是底图坐标系（navi 返回的 overviewPolyline 点）。
+   * drawSeq 用来丢弃迟到句柄：addMarker 是异步的，绘制途中用户切方案/退出，
+   * 这个迟到的图钉必须立刻移除，否则会留在图上指向上一轮的位置。
+   * 返回 undefined 表示没放成（控制器未就绪 / 抛错 / 已过期），调用方据此决定要不要记句柄。
    */
-  async showNavProgressLine(points: mapCommon.LatLng[], traveledM: number): Promise<boolean> {
-    this.clearRouteLines()
+  private async placeEndpointMarker(p: mapCommon.LatLng, drawSeq: number,
+    title: string, icon: image.PixelMap | undefined): Promise<map.Marker | undefined> {
+    const ctrl = this.ctrl
+    if (ctrl === undefined) {
+      return undefined
+    }
+    try {
+      const marker: map.Marker = await ctrl.addMarker({
+        position: { latitude: p.latitude, longitude: p.longitude },
+        title: title,
+        clickable: false,
+        anchorU: 0.5,
+        anchorV: ROUTE_ENDPOINT_ANCHOR_V,
+        zIndex: ROUTE_Z_ENDPOINT_MARKER,
+        icon: icon
+      })
+      if (drawSeq !== this.routeDrawSeq) {
+        try {
+          marker.remove()
+        } catch (err) {
+          logw('stale endpoint marker remove failed: ' + sv(err))
+        }
+        return undefined
+      }
+      return marker
+    } catch (err) {
+      const e = err as BusinessError
+      loge('add ' + title + ' marker failed: ' + sv(e.code) + ' ' + sv(e.message))
+      return undefined
+    }
+  }
+
+  /** 放终点图钉 */
+  private async showRouteDestMarker(p: mapCommon.LatLng, drawSeq: number): Promise<void> {
+    this.clearRouteDestMarker()
+    const marker: map.Marker | undefined = await this.placeEndpointMarker(p, drawSeq,
+      '终点', this.getRouteDestIcon())
+    if (marker !== undefined) {
+      this.routeDestMarker = marker
+    }
+  }
+
+  /** 放起点图钉（只在手改过起点时调用，默认起点是当前位置、已有蓝色定位点） */
+  private async showRouteOriginMarker(p: mapCommon.LatLng, drawSeq: number): Promise<void> {
+    this.clearRouteOriginMarker()
+    const marker: map.Marker | undefined = await this.placeEndpointMarker(p, drawSeq,
+      '起点', this.getRouteOriginIcon())
+    if (marker !== undefined) {
+      this.routeOriginMarker = marker
+    }
+  }
+
+  /** 移除终点图钉（图标本体保留复用，不释放） */
+  private clearRouteDestMarker(): void {
+    if (this.routeDestMarker !== undefined) {
+      try {
+        this.routeDestMarker.remove()
+      } catch (err) {
+        logw('remove dest marker failed: ' + sv(err))
+      }
+      this.routeDestMarker = undefined
+    }
+  }
+
+  /** 移除起点图钉（图标本体保留复用，不释放） */
+  private clearRouteOriginMarker(): void {
+    if (this.routeOriginMarker !== undefined) {
+      try {
+        this.routeOriginMarker.remove()
+      } catch (err) {
+        logw('remove origin marker failed: ' + sv(err))
+      }
+      this.routeOriginMarker = undefined
+    }
+  }
+
+  /**
+   * 生成终点图钉（红底「终」），首次调用时绘制并缓存。
+   */
+  private getRouteDestIcon(): image.PixelMap | undefined {
+    if (this.routeDestIcon === undefined) {
+      this.routeDestIcon = this.drawEndpointPin('终', CANVAS_ENDPOINT_DEST)
+    }
+    return this.routeDestIcon
+  }
+
+  /** 生成起点图钉（绿底「起」），首次调用时绘制并缓存。 */
+  private getRouteOriginIcon(): image.PixelMap | undefined {
+    if (this.routeOriginIcon === undefined) {
+      this.routeOriginIcon = this.drawEndpointPin('起', CANVAS_ENDPOINT_START)
+    }
+    return this.routeOriginIcon
+  }
+
+  /**
+   * 画一个端点图钉：白描边 + 彩底 + 白芯 + 单字。
+   *
+   * 【配色跟路线面板对齐】面板里「起」是绿、「终」是红（EndpointRow 的配色），
+   * 图钉用同样的两个颜色，面板说去哪、图上就有一个同色落点，不用二次解释。
+   * 白色光晕圈沿用途经点/搜索靶心的做法，负责与底图和折线拉开层次。
+   */
+  private drawEndpointPin(label: string, color: string): image.PixelMap | undefined {
+    try {
+      const w: number = ROUTE_ENDPOINT_PIN_WIDTH
+      const h: number = ROUTE_ENDPOINT_PIN_HEIGHT
+      const offCanvas: OffscreenCanvas = new OffscreenCanvas(w, h)
+      const settings: RenderingContextSettings = new RenderingContextSettings(true)
+      const ctx: OffscreenCanvasRenderingContext2D = offCanvas.getContext('2d', settings)
+      const cx: number = w / 2
+      const r: number = w / 2 - 2
+      const cy: number = r + 2
+      // 白色光晕：比主体大 2vp
+      this.tracePin(ctx, cx, cy, r + 2, h - 1)
+      ctx.fillStyle = '#FFFFFF'
+      ctx.fill()
+      // 彩色主体
+      this.tracePin(ctx, cx, cy, r, h - 3)
+      ctx.fillStyle = color
+      ctx.fill()
+      // 白色内芯
+      ctx.fillStyle = '#FFFFFF'
+      ctx.beginPath()
+      ctx.arc(cx, cy, r - 6, 0, 6.28)
+      ctx.fill()
+      // 单字：白芯上对比清晰（字号压到白芯直径以内，不留出边）
+      ctx.fillStyle = color
+      ctx.font = 'bold ' + String(Math.round(w * 0.38)) + 'px sans-serif'
+      ctx.textAlign = 'center'
+      ctx.textBaseline = 'middle'
+      ctx.fillText(label, cx, cy + 1)
+      logi('endpoint pin icon created: ' + label)
+      return ctx.getPixelMap(0, 0, w, h)
+    } catch (err) {
+      logw('create endpoint pin icon failed: ' + sv(err))
+      return undefined
+    }
+  }
+
+  /**
+   * 描一条图钉路径：圆头（挖掉底部一段圆弧）+ 下方尖角，只描不填。
+   * 圆弧从 0.85π 画到 2.15π，正好绕开底部 0.3π 的缺口，两肩与尖角接得上。
+   */
+  private tracePin(ctx: OffscreenCanvasRenderingContext2D, cx: number, cy: number,
+    r: number, tipY: number): void {
+    ctx.beginPath()
+    ctx.arc(cx, cy, r, Math.PI * 0.85, Math.PI * 2.15)
+    ctx.lineTo(cx, tipY)
+    ctx.closePath()
+  }
+
+  /** 释放两个端点图钉的像素图（页面销毁时调用，否则占着两块位图内存） */
+  private releaseEndpointIcons(): void {
+    if (this.routeDestIcon !== undefined) {
+      try {
+        this.routeDestIcon.release()
+      } catch (err) {
+        logw('release dest icon failed: ' + sv(err))
+      }
+      this.routeDestIcon = undefined
+    }
+    if (this.routeOriginIcon !== undefined) {
+      try {
+        this.routeOriginIcon.release()
+      } catch (err) {
+        logw('release origin icon failed: ' + sv(err))
+      }
+      this.routeOriginIcon = undefined
+    }
+  }
+
+  /**
+   * 开始导航描线：整条路线先铺一层白描边、再铺一层灰底（= 已走过），
+   * "当前投影点 → 终点"的剩余段再叠一层亮蓝，剩余路程一眼可见。
+   * Map Kit 单条 polyline 只有一种颜色，所以进度段按折线点切片单独画。
+   *
+   * 【为什么三条线只建这一次】原来每次进度更新都是"清掉全部 → 重新 add 三条"。
+   * addPolyline 是异步的，remove 与 add 之间有一两帧画面上根本没有线；2 秒一次的
+   * tick 叠上 40 米的步长，视觉上就是"线一跳一跳地闪"。改成建一次之后：
+   * 描边和已走段覆盖整条路线、点永不变化，只有剩余段每次 setPoints 原地换点。
+   */
+  async beginNavProgressLine(points: mapCommon.LatLng[]): Promise<boolean> {
+    this.clearNavProgressLine()
+    const drawSeq: number = this.routeDrawSeq
     const ctrl = this.ctrl
     if (ctrl === undefined || this.ready !== MapReadyState.READY) {
-      logw('showNavProgressLine dropped: not ready')
+      logw('beginNavProgressLine dropped: not ready')
       return false
     }
     if (points.length < 2) {
       return true
     }
     try {
+      // 底盘白描边：剩余段与已行驶段共用同一条边，避免接缝处露出毛边
+      const casing: map.MapPolyline = await ctrl.addPolyline({
+        points: points,
+        clickable: false,
+        color: ROUTE_LINE_NAV_REMAIN_CASING_COLOR,
+        width: ROUTE_LINE_MAIN_WIDTH + ROUTE_LINE_CASING_EXTRA_WIDTH,
+        zIndex: ROUTE_Z_MAIN_CASING,
+        startCap: mapCommon.CapStyle.ROUND,
+        endCap: mapCommon.CapStyle.ROUND,
+        jointType: mapCommon.JointType.ROUND
+      })
+      if (drawSeq !== this.routeDrawSeq) {
+        this.removePolylineQuietly(casing)
+        return false
+      }
+      this.navCasingLine = casing
+      // 已行驶段：整条铺灰，剩余段再覆盖上去
       const base: map.MapPolyline = await ctrl.addPolyline({
         points: points,
         clickable: false,
         color: ROUTE_LINE_NAV_BASE_COLOR,
-        width: ROUTE_LINE_MAIN_WIDTH
+        width: ROUTE_LINE_MAIN_WIDTH,
+        zIndex: ROUTE_Z_MAIN_LINE,
+        startCap: mapCommon.CapStyle.ROUND,
+        endCap: mapCommon.CapStyle.ROUND,
+        jointType: mapCommon.JointType.ROUND
       })
-      this.routePolylines.push(base)
-      const head: mapCommon.LatLng[] = MapEngine.sliceByArclen(points, traveledM)
-      if (head.length >= 2) {
-        const done: map.MapPolyline = await ctrl.addPolyline({
-          points: head,
-          clickable: false,
-          color: ROUTE_LINE_NAV_HEAD_COLOR,
-          width: ROUTE_LINE_NAV_HEAD_WIDTH
-        })
-        this.routePolylines.push(done)
+      if (drawSeq !== this.routeDrawSeq) {
+        this.removePolylineQuietly(base)
+        return false
       }
+      this.navBaseLine = base
+      // 剩余段：先按整条建出来，第一次 update 就会换成真正的剩余点
+      const head: map.MapPolyline = await ctrl.addPolyline({
+        points: points,
+        clickable: false,
+        color: ROUTE_LINE_NAV_HEAD_COLOR,
+        width: ROUTE_LINE_NAV_HEAD_WIDTH,
+        zIndex: ROUTE_Z_MAIN_LINE + 1,
+        startCap: mapCommon.CapStyle.ROUND,
+        endCap: mapCommon.CapStyle.ROUND,
+        jointType: mapCommon.JointType.ROUND
+      })
+      if (drawSeq !== this.routeDrawSeq) {
+        this.removePolylineQuietly(head)
+        return false
+      }
+      this.navHeadLine = head
       return true
     } catch (err) {
       const e = err as BusinessError
-      loge('showNavProgressLine failed: ' + sv(e.code) + ' ' + sv(e.message))
+      loge('beginNavProgressLine failed: ' + sv(e.code) + ' ' + sv(e.message))
       return false
     }
   }
 
   /**
-   * 取折线"起点 → 弧长 targetM 处"的点序列（末尾接一个插值点，接缝平滑）。
-   * 米制近似与 RouteService 一致：纬度中值处做经度 cos 校正。
+   * 更新导航进度：只改"剩余段"的点。同步调用、没有 await，
+   * 不存在"清空到重画之间"的空窗，所以不会闪。
    */
-  private static sliceByArclen(points: mapCommon.LatLng[], targetM: number): mapCommon.LatLng[] {
+  updateNavProgressLine(points: mapCommon.LatLng[], traveledM: number): void {
+    const head = this.navHeadLine
+    if (head === undefined) {
+      return
+    }
+    const remain: mapCommon.LatLng[] = MapEngine.sliceFromArclen(points, traveledM)
+    try {
+      if (remain.length < 2) {
+        // 剩余段没有长度（已到终点）：隐藏，而不是画成一个圆点
+        head.setVisible(false)
+        return
+      }
+      head.setPoints(remain)
+      head.setVisible(true)
+    } catch (err) {
+      logw('update nav progress line failed: ' + sv(err))
+    }
+  }
+
+  /** 移除导航描线的三条线（结束导航/退出路线/销毁时调用） */
+  clearNavProgressLine(): void {
+    if (this.navCasingLine !== undefined) {
+      this.removePolylineQuietly(this.navCasingLine)
+      this.navCasingLine = undefined
+    }
+    if (this.navBaseLine !== undefined) {
+      this.removePolylineQuietly(this.navBaseLine)
+      this.navBaseLine = undefined
+    }
+    if (this.navHeadLine !== undefined) {
+      this.removePolylineQuietly(this.navHeadLine)
+      this.navHeadLine = undefined
+    }
+  }
+
+  /**
+   * 取折线"弧长 targetM 处 → 终点"的点序列（开头接一个插值点，接缝平滑）。
+   * 与 sliceByArclen 互补，两者拼起来正好是整条线。
+   */
+  private static sliceFromArclen(points: mapCommon.LatLng[], targetM: number): mapCommon.LatLng[] {
     const out: mapCommon.LatLng[] = []
     if (points.length === 0) {
       return out
     }
-    out.push(points[0])
     if (targetM <= 0) {
-      return out
+      return points.slice()
     }
     const kLat: number = NAV_DEG_TO_RAD * NAV_EARTH_RADIUS_M
     let acc: number = 0
@@ -1029,11 +1566,14 @@ export class MapEngine {
           latitude: a.latitude + (b.latitude - a.latitude) * t,
           longitude: a.longitude + (b.longitude - a.longitude) * t
         })
+        for (let j = i + 1; j < points.length; j++) {
+          out.push(points[j])
+        }
         return out
       }
       acc += segM
-      out.push(b)
     }
+    // 已走到终点之后：没有剩余段
     return out
   }
 
@@ -1043,6 +1583,7 @@ export class MapEngine {
    */
   async showAvoidFailureCircles(clusters: Array<AvoidFailedCluster>): Promise<boolean> {
     this.clearAvoidFailureCircles()
+    const drawSeq: number = this.avoidDrawSeq
     const ctrl = this.ctrl
     if (ctrl === undefined || this.ready !== MapReadyState.READY) {
       logw('showAvoidFailureCircles dropped: not ready')
@@ -1058,7 +1599,18 @@ export class MapEngine {
           strokeColor: AVOID_FAIL_CIRCLE_STROKE,
           strokeWidth: AVOID_FAIL_CIRCLE_STROKE_WIDTH
         })
+        if (drawSeq !== this.avoidDrawSeq || this.ctrl !== ctrl) {
+          try {
+            circle.remove()
+          } catch (removeErr) {
+            logw('stale avoid circle remove failed: ' + sv(removeErr))
+          }
+          return false
+        }
         this.avoidCircles.push(circle)
+      }
+      if (drawSeq !== this.avoidDrawSeq || this.ctrl !== ctrl) {
+        return false
       }
       logi('avoid failure circles drawn: ' + this.avoidCircles.length)
       return true
@@ -1071,6 +1623,7 @@ export class MapEngine {
 
   /** 清除规避失败红圈（切换到无失败标记的方案、退出路线模式时调用） */
   clearAvoidFailureCircles(): void {
+    this.avoidDrawSeq += 1
     for (let i = 0; i < this.avoidCircles.length; i++) {
       try {
         this.avoidCircles[i].remove()
@@ -1262,10 +1815,43 @@ export class MapEngine {
   }
 
   /**
+   * 底图类型切换（Map Kit 自带"地图图层"：标准 / 地形 / 卫星 / 混合）。
+   * 即时生效；选择会被记住，地图重载（销毁重建）后按当前值恢复。
+   * NONE（空地图）对用户无意义，不对外提供。
+   */
+  setMapType(mapType: mapCommon.MapType): void {
+    this.mapType = mapType
+    const ctrl = this.ctrl
+    if (ctrl === undefined) {
+      return
+    }
+    try {
+      ctrl.setMapType(mapType)
+      logi('map type -> ' + mapType)
+    } catch (err) {
+      logw('setMapType failed: ' + sv(err))
+    }
+  }
+
+  /** 当前底图类型 */
+  getMapType(): mapCommon.MapType {
+    return this.mapType
+  }
+
+  /** 路况图层当前是否开启（图层面板开关的初始态来源） */
+  isTrafficEnabled(): boolean {
+    return this.trafficEnabled
+  }
+
+  /**
    * Map Kit 自带"我的位置"图层开关（定位图标，连续定位）。
    * 必须在定位权限已授予后开启，否则图层不生效。
-   * 图标展示模式为 TRACK_ROTATE：带方向箭头，跟随设备移动与旋转，
+   * 图标展示模式为 TRACK_ROTATE：跟随设备移动、蓝点按设备朝向旋转（方向指针），
    * 相机不强制居中（用户手动拖动地图后不会被拽回）。
+   * 该模式需要 ohos.permission.ACCELEROMETER（加速度计）。合规链路：
+   *   ① module.json5 里 usedScene.when = inuse，系统层面只允许前台使用；
+   *   ② 退后台由 setForeground(false) 把图层关掉并退回 DEFAULT 样式，
+   *      不残留任何方向跟随配置（2026-11-18 就是因为这条被驳回过）。
    */
   setMyLocationLayerEnabled(enabled: boolean): void {
     this.myLocationLayerOn = enabled
@@ -1273,26 +1859,113 @@ export class MapEngine {
     if (ctrl === undefined) {
       return
     }
+    this.applyMyLocationLayer(ctrl)
+    logi('my location layer ' + (enabled ? 'on' : 'off'))
+  }
+
+  /**
+   * 前后台切换。页面从 EntryAbility 的前后台信号转调进来。
+   *
+   * 【为什么必须做】退到后台后 Map Kit 的"我的位置"图层仍在连续定位，
+   * 方向跟随还会订阅加速度传感器；没有长时任务保活却继续持有这些资源，
+   * 应用市场审核直接判"应用退后台禁止使用传感器"（首发版因此被驳回过一次）。
+   *
+   * 【为什么不是销毁地图】销毁重建会带来白屏与重载抖动；只关定位图层，
+   * 回前台按用户意图原样恢复，界面无感。
+   */
+  setForeground(foreground: boolean): void {
+    if (this.foreground === foreground) {
+      return
+    }
+    this.foreground = foreground
+    const ctrl = this.ctrl
+    if (ctrl === undefined) {
+      return
+    }
+    this.applyMyLocationLayer(ctrl)
+    logi('app foreground=' + foreground + ', my location layer=' +
+      (this.myLocationLayerOn && foreground ? 'on' : 'off'))
+  }
+
+  /**
+   * 把"我的位置"图层的实际开关同步给 SDK。
+   * 实际开启 = 用户意图（myLocationLayerOn）且应用在前台，两者缺一不可。
+   */
+  private applyMyLocationLayer(ctrl: map.MapComponentController): void {
+    const enabled: boolean = this.myLocationLayerOn && this.foreground
     try {
-      ctrl.setMyLocationEnabled(enabled)
       if (enabled) {
-        const style: mapCommon.MyLocationStyle = {
-          anchorU: 0.5,
-          anchorV: 0.5,
-          displayType: mapCommon.MyLocationDisplayType.TRACK_ROTATE
-        }
-        ctrl.setMyLocationStyle(style).catch((err: BusinessError) => {
-          logw('setMyLocationStyle failed: ' + sv(err))
-        })
+        // 开启前先设样式：TRACK_ROTATE 让蓝点按设备朝向旋转（方向指针），
+        // 相机不跟随居中（用户拖动地图后不会被拽回）。该显示类型要求
+        // ohos.permission.ACCELEROMETER，未授予时 SDK 会退化成"只跟位置"。
+        this.applyMyLocationStyle(ctrl, mapCommon.MyLocationDisplayType.TRACK_ROTATE)
+      } else {
+        // 关闭时把样式退回 DEFAULT：退后台不留任何"跟随方向"的配置。
+        // 审核看的是"退后台后是否仍持有传感器"，样式残留同样算隐患，
+        // 所以这里不是"关掉就完事"，而是把方向跟随彻底卸掉。
+        this.applyMyLocationStyle(ctrl, mapCommon.MyLocationDisplayType.DEFAULT)
       }
-      logi('my location layer ' + (enabled ? 'on' : 'off'))
+      ctrl.setMyLocationEnabled(enabled)
     } catch (err) {
-      logw('setMyLocationEnabled failed: ' + sv(err))
+      logw('setMyLocationEnabled(' + enabled + ') failed: ' + sv(err))
     }
   }
 
+  /**
+   * 定位图标样式。精度圈设为全透明。
+   *
+   * 【displayType 为什么是参数】开启图层时用 TRACK_ROTATE（蓝点按设备朝向旋转，
+   * 即方向指针；相机不跟随居中），关闭图层时必须退回 DEFAULT 把方向跟随卸掉——
+   * 见 applyMyLocationLayer 里的说明。
+   *
+   * 【为什么不再用 DEFAULT 常开】2026-11-18 曾为过审把方向指针整个关掉
+   * （TRACK_ROTATE 需要 ohos.permission.ACCELEROMETER）。现在改为
+   * "声明权限 + usedScene.when=inuse + 退后台卸掉样式"的合规链路，
+   * 既恢复方向指针，又满足"退后台不得持有传感器"。
+   */
+  private applyMyLocationStyle(ctrl: map.MapComponentController,
+    displayType: mapCommon.MyLocationDisplayType): void {
+    const style: mapCommon.MyLocationStyle = {
+      anchorU: 0.5,
+      anchorV: 0.5,
+      displayType: displayType,
+      // 【关闭精度圈】默认值的蓝色大圈表示"定位精度范围"，半径几十到几百米，
+      // 视觉噪音很大（用户会以为出了什么标注）。设为全透明即隐藏；
+      // 中心蓝色小点（真正的位置）由 displayType 控制，不受这里影响。
+      radiusFillColor: 0x00000000
+    }
+    try {
+      ctrl.setMyLocationStyle(style).catch((err: BusinessError) => {
+        logw('setMyLocationStyle failed: ' + sv(err))
+      })
+    } catch (err) {
+      logw('setMyLocationStyle threw: ' + sv(err))
+    }
+  }
+
+  /**
+   * 原生「回到当前位置」按钮点击处理。
+   * SDK 不会替应用申请权限（mapservice 进程无应用上下文），未授权时
+   * SDK 也不会定位/移相机——所以这里只保留"确保图层开着"，真正的
+   * 权限申请 + 定位 + 移相机全部交给宿主回调
+   * （MapEngineBindings → autoLocate(false)）完成。
+   */
+  private handleNativeMyLocationClick(): void {
+    // 开启定位图层（蓝点常驻）
+    this.setMyLocationLayerEnabled(true)
+    // 交给应用层：申请权限 → 取位置 → 移相机
+    if (this.onNativeMyLocationClick !== undefined) {
+      this.onNativeMyLocationClick()
+    }
+  }
+
+  /** 宿主回调：原生定位按钮被点击时通知 MapPage 做权限申请+定位 */
+  onNativeMyLocationClick?: () => void
+
   /** 绑定标记点数据源。传 null 表示不画点。 */
   setMarkerProvider(provider: MapMarkerProvider | null): void {
+    this.markerRequestSeq += 1
+    this.clusterSyncSeq += 1
     this.provider = provider
   }
 
@@ -1306,6 +1979,8 @@ export class MapEngine {
       return
     }
     this.markersEnabled = enabled
+    this.markerRequestSeq += 1
+    this.clusterSyncSeq += 1
     if (this.ready === MapReadyState.READY) {
       this.renderMarkers().catch((err: Object) => {
         loge('renderMarkers threw: ' + sv(err))
@@ -1364,15 +2039,19 @@ export class MapEngine {
   }
 
   /**
-   * 挂起首次渲染：等 cameraIdle 触发（定位把相机带到目标位置后按当时视口增量加载，
-   * 首点毫秒级出来）。相机迟迟不动（权限弹窗、定位失败）由兜底定时器按时加载。
+   * 首次渲染：地图就绪就按当前视口画一遍，同时留一个兜底定时器。
+   * 视口还不可用（拿不到可视范围、范围退化）时不抢跑，交给 cameraIdle 与兜底定时器。
    */
   private scheduleInitialRender(): void {
     this.initialRenderPending = true
     this.clearInitialRenderTimer()
     this.initialRenderTimer = setTimeout(() => {
       this.initialRenderTimer = -1
-      if (!this.initialRenderPending || this.ready !== MapReadyState.READY) {
+      if (this.ready !== MapReadyState.READY || !this.markersEnabled || this.provider === null) {
+        return
+      }
+      // 就绪时那次渲染已经把点位画上了就不重复画（这里只兜"没画上"的情况）
+      if (this.clusterItemCount > 0) {
         return
       }
       logi('initial render fallback fired')
@@ -1380,6 +2059,22 @@ export class MapEngine {
         loge('renderMarkers threw: ' + sv(err))
       })
     }, INITIAL_RENDER_FALLBACK_MS)
+
+    // 立刻画一遍（不等定位、不等 cameraIdle、不等兜底）。兜底定时器仍然留着，
+    // 但它的回调会先看地图上有没有点位，画上了就直接返回。
+    const ctrl: map.MapComponentController | undefined = this.ctrl
+    if (ctrl === undefined) {
+      return
+    }
+    const b: GeoBounds | null = this.readBounds(ctrl)
+    if (b === null || !(b.northeast.latitude > b.southwest.latitude) ||
+      !(b.northeast.longitude > b.southwest.longitude)) {
+      logi('initial render skipped: viewport not usable yet')
+      return
+    }
+    this.renderMarkers().catch((err: Object) => {
+      loge('renderMarkers threw: ' + sv(err))
+    })
   }
 
   private clearInitialRenderTimer(): void {
@@ -1389,22 +2084,9 @@ export class MapEngine {
     }
   }
 
-  /** 相机是否仍停在 MapOptions 初始位置（北京中心 z10.5）——判断定位是否已把相机带走 */
-  private isAtInitialCamera(ctrl: map.MapComponentController): boolean {
-    try {
-      const pos: mapCommon.CameraPosition = ctrl.getCameraPosition()
-      return Math.abs(pos.target.latitude - BEIJING_CENTER.latitude) < 1e-6 &&
-        Math.abs(pos.target.longitude - BEIJING_CENTER.longitude) < 1e-6 &&
-        Math.abs(pos.zoom - BEIJING_ZOOM) < 1e-4
-    } catch (err) {
-      return false
-    }
-  }
-
   /**
    * cameraIdle：视口增量加载的触发点。
-   * - 首刷挂起中：相机已离开初始默认位置（定位就位）就按当时视口加载；
-   *   还停在默认位置则继续等（现在加载就是按城市视野全量走慢路径）。
+   * - 首刷挂起中：立刻按当前视口加载，不等定位（见下面的说明）。
    * - 已有加载范围：视口仍在范围内且范围未显著大于视口时不重建（省一次重建）；
    *   移出范围按新视口重取；仍在范围内但范围比视口大太多（向下放大后）也重取——
    *   缩放裁剪，让 SDK 拿到的点数随放大迅速下降（配合网格抽稀见 MAX_RENDER_ITEMS）。
@@ -1416,10 +2098,11 @@ export class MapEngine {
       return
     }
     if (this.initialRenderPending) {
-      if (this.isAtInitialCamera(ctrl)) {
-        return
-      }
-      logi('cameraIdle: initial render (camera in place)')
+      // 【不再等定位】原来这里要等相机被定位带走才画（isAtInitialCamera 判据），
+      // 可定位本身可能耗上几秒，用户先盯着一片空地图——这就是"点位刷新很慢"的第一印象。
+      // 现在按当前视口立刻画一遍（实测一次渲染 20~30ms），定位把相机带走后
+      // cameraIdle 会再刷一次，两次渲染的成本远低于干等。
+      logi('cameraIdle: initial render (immediate)')
       this.renderMarkers().catch((err: Object) => {
         loge('renderMarkers threw: ' + sv(err))
       })
@@ -1498,26 +2181,8 @@ export class MapEngine {
    * 不影响"每格一点"的语义。
    */
   private static thinByGrid(src: MapMarkerData[], bounds: GeoBounds, limit: number): MapMarkerData[] {
-    const latSpan: number = Math.max(bounds.northeast.latitude - bounds.southwest.latitude, 1e-9)
-    const lngSpan: number = Math.max(bounds.northeast.longitude - bounds.southwest.longitude, 1e-9)
-    const cell: number = Math.sqrt((latSpan * lngSpan) / limit)
-    if (!(cell > 0)) {
-      return src
-    }
-    const picked: Map<string, MapMarkerData> = new Map<string, MapMarkerData>()
-    for (let i = 0; i < src.length; i++) {
-      const p: GeoPoint = src[i].position
-      const key: string = Math.floor((p.latitude - bounds.southwest.latitude) / cell) + '|' +
-        Math.floor((p.longitude - bounds.southwest.longitude) / cell)
-      if (!picked.has(key)) {
-        picked.set(key, src[i])
-      }
-    }
-    const out: MapMarkerData[] = []
-    picked.forEach((v: MapMarkerData) => {
-      out.push(v)
-    })
-    return out
+    // 实现在 MarkerThinning：抽稀口径单独一份，便于两处底图共用与单测
+    return thinGridShared(src, bounds, limit)
   }
 
   private async renderMarkers(): Promise<void> {
@@ -1525,14 +2190,23 @@ export class MapEngine {
     if (ctrl === undefined) {
       return
     }
-    // 本次渲染即首刷的落地：清掉挂起态，兜底定时器不再需要（早退分支也必须清，否则之后每次 cameraIdle 空转重试）
-    this.clearInitialRenderTimer()
+    // 本次渲染即首刷的落地：清掉挂起态（早退分支也必须清，否则之后每次 cameraIdle 空转重试）。
+    // 兜底定时器**不在这里取消**——它只在地图就绪时武装一次，回调里看地图上有没有点位，
+    // 有就什么都不做，没有才补画。这样"就绪即画"失败时仍有最后一次兜底。
     this.initialRenderPending = false
     const provider = this.provider
     if (!this.markersEnabled || provider === null) {
       this.applyEmpty()
       this.emitMarkerCount()
       return
+    }
+    // 请求序号在 fetch 之前分配：慢旧视口的请求若晚完成，序号必定小于
+    // 后发出的快新视口请求——用序号判定"谁最新"才可靠；此前序号在
+    // fetch 完成后才分配，慢旧请求反而拿到更大序号，被误认成最新请求，
+    // 把新视口的点位清除并覆盖（快速拖动/筛选时明显）。
+    const reqSeq: number = ++this.markerRequestSeq
+    const isStale = (): boolean => {
+      return reqSeq !== this.markerRequestSeq
     }
     const bounds: GeoBounds | null = this.paddedBounds(ctrl)
     const t0: number = Date.now()
@@ -1541,8 +2215,14 @@ export class MapEngine {
       result = await provider.fetchMarkers(bounds, ctrl.getCameraPosition().zoom)
     } catch (err) {
       loge('fetchMarkers failed: ' + sv(err))
-      this.applyEmpty()
-      this.emitMarkerCount()
+      if (!isStale()) {
+        this.applyEmpty()
+        this.emitMarkerCount()
+      }
+      return
+    }
+    if (isStale()) {
+      logi('renderMarkers: stale request dropped (seq=' + reqSeq + ')')
       return
     }
     const tFetch: number = Date.now()
@@ -1571,7 +2251,10 @@ export class MapEngine {
 
     // 只有本次同步真正落地（没被更新的同步淘汰）才回填加载范围，
     // 否则旧同步会把新同步的范围判据写错，导致该重建时不重建。
-    const applied: boolean = await this.syncMarkers(ctrl, { markers: visible, available: true })
+    const applied: boolean = await this.syncMarkers(ctrl, { markers: visible, available: true }, reqSeq)
+    if (isStale()) {
+      return
+    }
     if (applied) {
       this.loadedBounds = bounds
     }
@@ -1582,6 +2265,7 @@ export class MapEngine {
   }
 
   private applyEmpty(): void {
+    this.clusterItemData.clear()
     const overlay: map.ClusterOverlay | null = this.clusterOverlay
     if (overlay !== null) {
       this.clusterOverlay = null
@@ -1591,16 +2275,6 @@ export class MapEngine {
     }
     this.clusterItemCount = 0
     this.loadedBounds = null
-    this.appliedMarkers.forEach((marker: map.Marker) => {
-      try {
-        marker.remove()
-      } catch (err) {
-        logw('marker.remove failed: ' + sv(err))
-      }
-    })
-    this.appliedMarkers.clear()
-    this.sdkIdToDataId.clear()
-    this.dataById.clear()
   }
 
   private emitMarkerCount(): void {
@@ -1624,21 +2298,43 @@ export class MapEngine {
    * 返回本次同步是否真正落地（被更新的同步淘汰、overlay 创建失败返回 false，
    * 调用方据此决定是否回填视口加载范围）。
    */
-  private async syncMarkers(ctrl: map.MapComponentController, result: MarkerFetchResult): Promise<boolean> {
+  private async syncMarkers(ctrl: map.MapComponentController, result: MarkerFetchResult,
+    reqSeq: number): Promise<boolean> {
     const t0: number = Date.now()
-    this.applyEmpty()
+    const isStale = (): boolean => {
+      return reqSeq !== this.markerRequestSeq || this.ctrl !== ctrl
+    }
+    if (isStale()) {
+      return false
+    }
+    // 【先建新层、再删旧层】原实现在这里就 applyEmpty()，于是每次平移/缩放
+    // 都先让整片点位消失，再等新层画上去——中间那段空白看起来就是"点位刷新很慢"。
+    // 现在旧层留在图上，新层就位后一次性替换，视觉上点位是连续刷新的。
+    const prevOverlay: map.ClusterOverlay | null = this.clusterOverlay
+    const prevLoaded: GeoBounds | null = this.loadedBounds
+    this.loadedBounds = null
     const runSeq: number = ++this.clusterSyncSeq
     this.clusterIconCallCount = 0
     this.clusterIconCallFirstTs = 0
 
-    // 批量对齐 WGS84 点位
+    // 批量对齐 WGS84 点位：命中缓存的不再进请求（点位坐标不变，对齐结果一次算定）
     const wgsItems: MapMarkerData[] = []
+    const wgsKeys: Array<string> = []
+    const alignedByKey: Map<string, mapCommon.LatLng> = new Map<string, mapCommon.LatLng>()
     for (let i = 0; i < result.markers.length; i++) {
-      if (result.markers[i].position.coord === CoordSystem.WGS84) {
+      const pos: GeoPoint = result.markers[i].position
+      if (pos.coord !== CoordSystem.WGS84) {
+        continue
+      }
+      const key: string = MapEngine.coordKey(pos.latitude, pos.longitude)
+      const hit: mapCommon.LatLng | undefined = this.rectifyCache.get(key)
+      if (hit !== undefined) {
+        alignedByKey.set(key, hit)
+      } else {
         wgsItems.push(result.markers[i])
+        wgsKeys.push(key)
       }
     }
-    const alignedById: Map<string, mapCommon.LatLng> = new Map<string, mapCommon.LatLng>()
     if (wgsItems.length > 0 && this.context !== undefined) {
       try {
         const ask: Array<mapCommon.CoordinateLatLng> = wgsItems.map((item: MapMarkerData): mapCommon.CoordinateLatLng => {
@@ -1648,12 +2344,19 @@ export class MapEngine {
           }
         })
         const out: Array<mapCommon.CoordinateLatLng> = await map.rectifyCoordinate(this.context, ask)
+        if (isStale()) {
+          return false
+        }
         if (out !== undefined) {
           // 接口按请求顺序返回；数量不一致时放弃批量结果，逐点走 toMapCoord 兜底
           if (out.length === wgsItems.length) {
             for (let i = 0; i < wgsItems.length; i++) {
               if (out[i].location !== undefined) {
-                alignedById.set(wgsItems[i].id, out[i].location)
+                const aligned: mapCommon.LatLng = {
+                  latitude: out[i].location.latitude, longitude: out[i].location.longitude
+                }
+                alignedByKey.set(wgsKeys[i], aligned)
+                this.rectifyCache.set(wgsKeys[i], aligned)
               }
             }
             logi('batch rectify ok: ' + wgsItems.length + ' points')
@@ -1669,15 +2372,21 @@ export class MapEngine {
     // 构建聚合条目：WGS84 用批量对齐结果（缺失时逐点兜底），GCJ02 原样直接用
     const tRectify: number = Date.now()
     const items: Array<mapCommon.ClusterItem> = new Array<mapCommon.ClusterItem>()
+    // 先建局部表，新层真正装上了再替换——否则建表期间旧层还在图上，点击会查不到数据
+    const nextItemData: Map<string, MapMarkerData> = new Map<string, MapMarkerData>()
     let alignFailed: number = 0
     for (let i = 0; i < result.markers.length; i++) {
       const item: MapMarkerData = result.markers[i]
       let position: mapCommon.LatLng | null = null
       if (item.position.coord === CoordSystem.WGS84) {
-        const aligned: mapCommon.LatLng | undefined = alignedById.get(item.id)
+        const aligned: mapCommon.LatLng | undefined =
+          alignedByKey.get(MapEngine.coordKey(item.position.latitude, item.position.longitude))
         position = aligned !== undefined
           ? { latitude: aligned.latitude, longitude: aligned.longitude }
           : await this.toMapCoord(item.position)
+        if (isStale()) {
+          return false
+        }
         if (position === null) {
           alignFailed += 1
           continue
@@ -1686,8 +2395,16 @@ export class MapEngine {
         position = { latitude: item.position.latitude, longitude: item.position.longitude }
       }
       items.push(new DataClusterItem(position, item))
+      // 同位置多点只留第一个：点击命中时坐标反查得到的就是它
+      const posKey: string = MapEngine.coordKey(position.latitude, position.longitude)
+      if (!nextItemData.has(posKey)) {
+        nextItemData.set(posKey, item)
+      }
     }
     const tBuild: number = Date.now()
+    if (isStale()) {
+      return false
+    }
     if (alignFailed > 0) {
       loge('syncMarkers: ' + alignFailed + ' points skipped, 坐标无法对齐到底图')
     }
@@ -1703,8 +2420,8 @@ export class MapEngine {
           }
         })
         logi('[perf] addClusterOverlay await=' + (Date.now() - tOverlayStart) + 'ms items=' + items.length)
-        if (runSeq !== this.clusterSyncSeq) {
-          // 等待期间已有更新的一次同步接管（筛选/刷新），本次结果作废
+        if (runSeq !== this.clusterSyncSeq || isStale()) {
+          // 等待期间已有更新的请求或控制器接管，本次结果作废
           overlay.remove().catch((err: BusinessError) => {
             logw('stale cluster overlay remove failed: ' + sv(err.code))
           })
@@ -1712,25 +2429,38 @@ export class MapEngine {
         }
         this.clusterOverlay = overlay
         this.clusterItemCount = items.length
+        this.clusterItemData = nextItemData
         this.bindClusterEvents(overlay)
+        // 新层已就位，这时才撤旧层（同一个对象就不重复删）
+        if (prevOverlay !== null && prevOverlay !== overlay) {
+          prevOverlay.remove().catch((err: BusinessError) => {
+            logw('prev cluster overlay remove failed: ' + sv(err.code))
+          })
+        }
       } catch (err) {
         const e = err as BusinessError
         loge('addClusterOverlay failed: ' + sv(e.code) + ' ' + sv(e.message))
-        await this.syncUserMarkers(ctrl)
+        // 旧层还在图上，把加载范围还原回去，否则 cameraIdle 会因为范围为空而
+        // 永远早退——地图从此不再刷新点位（原实现的空白地图死锁就来自这里）
+        this.loadedBounds = prevLoaded
         return false
       }
     } else {
-      // 视口内没有数据点也是一次有效加载：回填范围，平移出去才会重新取点
+      // 视口内没有数据点也是一次有效加载：旧层要撤掉，范围由调用方回填
       this.clusterItemCount = 0
+      if (prevOverlay !== null) {
+        prevOverlay.remove().catch((err: BusinessError) => {
+          logw('empty cluster overlay remove failed: ' + sv(err.code))
+        })
+      }
+      this.clusterOverlay = null
+      this.clusterItemData.clear()
     }
-    logi('syncMarkers done: want=' + result.markers.length + ' clustered=' + this.clusterItemCount
-      + ' user=' + this.appliedMarkers.size)
+    logi('syncMarkers done: want=' + result.markers.length + ' clustered=' + this.clusterItemCount)
     logi('[perf] syncMarkers: rectify=' + (tRectify - t0) + 'ms buildItems=' + (tBuild - tRectify)
       + 'ms total=' + (Date.now() - t0) + 'ms')
 
-    // 同步只处理数据源点位；用户添加的点位（加标记/短信解析）在这之后补画
-    await this.syncUserMarkers(ctrl)
-    return true
+    return !isStale()
   }
 
   // ==============================
@@ -1799,6 +2529,27 @@ export class MapEngine {
   // ==============================
 
   /**
+   * 把点击回调里回传的 ClusterItem 还原成点位数据。
+   *
+   * 【为什么不能只靠 instanceof】聚合图层在独立 mapservice 进程里，回传的
+   * ClusterItem 是重新构造的普通对象，`DataClusterItem` 的子类身份和 `data` 字段
+   * 都已经丢了——只写 `instanceof` 判定的话，点击回调什么都不做，表现就是
+   * "点位能看见但点不开"。所以同进程时走 instanceof（快），否则按坐标回查。
+   */
+  private resolveClusterItem(item: mapCommon.ClusterItem): MapMarkerData | null {
+    if (item instanceof DataClusterItem) {
+      return item.data
+    }
+    const p: mapCommon.LatLng = item.position
+    if (p === undefined || p === null) {
+      return null
+    }
+    const hit: MapMarkerData | undefined =
+      this.clusterItemData.get(MapEngine.coordKey(p.latitude, p.longitude))
+    return hit !== undefined ? hit : null
+  }
+
+  /**
    * 绑定聚合图层事件：
    *   - click（单个点位的点击）：回调 onMarkerClick 打开信息卡，与普通标记一致；
    *   - clusterClick（重叠点位提示的点击）：边界可分则缩放展开，
@@ -1806,11 +2557,14 @@ export class MapEngine {
    */
   private bindClusterEvents(overlay: map.ClusterOverlay): void {
     overlay.on('click', (items: Array<mapCommon.ClusterItem>) => {
-      if (items.length === 1) {
-        const only: mapCommon.ClusterItem = items[0]
-        if (only instanceof DataClusterItem) {
-          this.onMarkerClick(only.data)
-        }
+      if (items.length !== 1) {
+        return
+      }
+      const data: MapMarkerData | null = this.resolveClusterItem(items[0])
+      if (data !== null) {
+        this.onMarkerClick(data)
+      } else {
+        logw('cluster click: item not resolvable, pos=' + sv(items[0].position))
       }
     })
     overlay.on('clusterClick', (items: Array<mapCommon.ClusterItem>) => {
@@ -1848,9 +2602,9 @@ export class MapEngine {
     }
     if (maxLat === minLat && maxLng === minLng) {
       // 全部点位坐标相同：缩放永远拆不开，打开首个点位的信息卡
-      const first: mapCommon.ClusterItem = items[0]
-      if (first instanceof DataClusterItem) {
-        this.onMarkerClick(first.data)
+      const first: MapMarkerData | null = this.resolveClusterItem(items[0])
+      if (first !== null) {
+        this.onMarkerClick(first)
       }
       return
     }
@@ -1894,7 +2648,7 @@ export class MapEngine {
         }
       }
     }
-    let frontColor: string = COLOR_ACCENT_LIGHT
+    let frontColor: string = CANVAS_ACCENT_LIGHT
     const first: mapCommon.ClusterItem = clusterItems[0]
     if (first instanceof DataClusterItem) {
       frontColor = markerIconColor(first.data)
@@ -1938,142 +2692,14 @@ export class MapEngine {
   }
 
   // ==============================
-  // 标记动态管理（添加 / 清除 / 刷新）
+  // 标记刷新与清除
   // ==============================
 
-  /**
-   * 对齐坐标并把一个点位画上地图（登记三张映射表）。
-   * 不含用户点位登记与计数回调，供动态添加与同步补画共用。
-   */
-  private async placeMarkerData(ctrl: map.MapComponentController, data: MapMarkerData): Promise<boolean> {
-    let position: mapCommon.LatLng | null = null
-    if (data.position.coord === CoordSystem.WGS84) {
-      position = await this.toMapCoord(data.position)
-    } else {
-      position = { latitude: data.position.latitude, longitude: data.position.longitude }
-    }
-    if (position === null) {
-      loge('placeMarkerData ' + data.id + ': 坐标无法对齐到底图')
-      return false
-    }
-    try {
-      const marker: map.Marker = await ctrl.addMarker({
-        position: position,
-        title: data.title,
-        snippet: data.subtitle,
-        clickable: true,
-        anchorU: 0.5,
-        anchorV: 0.5,
-        icon: this.getMarkerIcon(markerIconColor(data), markerIconGlyph(data)),
-        priority: MARKER_PRIORITY,
-        forceVisible: true
-      })
-      this.appliedMarkers.set(data.id, marker)
-      this.sdkIdToDataId.set(marker.getId(), data.id)
-      this.dataById.set(data.id, data)
-      return true
-    } catch (err) {
-      const e = err as BusinessError
-      loge('addMarker ' + data.id + ' failed: ' + sv(e.code) + ' ' + sv(e.message))
-      return false
-    }
-  }
-
-  /**
-   * 动态添加一个标记点（"加标记"、违法短信解析结果等用户主动操作）。
-   * id 已存在时先移除旧标记再画新的（等效更新）。
-   * 点位渲染被关闭时拒绝添加（正常路径下恒为开启）。
-   * 用户点位会被引擎记住：刷新/筛选后自动补画，不凭空消失。
-   */
-  async addMarkerData(data: MapMarkerData): Promise<boolean> {
-    const ctrl = this.ctrl
-    if (ctrl === undefined || this.ready !== MapReadyState.READY) {
-      return false
-    }
-    if (!this.markersEnabled) {
-      logw('addMarkerData rejected: marker layer off')
-      return false
-    }
-    const old = this.appliedMarkers.get(data.id)
-    if (old !== undefined) {
-      try {
-        old.remove()
-      } catch (err) {
-        logw('remove old marker failed: ' + sv(err))
-      }
-      this.appliedMarkers.delete(data.id)
-      this.dataById.delete(data.id)
-    }
-
-    if (!(await this.placeMarkerData(ctrl, data))) {
-      return false
-    }
-    this.userMarkers.set(data.id, data)
-    this.emitMarkerCount()
-    logi('marker added: ' + data.id)
-    return true
-  }
-
-  /**
-   * 删除一个用户添加的标记点（管理员操作）：从地图移除并清除引擎记录，
-   * 刷新/筛选后不再补画。只对用户点位（加标记/短信解析）有效；
-   * 数据源点位由数据源同步统一管理，不在此删除。
-   */
-  removeMarkerData(id: string): boolean {
-    const marker: map.Marker | undefined = this.appliedMarkers.get(id)
-    if (marker === undefined) {
-      return false
-    }
-    let sdkId: string = ''
-    try {
-      sdkId = marker.getId()
-    } catch (err) {
-      logw('get marker id failed: ' + sv(err))
-    }
-    try {
-      marker.remove()
-    } catch (err) {
-      logw('remove marker failed: ' + sv(err))
-    }
-    this.appliedMarkers.delete(id)
-    if (sdkId !== '') {
-      this.sdkIdToDataId.delete(sdkId)
-    }
-    this.userMarkers.delete(id)
-    this.dataById.delete(id)
-    this.emitMarkerCount()
-    logi('marker removed: ' + id)
-    return true
-  }
-
-  /**
-   * 同步后补画用户添加的点位。
-   * 刷新、类别筛选会重建数据源点位（applyEmpty 清空全部），
-   * 用户的"加标记"/短信解析点位在这之后按记录补回。
-   */
-  private async syncUserMarkers(ctrl: map.MapComponentController): Promise<void> {
-    if (this.userMarkers.size === 0) {
-      return
-    }
-    const pending: MapMarkerData[] = []
-    this.userMarkers.forEach((data: MapMarkerData) => {
-      if (!this.appliedMarkers.has(data.id)) {
-        pending.push(data)
-      }
-    })
-    if (pending.length === 0) {
-      return
-    }
-    logi('re-add user markers: ' + pending.length)
-    for (let i = 0; i < pending.length; i++) {
-      await this.placeMarkerData(ctrl, pending[i])
-    }
-  }
-
-  /** 清除全部标记（数据源点位与用户添加的点位一并清除），同时清掉搜索高亮 */
+  /** 清除全部标记，同时清掉搜索高亮 */
   clearMarkers(): void {
+    this.markerRequestSeq += 1
+    this.clusterSyncSeq += 1
     this.applyEmpty()
-    this.userMarkers.clear()
     this.clearSearchHighlight()
     this.emitMarkerCount()
     logi('markers cleared')
@@ -2161,6 +2787,179 @@ export class MapEngine {
   }
 
   /**
+   * 同步手动途经点标记到地图。
+   *
+   * 途经点是路线面板打开时长按地图添加的，面板列表和地图标记必须一一对应：
+   *   - 添加：在对应位置画一个品牌蓝圆环节点（带序号，与面板列表编号对应）；
+   *   - 删除：移除对应 marker，剩余 marker 重编号（因为面板列表会重排）；
+   *   - 清空：全部移除（关闭路线面板时调用）。
+   *
+   * 坐标已经是底图坐标系（GCJ02），不需要再 alignPointToMap。
+   */
+  async syncViaWaypointMarkers(points: Array<mapCommon.LatLng>): Promise<void> {
+    const ctrl = this.ctrl
+    if (ctrl === undefined) {
+      return
+    }
+    // 先清掉旧的，再按新列表画——编号会变，重画最保险
+    this.clearViaWaypointMarkers()
+    for (let i = 0; i < points.length; i++) {
+      const p = points[i]
+      try {
+        const marker: map.Marker = await ctrl.addMarker({
+          position: { latitude: p.latitude, longitude: p.longitude },
+          title: '途经点 ' + (i + 1),
+          clickable: false,
+          anchorU: 0.5,
+          anchorV: 0.5,
+          icon: this.getViaWaypointIcon(i + 1)
+        })
+        this.viaWaypointMarkers.push(marker)
+      } catch (err) {
+        const e = err as BusinessError
+        loge('add via waypoint marker failed: ' + sv(e.code) + ' ' + sv(e.message))
+      }
+    }
+  }
+
+  /** 清除所有手动途经点标记 */
+  clearViaWaypointMarkers(): void {
+    for (let i = 0; i < this.viaWaypointMarkers.length; i++) {
+      try {
+        this.viaWaypointMarkers[i].remove()
+      } catch (err) {
+        logw('remove via waypoint marker failed: ' + sv(err))
+      }
+    }
+    this.viaWaypointMarkers = []
+  }
+
+  /**
+   * 生成途经点图标：与路线面板的途经点节点样式统一——品牌蓝圆环 + 序号。
+   * 白色光晕圈负责与底图/路线折线拉开层次，蓝环 + 白芯呼应面板的"空心圆环 + 中心点"，
+   * 序号保留（面板列表按添加顺序编号，地图上一眼对应第几站）。
+   * 32vp 尺寸，比摄像头点位大一圈，确保在路线上可辨认。
+   */
+  private getViaWaypointIcon(order: number): image.PixelMap | undefined {
+    try {
+      const size: number = 32
+      const offCanvas: OffscreenCanvas = new OffscreenCanvas(size, size)
+      const settings: RenderingContextSettings = new RenderingContextSettings(true)
+      const ctx: OffscreenCanvasRenderingContext2D = offCanvas.getContext('2d', settings)
+      const c: number = size / 2
+      // 白色光晕圈：与地图底色/路线折线拉开层次（同搜索靶心图标的做法）
+      ctx.fillStyle = '#FFFFFF'
+      ctx.beginPath()
+      ctx.arc(c, c, c, 0, 6.28)
+      ctx.fill()
+      // 品牌蓝圆环主体（accent_light，地图上比深 accent 更醒目）
+      ctx.fillStyle = CANVAS_ACCENT_LIGHT
+      ctx.beginPath()
+      ctx.arc(c, c, c - 3, 0, 6.28)
+      ctx.fill()
+      // 白色内芯：留出 4px 蓝环，形成"路线节点"的圆环观感
+      ctx.fillStyle = '#FFFFFF'
+      ctx.beginPath()
+      ctx.arc(c, c, c - 7, 0, 6.28)
+      ctx.fill()
+      // 品牌蓝序号：白芯上对比清晰
+      ctx.fillStyle = '#0E7FD6'
+      ctx.font = 'bold ' + String(Math.round(size * 0.45)) + 'px sans-serif'
+      ctx.textAlign = 'center'
+      ctx.textBaseline = 'middle'
+      ctx.fillText(String(order), c, c + 1)
+      return ctx.getPixelMap(0, 0, size, size)
+    } catch (err) {
+      logw('create via waypoint icon failed: ' + sv(err))
+      return undefined
+    }
+  }
+
+  /**
+   * 同步手动避让点标记到地图（与 syncViaWaypointMarkers 同构）。
+   *
+   * 避让点是路线模式下长按地图设置的"路线不要经过这里"，面板列表和地图
+   * 标记一一对应：添加画琥珀色「避」字圆点（带序号），删除/清空时对应移除。
+   * 坐标已是底图坐标系（GCJ02），不需要再 alignPointToMap。
+   */
+  async syncAvoidPointMarkers(points: Array<mapCommon.LatLng>): Promise<void> {
+    const ctrl = this.ctrl
+    if (ctrl === undefined) {
+      return
+    }
+    this.clearAvoidPointMarkers()
+    for (let i = 0; i < points.length; i++) {
+      const p = points[i]
+      try {
+        const marker: map.Marker = await ctrl.addMarker({
+          position: { latitude: p.latitude, longitude: p.longitude },
+          title: '避让点 ' + (i + 1),
+          clickable: false,
+          anchorU: 0.5,
+          anchorV: 0.5,
+          icon: this.getAvoidPointIcon(i + 1)
+        })
+        this.avoidPointMarkers.push(marker)
+      } catch (err) {
+        const e = err as BusinessError
+        loge('add avoid point marker failed: ' + sv(e.code) + ' ' + sv(e.message))
+      }
+    }
+  }
+
+  /** 清除所有手动避让点标记 */
+  clearAvoidPointMarkers(): void {
+    for (let i = 0; i < this.avoidPointMarkers.length; i++) {
+      try {
+        this.avoidPointMarkers[i].remove()
+      } catch (err) {
+        logw('remove avoid point marker failed: ' + sv(err))
+      }
+    }
+    this.avoidPointMarkers = []
+  }
+
+  /**
+   * 生成避让点图标：琥珀色警示语言，与途经点的品牌蓝"路线节点"一眼区分——
+   * 蓝 = 要经过的一站，琥珀 = 要躲开的位置。
+   * 结构与途经点图标同构（白光晕 + 彩环 + 白芯 + 彩色字符），32vp。
+   */
+  private getAvoidPointIcon(order: number): image.PixelMap | undefined {
+    try {
+      const size: number = 32
+      const offCanvas: OffscreenCanvas = new OffscreenCanvas(size, size)
+      const settings: RenderingContextSettings = new RenderingContextSettings(true)
+      const ctx: OffscreenCanvasRenderingContext2D = offCanvas.getContext('2d', settings)
+      const c: number = size / 2
+      // 白色光晕圈：与底图/路线折线拉开层次
+      ctx.fillStyle = '#FFFFFF'
+      ctx.beginPath()
+      ctx.arc(c, c, c, 0, 6.28)
+      ctx.fill()
+      // 琥珀色圆环主体（status_warning 同色值）
+      ctx.fillStyle = '#B57B14'
+      ctx.beginPath()
+      ctx.arc(c, c, c - 3, 0, 6.28)
+      ctx.fill()
+      // 白色内芯：留出 4px 琥珀环
+      ctx.fillStyle = '#FFFFFF'
+      ctx.beginPath()
+      ctx.arc(c, c, c - 7, 0, 6.28)
+      ctx.fill()
+      // 琥珀「避」字 + 序号：单字辨语义，序号对应面板列表
+      ctx.fillStyle = '#B57B14'
+      ctx.font = 'bold ' + String(Math.round(size * 0.34)) + 'px sans-serif'
+      ctx.textAlign = 'center'
+      ctx.textBaseline = 'middle'
+      ctx.fillText('避' + String(order), c, c + 1)
+      return ctx.getPixelMap(0, 0, size, size)
+    } catch (err) {
+      logw('create avoid point icon failed: ' + sv(err))
+      return undefined
+    }
+  }
+
+  /**
    * 生成搜索结果靶心图标（24vp，大于普通 16vp 圆点）：
    * 白色光晕圈 + 浅蓝外环 + 白色内芯，与状态色圆点明显区分。
    */
@@ -2179,7 +2978,7 @@ export class MapEngine {
       ctx.arc(c, c, c, 0, 6.28)
       ctx.fill()
       // 浅蓝外环（品牌色系，区别于绿/橙状态点）
-      ctx.fillStyle = COLOR_ACCENT_LIGHT
+      ctx.fillStyle = CANVAS_ACCENT_LIGHT
       ctx.beginPath()
       ctx.arc(c, c, c - 2, 0, 6.28)
       ctx.fill()

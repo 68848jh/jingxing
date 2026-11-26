@@ -1,24 +1,37 @@
 /**
- * 京行地图 - 摄像头实景图片服务
+ * 京行 - 摄像头实景图片服务
  *
- * 用户给摄像头点位补一张现场照片（"这个杆子上到底有没有摄像头"），
- * 图片只存本机应用沙箱，不上传、不跨设备。
+ * 图片由运营在云端后台上传，客户端按需下载单张到应用沙箱，之后离线可看。
  *
- * 【为什么存文件而不是 Preferences】Preferences 存字符串，图片要转 base64
- * 才能塞进去，一张 3MB 的照片转完 4MB，读一次全表都要反序列化，等于每次
- * 开地图都在搬几 MB 字符串。图片本来就有天然的文件形态，直接落盘。
+ * 【键是什么】文件名是「点位稳定键」pointKey（坐标 6 位小数，如
+ * 116_397128_39_916527.jpg，逗号与小数点被转成下划线）。**不能用 marker id**：
+ * id 是抓取脚本每次重抓重新编号的，数据一更新，已下载的图全变孤儿、
+ * 缓存无限膨胀，而且永远查不到刚传的新图。
  *
- * 目录：<应用沙箱>/files/camera_shots/<点位id>.jpg
- * 点位 id 里的字符（如 json-cam-4747）正好是文件名安全字符，无需转义；
- * 若将来出现非法字符，用 encodeFileName 兜底。
+ * 【为什么按需下载而不是预下载】单张约 200KB，全量点位 6000+，
+ * 预下载是 1GB 级别。用户实际只看得到沿途几十个点位。
+ *
+ * 【为什么不存 Preferences】图片转 base64 塞进键值库，读一次全表都要反序列化，
+ * 等于每次开地图都在搬几 MB 字符串。图片本来就有文件形态，直接落盘。
+ *
+ * 目录：<应用沙箱>/files/camera_shots/<pointKey>.jpg
  */
 
 import { common } from '@kit.AbilityKit'
 import { BusinessError } from '@kit.BasicServicesKit'
 import { fileIo } from '@kit.CoreFileKit'
-import { photoAccessHelper } from '@kit.MediaLibraryKit'
+import { http } from '@kit.NetworkKit'
 import { hilog } from '@kit.PerformanceAnalysisKit'
 import { image } from '@kit.ImageKit'
+import {
+  SHOT_BASE_URL,
+  SHOT_CACHE_MAX_COUNT,
+  SHOT_ENABLED,
+  SHOT_EXT,
+  SHOT_REMOTE_DIR,
+  SHOT_TIMEOUT_MS,
+  SHOT_TTL_MS
+} from '../config/ShotConfig'
 
 const DOMAIN: number = 0x0001
 const TAG: string = 'CameraShotService'
@@ -26,18 +39,30 @@ const TAG: string = 'CameraShotService'
 /** 沙箱内子目录名 */
 const SHOT_DIR: string = 'camera_shots'
 
-/** 缩略图长边上限（px）。卡片上只显示几十 vp，存原图纯属浪费内存。 */
-const THUMB_MAX_EDGE: number = 480
-
 /** 全屏预览长边上限（px）。约等于常见手机屏短边的 2 倍，再大肉眼无收益。 */
 const PREVIEW_MAX_EDGE: number = 1440
+
+/** 缓存清理时用的临时条目（ArkTS 不支持元组，用类承载） */
+class CacheEntry {
+  path: string = ''
+  mtime: number = 0
+}
 
 export class CameraShotService {
   /** 沙箱 files 目录，init 后可用 */
   private filesDir: string = ''
   private ready: boolean = false
-  /** 已确认过目录存在的点位集合，避免每次都 stat */
+  /** 已确认过目录存在的标记，避免每次都 stat */
   private dirChecked: boolean = false
+  /**
+   * 本次进程内已确认"服务端没有这张图"的键。
+   *
+   * 【为什么需要】没有版本清单，客户端只能靠 404 判断有没有图。用户反复点开
+   * 同一个没图的点位会反复发请求，既费流量也让弱网下的卡片变慢。
+   * 只缓存"没有"这一种结果（有图的走本地文件），进程重启即清空，
+   * 所以运营后补的图最迟下次启动就能看到。
+   */
+  private missing: Set<string> = new Set<string>()
 
   /** 初始化。必须在使用前调用一次。 */
   init(context: common.Context): void {
@@ -51,64 +76,67 @@ export class CameraShotService {
     }
   }
 
-  /** 拉起系统相册选一张图，返回本地 uri；用户取消返回空串。 */
-  async pickImage(): Promise<string> {
-    try {
-      const options: photoAccessHelper.PhotoSelectOptions = new photoAccessHelper.PhotoSelectOptions()
-      options.MIMEType = photoAccessHelper.PhotoViewMIMETypes.IMAGE_TYPE
-      options.maxSelectNumber = 1
-      const picker: photoAccessHelper.PhotoViewPicker = new photoAccessHelper.PhotoViewPicker()
-      const result: photoAccessHelper.PhotoSelectResult = await picker.select(options)
-      if (result.photoUris === undefined || result.photoUris.length === 0) {
-        return ''
-      }
-      return result.photoUris[0]
-    } catch (err) {
-      const e = err as BusinessError
-      hilog.warn(DOMAIN, TAG, 'pickImage failed: %{public}s %{public}s',
-        String(e.code), String(e.message))
-      return ''
+  /**
+   * 确保本地有这张图：有就直接用，没有就下载。
+   * 返回 true 表示可以解码。任何失败都返回 false，不抛异常。
+   *
+   * 【调用方要能接受"没有图"】网络不通、服务端还没传这张图，都是正常状态，
+   * 卡片该正常弹出，只是不显示缩略图。
+   */
+  async ensureShot(pointKey: string): Promise<boolean> {
+    if (!this.ready || pointKey === '') {
+      return false
     }
+    if (this.missing.has(pointKey)) {
+      return false
+    }
+    const local: boolean = this.hasShot(pointKey)
+    if (local && !this.isStale(pointKey)) {
+      return true
+    }
+    if (!SHOT_ENABLED) {
+      // 没配服务端就只能用已有的本地图
+      return local
+    }
+    const data: ArrayBuffer | null = await this.download(pointKey)
+    if (data === null) {
+      if (local) {
+        // 刷新失败但本地还有旧图：继续用旧的，比突然变成"暂无实景图"好
+        return true
+      }
+      this.missing.add(pointKey)
+      return false
+    }
+    const written: boolean = this.writeShot(pointKey, data)
+    if (!written && local) {
+      return true
+    }
+    return written
   }
 
   /**
-   * 把选中的图片拷进沙箱，覆盖该点位的旧图。
-   * 返回是否成功。失败不抛异常，交调用方提示。
+   * 本地图是否已过有效期。
+   *
+   * 【失败按"不过期"处理】stat 抛异常时无法判断新旧，宁可继续用本地图，
+   * 也不要因为一次 stat 失败就把好好的图重下一遍。
    */
-  async saveShot(context: common.Context, markerId: string, srcUri: string): Promise<boolean> {
-    if (!this.ready) {
-      hilog.error(DOMAIN, TAG, '%{public}s', 'saveShot: service not initialized')
-      return false
-    }
-    const dstPath: string = this.shotPath(markerId)
-    if (dstPath === '') {
-      return false
-    }
-    this.ensureDir()
-    let src: fileIo.File | null = null
-    let dst: fileIo.File | null = null
-    try {
-      src = fileIo.openSync(srcUri, fileIo.OpenMode.READ_ONLY)
-      // TRUNC 必须显式给：不加就是追加写，换图后文件里是两张图拼起来的垃圾
-      dst = fileIo.openSync(dstPath,
-        fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC)
-      fileIo.copyFileSync(src.fd, dst.fd)
-      hilog.info(DOMAIN, TAG, 'saveShot ok: %{public}s', dstPath)
+  private isStale(pointKey: string): boolean {
+    const path: string = this.shotPath(pointKey)
+    if (path === '') {
       return true
+    }
+    try {
+      const stat: fileIo.Stat = fileIo.statSync(path)
+      // stat.mtime 单位是秒
+      return Date.now() - stat.mtime * 1000 > SHOT_TTL_MS
     } catch (err) {
-      const e = err as BusinessError
-      hilog.error(DOMAIN, TAG, 'saveShot failed: %{public}s %{public}s',
-        String(e.code), String(e.message))
       return false
-    } finally {
-      this.closeQuietly(src)
-      this.closeQuietly(dst)
     }
   }
 
-  /** 该点位是否已有实景图 */
-  hasShot(markerId: string): boolean {
-    const path: string = this.shotPath(markerId)
+  /** 该点位本地是否已有实景图 */
+  hasShot(pointKey: string): boolean {
+    const path: string = this.shotPath(pointKey)
     if (path === '') {
       return false
     }
@@ -119,17 +147,17 @@ export class CameraShotService {
     }
   }
 
-  /** 实景图路径，无图或服务未就绪返回空串（Image 组件传空串即不渲染） */
-  shotPath(markerId: string): string {
-    if (!this.ready || markerId === '') {
+  /** 实景图本地路径，无图或服务未就绪返回空串（Image 组件传空串即不渲染） */
+  shotPath(pointKey: string): string {
+    if (!this.ready || pointKey === '') {
       return ''
     }
-    return this.filesDir + '/' + SHOT_DIR + '/' + this.encodeFileName(markerId) + '.jpg'
+    return this.filesDir + '/' + SHOT_DIR + '/' + this.encodeFileName(pointKey) + SHOT_EXT
   }
 
-  /** 删除实景图，返回是否成功（无图也算成功） */
-  async removeShot(markerId: string): Promise<boolean> {
-    const path: string = this.shotPath(markerId)
+  /** 删除本地实景图，返回是否成功（无图也算成功） */
+  async removeShot(pointKey: string): Promise<boolean> {
+    const path: string = this.shotPath(pointKey)
     if (path === '') {
       return true
     }
@@ -146,14 +174,75 @@ export class CameraShotService {
   }
 
   /**
-   * 生成缩略图用的小图，返回 PixelMap 供 Image 组件直接渲染。
+   * 统计已缓存的实景图张数。
    *
-   * 【为什么要缩】原图动辄 4000x3000，Image 组件按原尺寸解码要几十 MB，
-   * 卡片上却只占 100 vp 见方。这里用 createImageSource + 采样尺寸一次性解到小图，
-   * 解码量降到千分之一。
+   * 只数 .jpg：目录里只应存在这一种文件，但仍按扩展名过滤，
+   * 万一将来目录被别的临时文件污染，不把它们算进"实景图"误导用户。
    */
-  async loadThumbnail(markerId: string): Promise<image.PixelMap | undefined> {
-    return this.decode(markerId, THUMB_MAX_EDGE, 'thumb')
+  countShots(): number {
+    const dir: string = this.shotDirPath()
+    if (dir === '') {
+      return 0
+    }
+    try {
+      if (!fileIo.accessSync(dir)) {
+        return 0
+      }
+      const names: string[] = fileIo.listFileSync(dir)
+      let count: number = 0
+      for (let i = 0; i < names.length; i++) {
+        if (names[i].endsWith(SHOT_EXT)) {
+          count++
+        }
+      }
+      return count
+    } catch (err) {
+      hilog.error(DOMAIN, TAG, 'countShots failed: %{public}s', JSON.stringify(err))
+      return 0
+    }
+  }
+
+  /**
+   * 清空全部实景图缓存，返回实际删除的张数。
+   *
+   * 【逐条删而不是删目录】删目录再建会遇到"下次 accessSync 判断失效"的时序问题
+   * （目录不存在时 ensureDir 的缓存标志 dirChecked 已经是 true，不会再建）。
+   * 张数最多几百，逐条 unlink 的代价可以忽略。单条失败不中断，继续删剩下的。
+   */
+  async clearAllShots(): Promise<number> {
+    const dir: string = this.shotDirPath()
+    if (dir === '') {
+      return 0
+    }
+    let removed: number = 0
+    try {
+      if (!fileIo.accessSync(dir)) {
+        return 0
+      }
+      const names: string[] = fileIo.listFileSync(dir)
+      for (let i = 0; i < names.length; i++) {
+        if (!names[i].endsWith(SHOT_EXT)) {
+          continue
+        }
+        try {
+          fileIo.unlinkSync(dir + '/' + names[i])
+          removed++
+        } catch (err) {
+          hilog.error(DOMAIN, TAG, 'clear shot failed: %{public}s', String(names[i]))
+        }
+      }
+    } catch (err) {
+      hilog.error(DOMAIN, TAG, 'clearAllShots failed: %{public}s', JSON.stringify(err))
+    }
+    return removed
+  }
+
+  /** 实景图目录绝对路径；服务未就绪返回空串 */
+  private shotDirPath(): string {
+    if (!this.ready || this.filesDir === '') {
+      return ''
+    }
+    return this.filesDir + '/' + SHOT_DIR
   }
 
   /**
@@ -163,8 +252,150 @@ export class CameraShotService {
    * 全屏看图其实只用到屏幕像素量级。按屏幕短边 2 倍采样，肉眼看不出差别，
    * 内存省一个数量级。
    */
-  async loadPreview(markerId: string): Promise<image.PixelMap | undefined> {
-    return this.decode(markerId, PREVIEW_MAX_EDGE, 'preview')
+  async loadPreview(pointKey: string): Promise<image.PixelMap | undefined> {
+    const ready: boolean = await this.ensureShot(pointKey)
+    if (!ready) {
+      return undefined
+    }
+    return this.decode(pointKey, PREVIEW_MAX_EDGE, 'preview')
+  }
+
+  /**
+   * 下载单张实景图，返回二进制；失败返回 null。
+   *
+   * 【路径里的逗号不编码】坐标键里的 ',' 在 URL path 中是合法字符，
+   * 编码成 %2C 后 nginx 虽然也能解开，但日志和磁盘文件名会对不上，
+   * 排查"为什么这张图 404"时多一层干扰。服务端按原样命名。
+   */
+  private async download(pointKey: string): Promise<ArrayBuffer | null> {
+    const url: string = SHOT_BASE_URL + '/' + SHOT_REMOTE_DIR + '/' + pointKey + SHOT_EXT
+    const request: http.HttpRequest = http.createHttp()
+    try {
+      const resp: http.HttpResponse = await request.request(url, {
+        method: http.RequestMethod.GET,
+        expectDataType: http.HttpDataType.ARRAY_BUFFER,
+        connectTimeout: SHOT_TIMEOUT_MS,
+        readTimeout: SHOT_TIMEOUT_MS,
+        usingCache: false,
+        // 和点位数据同样的理由：开 gzip 后拿到的字节数取决于 HTTP 层是否自动解压，
+        // 大小校验永远对不上。图片本身已压缩，再套一层没有收益。
+        header: { 'Accept-Encoding': 'identity' }
+      })
+      if (resp.responseCode !== http.ResponseCode.OK) {
+        hilog.info(DOMAIN, TAG, 'shot http %{public}d key=%{public}s',
+          resp.responseCode, pointKey)
+        return null
+      }
+      const body: Object = resp.result
+      if (body instanceof ArrayBuffer) {
+        return body as ArrayBuffer
+      }
+      hilog.warn(DOMAIN, TAG, 'shot 返回类型不是二进制')
+      return null
+    } catch (err) {
+      const e: BusinessError = err as BusinessError
+      hilog.warn(DOMAIN, TAG, 'download shot failed: %{public}s %{public}s',
+        String(e.code), String(e.message))
+      return null
+    } finally {
+      request.destroy()
+    }
+  }
+
+  /**
+   * 原子写：先写 .tmp，fsync 后再 rename 覆盖目标。
+   *
+   * 直接对目标文件 TRUNC 写入时，磁盘满 / IO 中断会留下半截文件，
+   * 下次解码失败且不会重下（hasShot 认为"有图"）。临时文件 + rename
+   * 保证要么是完整图，要么什么都没有。
+   */
+  private writeShot(pointKey: string, data: ArrayBuffer): boolean {
+    const dir: string = this.shotDirPath()
+    if (dir === '') {
+      return false
+    }
+    const target: string = this.shotPath(pointKey)
+    if (target === '') {
+      return false
+    }
+    const tmp: string = target + '.tmp'
+    this.ensureDir()
+    try {
+      const file: fileIo.File = fileIo.openSync(tmp,
+        fileIo.OpenMode.CREATE | fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.TRUNC)
+      try {
+        fileIo.writeSync(file.fd, data)
+        fileIo.fsyncSync(file.fd)
+      } finally {
+        fileIo.closeSync(file)
+      }
+      fileIo.renameSync(tmp, target)
+      this.pruneCache()
+      return true
+    } catch (err) {
+      const e: BusinessError = err as BusinessError
+      hilog.error(DOMAIN, TAG, 'write shot failed: %{public}s %{public}s',
+        String(e.code), String(e.message))
+      try {
+        if (fileIo.accessSync(tmp)) {
+          fileIo.unlinkSync(tmp)
+        }
+      } catch (cleanErr) {
+        hilog.warn(DOMAIN, TAG, 'clean shot tmp failed')
+      }
+      return false
+    }
+  }
+
+  /**
+   * 缓存淘汰：超过张数上限时按 mtime 从旧到新删。
+   *
+   * 【为什么用 mtime 而不是真实 LRU】维护访问顺序要额外记账（每次读都写盘），
+   * 而图片的下载时间已经足够接近"用户最后一次看它"——图下下来就是为了马上看的。
+   * 多删一张的代价是下次重下 200KB，远小于每次打开都写一次索引的开销。
+   */
+  private pruneCache(): void {
+    const dir: string = this.shotDirPath()
+    if (dir === '') {
+      return
+    }
+    try {
+      if (!fileIo.accessSync(dir)) {
+        return
+      }
+      const names: string[] = fileIo.listFileSync(dir)
+      const entries: CacheEntry[] = []
+      for (let i = 0; i < names.length; i++) {
+        if (!names[i].endsWith(SHOT_EXT)) {
+          continue
+        }
+        const full: string = dir + '/' + names[i]
+        try {
+          const stat: fileIo.Stat = fileIo.statSync(full)
+          const entry: CacheEntry = new CacheEntry()
+          entry.path = full
+          entry.mtime = stat.mtime
+          entries.push(entry)
+        } catch (statErr) {
+          // 单条 stat 失败就跳过，不因为一个坏文件放弃整轮清理
+        }
+      }
+      if (entries.length <= SHOT_CACHE_MAX_COUNT) {
+        return
+      }
+      entries.sort((a: CacheEntry, b: CacheEntry): number => a.mtime - b.mtime)
+      const removeCount: number = entries.length - SHOT_CACHE_MAX_COUNT
+      for (let i = 0; i < removeCount; i++) {
+        try {
+          fileIo.unlinkSync(entries[i].path)
+        } catch (delErr) {
+          hilog.warn(DOMAIN, TAG, 'prune shot failed: %{public}s', entries[i].path)
+        }
+      }
+      hilog.info(DOMAIN, TAG, 'pruned %{public}d shots', removeCount)
+    } catch (err) {
+      hilog.error(DOMAIN, TAG, 'pruneCache failed: %{public}s', JSON.stringify(err))
+    }
   }
 
   /**
@@ -175,10 +406,10 @@ export class CameraShotService {
    *
    * @param longEdgeCap 长边上限（px），按它算采样率
    */
-  private async decode(markerId: string, longEdgeCap: number, tag: string):
+  private async decode(pointKey: string, longEdgeCap: number, tag: string):
     Promise<image.PixelMap | undefined> {
-    const path: string = this.shotPath(markerId)
-    if (path === '' || !this.hasShot(markerId)) {
+    const path: string = this.shotPath(pointKey)
+    if (path === '' || !this.hasShot(pointKey)) {
       return undefined
     }
     let source: image.ImageSource | null = null
@@ -214,9 +445,15 @@ export class CameraShotService {
     }
   }
 
-  /** 点位 id → 安全文件名。保留 ASCII 字母数字与 - _，其余转下划线。 */
-  private encodeFileName(markerId: string): string {
-    return markerId.replace(/[^A-Za-z0-9\-_]/g, '_')
+  /**
+   * 点位键 → 安全文件名。
+   *
+   * 坐标键形如「116.397128,39.916527」，其中的 '.' 和 ',' 会被换成下划线，
+   * 得到 116_397128_39_916527。转换是单射的（两种字符都映射到同一个符号，
+   * 但坐标里不会出现下划线，所以不会撞名）。
+   */
+  private encodeFileName(pointKey: string): string {
+    return pointKey.replace(/[^A-Za-z0-9\-_]/g, '_')
   }
 
   private ensureDir(): void {
@@ -231,17 +468,6 @@ export class CameraShotService {
       this.dirChecked = true
     } catch (err) {
       hilog.error(DOMAIN, TAG, 'ensureDir failed: %{public}s', JSON.stringify(err))
-    }
-  }
-
-  private closeQuietly(file: fileIo.File | null): void {
-    if (file === null) {
-      return
-    }
-    try {
-      fileIo.closeSync(file)
-    } catch (err) {
-      // 关闭失败没有补救手段，忽略
     }
   }
 }

@@ -6,13 +6,13 @@ import {
 } from '../models/MapDataSource'
 import { VerifyStatus } from '../models/RoadModel'
 import {
-  COLOR_ACCENT_LIGHT,
+  CANVAS_ACCENT_LIGHT,
+  CANVAS_STATUS_SUCCESS,
+  CANVAS_STATUS_WARNING,
   COLOR_CAMERA_INNER_PERMIT,
   COLOR_CAMERA_OUTER_PERMIT,
   COLOR_CAMERA_PEAK_HOURS,
-  COLOR_CAMERA_STOPPED,
-  COLOR_STATUS_SUCCESS,
-  COLOR_STATUS_WARNING
+  COLOR_CAMERA_STOPPED
 } from '../utils/AppTheme'
 
 export enum IconGlyph {
@@ -34,7 +34,7 @@ export const MAX_ICON_PX: number = 192
 
 export function markerIconColor(data: MapMarkerData): string {
   if (data.kind === MarkerKind.CUSTOM) {
-    return COLOR_ACCENT_LIGHT
+    return CANVAS_ACCENT_LIGHT
   }
   switch (cameraClassOf(data)) {
     case CameraClass.A_INNER_PERMIT:
@@ -46,7 +46,7 @@ export function markerIconColor(data: MapMarkerData): string {
     case CameraClass.D_OUTER_PERMIT_REGION:
       return COLOR_CAMERA_OUTER_PERMIT
     default:
-      return data.verifyStatus === VerifyStatus.VERIFIED ? COLOR_STATUS_SUCCESS : COLOR_STATUS_WARNING
+      return data.verifyStatus === VerifyStatus.VERIFIED ? CANVAS_STATUS_SUCCESS : CANVAS_STATUS_WARNING
   }
 }
 

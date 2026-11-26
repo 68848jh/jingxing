@@ -13,8 +13,26 @@
 entry/nameCache.txt
 # 本地临时产物（截图、layout dump、优化快照、构建报告）
 /.tmp
+/.tmp_dbg
 /.tmp_shots
+/.tmp_diag
+/.tmpui
 /.cache
 /dfx-reports
 /.backup
 /.kunlunxiaozhi
+/crash.log
+__pycache__/
+/tools/.cache
+# 根目录随手 dump 的截图：snapshot_display + file recv 少给一次相对路径就会落到工程根，
+# 2026-11-26 一次清出 29 个（6 张 jpeg + 23 个 layout json，4.5MB），全是未跟踪文件。
+# json dump 名字任意（l1/m3/n5/p1…）没法安全加通配，只能靠把落点固定在 /.tmp_shots。
+/*.jpeg
+/*.png
+
+# 点位数据发布目录（含 1.6MB 数据副本与订正库，不进仓库）
+/data/
+
+# 订正导出文件：由服务器上的 admin.sqlite3 单向生成，只许服务端写。
+# 本地若存在同路径文件，scp -r docs 会把它推上去覆盖线上订正（2026-11-23 踩过一次）。
+/docs/camera_overrides.json

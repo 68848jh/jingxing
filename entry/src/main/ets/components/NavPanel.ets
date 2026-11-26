@@ -1,5 +1,5 @@
 /**
- * 京行地图 - 应用内导航面板
+ * 京行 - 应用内导航面板
  *
  * 点"开始导航"后从底部弹出，替代路线面板展示实时进度：
  *   - 剩余距离 / 剩余时长（按时长占比折算，如实标"约"）
@@ -222,8 +222,8 @@ export struct NavPanel {
                   .layoutWeight(1)
                   .maxLines(2)
 
-                Text(this.nextCamera.data.pointStatus !== undefined
-                  && this.nextCamera.data.pointStatus === CameraPointStatus.INACTIVE ? '停拍' : '')
+                Text(this.nextCamera.data.pointStatus === CameraPointStatus.INACTIVE ? '停拍'
+                  : (this.nextCamera.data.pointStatus === CameraPointStatus.UNCERTAIN ? '待确认' : ''))
                   .fontSize(TEXT_CAPTION_SMALL - 2)
                   .fontColor(COLOR_TEXT_MUTED)
               } else {
@@ -252,7 +252,7 @@ export struct NavPanel {
 
           // 偏航 / 定位中 / 失败提示
           if (this.offRoute) {
-            Text('已偏离规划路线。本应用不会自动重算，可结束导航回到路线面板换个方案，或用花瓣地图导航。')
+            Text('已偏离规划路线，不会自动重算。可换方案或用花瓣地图。')
               .fontSize(TEXT_CAPTION_SMALL - 2)
               .fontColor(COLOR_STATUS_ERROR)
               .width('100%')
@@ -273,7 +273,7 @@ export struct NavPanel {
               .margin({ top: 8 })
           }
 
-          Text('应用内导航只跟踪沿规划路线的前进进度（无语音播报、无路口放大、不自动重算）；需要真正的行车引导请点下方按钮，由花瓣地图完成。')
+          Text('应用内只跟踪进度，无语音播报与路口放大；完整引导请用花瓣地图。')
             .fontSize(TEXT_CAPTION_SMALL - 2)
             .fontColor(COLOR_TEXT_MUTED)
             .width('100%')

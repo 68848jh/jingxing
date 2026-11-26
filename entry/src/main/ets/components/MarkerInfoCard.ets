@@ -1,5 +1,5 @@
 /**
- * 京行地图 - 标记点信息卡
+ * 京行 - 标记点信息卡
  *
  * 点击地图标记后在地图底部弹出，按点位类型分三种呈现：
  *   - 摄像头点位（CAMERA）：参考社区违章点位分享卡格式——
@@ -12,7 +12,7 @@
  *     来源与坐标的默认精简内容——地点/地标检索结果没有核实状态、执法属性
  *     这些字段，不渲染相关徽标，不能冒充已核实点位。
  * 数据由父页面传入（@Prop 深拷贝），关闭由父页面控制；
- * 编辑/删除入口仅管理员且仅用户添加的点位（kind=CUSTOM）可见。
+ * 点位订正已移到云端后台，这张卡只做展示与查看，不提供任何编辑入口。
  */
 
 import {
@@ -22,13 +22,13 @@ import {
   COLOR_CAMERA_PEAK_HOURS,
   COLOR_CAMERA_STOPPED,
   COLOR_CARD_BACKGROUND,
-  COLOR_SCRIM_LIGHT,
   COLOR_STATUS_ERROR,
   COLOR_STATUS_SUCCESS,
   COLOR_STATUS_WARNING,
   COLOR_BUTTON_BACKGROUND,
   COLOR_ACCENT,
   COLOR_TEXT_MUTED,
+  COLOR_TEXT_ON_COLOR,
   COLOR_TEXT_PRIMARY,
   COLOR_TEXT_SECONDARY,
   SIZE_BUTTON_RADIUS,
@@ -43,16 +43,16 @@ import {
   CoordSystem,
   EnforcementType,
   enforcementTypeLabel,
+  isRecentlyAdded,
   isRegionHint,
   MapMarkerData,
   MarkerKind,
   markerKindLabel
 } from '../models/MapDataSource'
 import { VerifyStatus } from '../models/RoadModel'
-import { image } from '@kit.ImageKit'
 
 /** 执法属性标签的配色（与地图图标 A/B/D 主色一致） */
-function enforcementChipColor(type: EnforcementType): string {
+function enforcementChipColor(type: EnforcementType): ResourceColor {
   switch (type) {
     case EnforcementType.INNER_PERMIT:
       return COLOR_CAMERA_INNER_PERMIT
@@ -66,7 +66,7 @@ function enforcementChipColor(type: EnforcementType): string {
 }
 
 /** 点位执法状态徽标的配色 */
-function statusChipColor(status: CameraPointStatus): string {
+function statusChipColor(status: CameraPointStatus): ResourceColor {
   switch (status) {
     case CameraPointStatus.ACTIVE:
       return COLOR_STATUS_SUCCESS
@@ -87,13 +87,19 @@ function formatVerifyTime(ts: number): string {
   return d.getFullYear() + '/' + (d.getMonth() + 1) + '/' + d.getDate() + ' ' + h + ':' + m
 }
 
-/** 时间戳 → "2022/2/16 23:52:54"（月日不补零，时分秒补零，分享卡头行格式） */
-function formatTimeWithSeconds(ts: number): string {
+/**
+ * 时间戳 → "2026-11-10"（只到日，月日补零）。
+ *
+ * 【为什么不显示时分秒】点位记录时间是数据来源给出的日期，精度本来就到天。
+ * 补上 00:00:00 反而像"精确核实到这一秒"，比不写更容易让人误解。
+ */
+function formatDateOnly(ts: number): string {
   const d: Date = new Date(ts)
-  const h: string = d.getHours() < 10 ? '0' + d.getHours() : '' + d.getHours()
-  const m: string = d.getMinutes() < 10 ? '0' + d.getMinutes() : '' + d.getMinutes()
-  const s: string = d.getSeconds() < 10 ? '0' + d.getSeconds() : '' + d.getSeconds()
-  return d.getFullYear() + '/' + (d.getMonth() + 1) + '/' + d.getDate() + ' ' + h + ':' + m + ':' + s
+  const month: number = d.getMonth() + 1
+  const mo: string = month < 10 ? '0' + month : '' + month
+  const dayNum: number = d.getDate()
+  const day: string = dayNum < 10 ? '0' + dayNum : '' + dayNum
+  return d.getFullYear() + '-' + mo + '-' + day
 }
 
 /**
@@ -154,17 +160,24 @@ export struct MarkerInfoCard {
   onPlanRoute: () => void = () => {}
 
   /**
-   * 是否为管理员模式（父页面按角色传入，控制编辑/删除入口可见性）。
+   * 反馈点位问题（位置错了 / 属性不符 / 已拆除）。
    *
-   * 【必须 @Prop】理由同 compact/placeOnly：纯展示开关，不能只在创建时定死。
+   * 【为什么是小字链接而不是按钮】这张卡的按钮行已经有路线 / 导航 / 收藏，
+   * 用户来这儿是看点位的，不是来反馈的；反馈加成第四个按钮会稀释主操作。
    */
-  @Prop adminMode: boolean = false
+  onFeedback: () => void = () => {}
 
-  /** 编辑当前标记点（仅 adminMode 为 true 时可见） */
-  onEdit: () => void = () => {}
+  /**
+   * 打开当前点位的评论列表。
+   *
+   * 【为什么与实景图无关】评论回答的是"这个点位现在什么情况"，
+   * 有没有照片都能说。实景图由运营维护，绝大多数点位一开始就没图，
+   * 若评论要等有图才开放，九成点位永远没有评论入口。
+   */
+  onOpenComments: () => void = () => {}
 
-  /** 删除当前标记点（仅 adminMode 为 true 时可见） */
-  onDelete: () => void = () => {}
+  /** 当前点位的评论条数。0 表示还没有评论（或还没加载到） */
+  @Prop commentCount: number = 0
 
   /**
    * 搜索结果精简模式：只显示名称、地址、来源与坐标（父页面按结果来源指定）。
@@ -222,50 +235,40 @@ export struct MarkerInfoCard {
   onToggleFavorite: () => void = () => {}
 
   /**
-   * 实景图缩略图（已缩到 480px 以内）。父组件解码后传入，undefined 表示没图。
+   * 路线选点模式：路线面板打开时长按地图/点底图要素，卡片从
+   * "路线/收藏"切换成「设为起点/终点/途经点/避让点」四个路线角色动作。
    *
-   * 【为什么用普通属性而不是 @Prop】PixelMap 是 native 对象句柄，@Prop 会对传入值
-   * 做深拷贝，拷出来是个空壳——实测按钮判空能过，但 Image 拿到后不建节点，
-   * dumpLayout 里连 Image 节点都不存在。普通属性拿同一个引用，Image 才画得出来。
+   * 【必须 @Prop】面板开合决定按钮组形态，普通属性只在创建时取一次值，
+   * 卡片未重建时（selectedMarker 没变）不会跟随面板状态刷新。
    */
-  shotPixel: image.PixelMap | undefined = undefined
+  @Prop routePickMode: boolean = false
+
+  /** 路线选点卡：长按位置设为起点（起点优先级里属于"用户手改起点"） */
+  onSetRouteOrigin: () => void = () => {}
+
+  /** 路线选点卡：长按位置设为终点（包装成虚拟终点标记重规划） */
+  onSetRouteDestination: () => void = () => {}
+
+  /** 路线选点卡：长按位置添加为途经点（navi 固定途经点，按添加顺序经过） */
+  onAddRouteViaWaypoint: () => void = () => {}
+
+  /** 路线选点卡：长按位置添加为避让点（规划时绕开，不占 navi 途经点名额） */
+  onAddRouteAvoidPoint: () => void = () => {}
 
   /**
-   * 实景图版本号。普通属性不会触发重建，靠这个 @Prop 数字变化把新图刷上去。
-   * 每次上传/删除都 +1（不能只靠 shotPixel 引用变，引用变了但版本没变同样不刷新）。
-   */
-  @Prop @Watch('onShotVersionChange') shotVersion: number = 0
-
-  /**
-   * 卡片内真正喂给 Image 的缩略图。
+   * 该点位是否已有实景图。父组件查 CameraShotService 后传入。
    *
-   * 【为什么绕一层】@Prop shotVersion 变化只保证 build 重跑，但 shotPixel 是普通
-   * 属性，build 重跑时读到的还是创建那一刻的旧引用（父组件换图时卡片没重建）。
-   * 这里在版本号回调里把新引用搬进 @State，Image 才拿到新图。
+   * 【为什么是布尔而不是 PixelMap】卡片里已经不显示缩略图了，只用一个按钮
+   * 判断显隐。为了一次 true/false 去解码一张 480px 的图（约 700KB 内存 +
+   * 几十毫秒）纯属浪费。
+   *
+   * 顺带解决了原来那套绕行：PixelMap 是 native 句柄，@Prop 深拷贝会拷成空壳，
+   * 所以以前只能用"普通属性 + 版本号 @Watch + setTimeout 搬运"才刷得动。
+   * 换成布尔值后 @Prop 直接生效，这些坑一个都不存在了。
    */
-  @State shotImage: image.PixelMap | undefined = undefined
+  @Prop hasShot: boolean = false
 
-  private onShotVersionChange(): void {
-    // 用 setTimeOut 推到下一轮事件循环：@Watch 回调触发的那一刻，父组件刚写进来的
-    // shotPixel 还没同步到这个组件实例（实测直接读会读到上一张，甚至 undefined），
-    // 延后一拍再读，拿到的才是新引用。
-    setTimeout(() => {
-      this.shotImage = this.shotPixel
-    }, 0)
-  }
-
-  /** 首次创建时 @Watch 不触发，补一次初始同步 */
-  aboutToAppear(): void {
-    this.shotImage = this.shotPixel
-  }
-
-  /** 上传/更新实景图（仅管理员） */
-  onUploadShot: () => void = () => {}
-
-  /** 删除实景图（仅管理员） */
-  onRemoveShot: () => void = () => {}
-
-  /** 点缩略图看全屏大图（所有用户） */
+  /** 打开全屏实景图 */
   onOpenShot: () => void = () => {}
 
   /**
@@ -291,25 +294,28 @@ export struct MarkerInfoCard {
 
   build() {
     Column() {
-      // 标题行：名称 + 关闭按钮
-      Row() {
-        Text(this.cardTitle())
-          .fontSize(TEXT_BODY)
-          .fontWeight(FontWeight.Medium)
-          .fontColor(COLOR_TEXT_PRIMARY)
-          .layoutWeight(1)
-          .maxLines(1)
-          .textOverflow({ overflow: TextOverflow.Ellipsis })
+      // 摄像头卡的标题行（名称 + 方向 + 状态 + ✕）在 CameraCardBody 里画，
+      // 外层不再重复画标题，否则名称会出现两次。
+      if (!this.isCameraCard()) {
+        Row() {
+          Text(this.cardTitle())
+            .fontSize(TEXT_BODY)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(COLOR_TEXT_PRIMARY)
+            .layoutWeight(1)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
 
-        Text('✕')
-          .fontSize(TEXT_CAPTION_SMALL)
-          .fontColor(COLOR_TEXT_MUTED)
-          .padding({ left: 10, right: 2, top: 4, bottom: 4 })
-          .onClick(() => {
-            this.onClose()
-          })
+          Text('✕')
+            .fontSize(TEXT_CAPTION_SMALL)
+            .fontColor(COLOR_TEXT_MUTED)
+            .padding({ left: 10, right: 2, top: 4, bottom: 4 })
+            .onClick(() => {
+              this.onClose()
+            })
+        }
+        .width('100%')
       }
-      .width('100%')
 
       if (this.placeOnly) {
         this.PlaceBody()
@@ -324,56 +330,86 @@ export struct MarkerInfoCard {
 
       // 底部操作。按"这张卡是干什么用的"分三种：
       //
-      //   摄像头点位 —— 看实景 / 管理员上传。
+      //   摄像头点位 —— 只看实景。
       //       用户点摄像头是"看看这里拍什么、限什么"，看完就关，所以不给路线/导航
-      //       （把摄像头当目的地导航没有意义）。普通人只有一个动作：点实景图看大图。
-      //       补照片（上传/更新/删除）是管理员职责——实景图代表这根杆子的客观状态，
-      //       人人都能改就失去了参考价值，所以入口仅管理员可见。
+      //       （把摄像头当目的地导航没有意义）。唯一动作是点实景图看大图；
+      //       补照片由后台维护，实景图代表这根杆子的客观状态，不能让人人改。
       //
       //   底图地标 —— 路线 + 收藏。
       //       本软件的核心用途就是"查沿途摄像头、规划躲避路线"，
       //       点任意一个地点都该能规划出路线（规划面板会比对途经摄像头）。
       //       导航交给花瓣地图，不是这里的主动作，去掉。
       //
-      //   自定义标记 / 短信标注 —— 路线 + 导航。
-      //       这些是用户自己标的点，导航到它脚下是有意义的。
-      if (this.data.kind === MarkerKind.CAMERA && this.adminMode) {
-        Row({ space: 10 }) {
-          Text(this.shotImage !== undefined ? '更新实景' : '上传实景')
-            .fontSize(TEXT_BUTTON)
-            .fontColor(COLOR_ACCENT)
-            .fontWeight(FontWeight.Medium)
-            .padding({ top: 7, bottom: 7 })
-            .backgroundColor(COLOR_BUTTON_BACKGROUND)
-            .borderRadius(SIZE_BUTTON_RADIUS)
-            .layoutWeight(1)
-            .textAlign(TextAlign.Center)
-            .onClick(() => {
-              this.onUploadShot()
-            })
-
-          // 删除只在有图时出现，避免"空卡片还挂着删除"的困惑
-          if (this.shotImage !== undefined) {
-            Text('删除图片')
-              .fontSize(TEXT_BUTTON)
-              .fontColor(COLOR_STATUS_ERROR)
-              .fontWeight(FontWeight.Medium)
-              .padding({ top: 7, bottom: 7 })
-              .backgroundColor(COLOR_BUTTON_BACKGROUND)
-              .borderRadius(SIZE_BUTTON_RADIUS)
-              .layoutWeight(1)
-              .textAlign(TextAlign.Center)
-              .onClick(() => {
-                this.onRemoveShot()
-              })
-          }
-        }
-        .width('100%')
-        .margin({ top: 12 })
-      }
-
+      //   自定义标记 —— 路线 + 导航。
+      //       收藏地点等自定义点，导航到它脚下是有意义的。
       if (this.data.kind !== MarkerKind.CAMERA) {
-        if (this.placeOnly) {
+        if (this.routePickMode && this.placeOnly) {
+          // 路线选点卡：2×2 角色动作。四个动作都是"把这个位置放进当前路线"，
+          // 只不过角色不同：起点/终点是端点，途经点要经过，避让点要躲开。
+          // 按钮文案直说角色（"设为起点"），不搞图标隐喻——选错了角色的代价
+          // 是整条线重算，宁可文案长一点也不能让人猜。
+          Column({ space: 10 }) {
+            Row({ space: 10 }) {
+              Text('设为起点')
+                .fontSize(TEXT_BUTTON)
+                .fontColor(COLOR_ACCENT)
+                .fontWeight(FontWeight.Medium)
+                .padding({ top: 7, bottom: 7 })
+                .backgroundColor(COLOR_BUTTON_BACKGROUND)
+                .borderRadius(SIZE_BUTTON_RADIUS)
+                .layoutWeight(1)
+                .textAlign(TextAlign.Center)
+                .onClick(() => {
+                  this.onSetRouteOrigin()
+                })
+
+              Text('设为终点')
+                .fontSize(TEXT_BUTTON)
+                .fontColor(COLOR_ACCENT)
+                .fontWeight(FontWeight.Medium)
+                .padding({ top: 7, bottom: 7 })
+                .backgroundColor(COLOR_BUTTON_BACKGROUND)
+                .borderRadius(SIZE_BUTTON_RADIUS)
+                .layoutWeight(1)
+                .textAlign(TextAlign.Center)
+                .onClick(() => {
+                  this.onSetRouteDestination()
+                })
+            }
+            .width('100%')
+
+            Row({ space: 10 }) {
+              Text('设为途经点')
+                .fontSize(TEXT_BUTTON)
+                .fontColor(COLOR_ACCENT)
+                .fontWeight(FontWeight.Medium)
+                .padding({ top: 7, bottom: 7 })
+                .backgroundColor(COLOR_BUTTON_BACKGROUND)
+                .borderRadius(SIZE_BUTTON_RADIUS)
+                .layoutWeight(1)
+                .textAlign(TextAlign.Center)
+                .onClick(() => {
+                  this.onAddRouteViaWaypoint()
+                })
+
+              Text('设为避让点')
+                .fontSize(TEXT_BUTTON)
+                .fontColor(COLOR_ACCENT)
+                .fontWeight(FontWeight.Medium)
+                .padding({ top: 7, bottom: 7 })
+                .backgroundColor(COLOR_BUTTON_BACKGROUND)
+                .borderRadius(SIZE_BUTTON_RADIUS)
+                .layoutWeight(1)
+                .textAlign(TextAlign.Center)
+                .onClick(() => {
+                  this.onAddRouteAvoidPoint()
+                })
+            }
+            .width('100%')
+          }
+          .width('100%')
+          .margin({ top: 12 })
+        } else if (this.placeOnly) {
           Row({ space: 10 }) {
             Text('路线')
               .fontSize(TEXT_BUTTON)
@@ -452,35 +488,34 @@ export struct MarkerInfoCard {
         }
       }
 
-      // 管理员操作：编辑 / 删除。仅限已保存的用户点位（非 compact 精简卡且 kind=CUSTOM）；
-      // POI/长按/搜索结果卡是临时展示，不是已保存标记，不提供管理入口
-      if (this.adminMode && !this.compact && !this.placeOnly && this.data.kind === MarkerKind.CUSTOM) {
-        Row() {
-          Text('编辑标记')
-            .fontSize(TEXT_BUTTON)
-            .fontColor(COLOR_ACCENT)
-            .padding({ left: 16, right: 16, top: 7, bottom: 7 })
-            .backgroundColor(COLOR_BUTTON_BACKGROUND)
-            .borderRadius(SIZE_BUTTON_RADIUS)
-            .onClick(() => {
-              this.onEdit()
-            })
+      // 底部两个轻量入口：评论 + 反馈。
+      //
+      // 【评论为什么不用按钮】这张卡的主操作是"看这个点位"，评论是"看别人怎么说"，
+      // 属于次级动作。做成小字链接既不抢视线，也不会让卡片按钮行变成四个按钮。
+      //
+      // 【评论只对有稳定键的点位开放】底图 POI、长按选点没有 pointKey，
+      // 评论存了也没人能看到第二次，直接不给入口。
+      if (this.data.kind === MarkerKind.CAMERA && !this.routePickMode) {
+        Row({ space: 16 }) {
+          if (this.data.pointKey !== undefined && this.data.pointKey !== '') {
+            Text(this.commentLabel())
+              .fontSize(TEXT_CAPTION_SMALL - 1)
+              .fontColor(this.commentCount > 0 ? COLOR_ACCENT : COLOR_TEXT_SECONDARY)
+              .onClick(() => {
+                this.onOpenComments()
+              })
+          }
 
-          Text('删除标记')
-            .fontSize(TEXT_BUTTON)
-            .fontColor(COLOR_STATUS_ERROR)
-            .padding({ left: 16, right: 16, top: 7, bottom: 7 })
-            .backgroundColor(COLOR_BUTTON_BACKGROUND)
-            .borderRadius(SIZE_BUTTON_RADIUS)
-            .margin({ left: 10 })
+          Text('信息有误？反馈')
+            .fontSize(TEXT_CAPTION_SMALL - 1)
+            .fontColor(COLOR_TEXT_MUTED)
             .onClick(() => {
-              this.onDelete()
+              this.onFeedback()
             })
-
-          Blank()
         }
         .width('100%')
-        .margin({ top: 12 })
+        .justifyContent(FlexAlign.Center)
+        .padding({ top: 10, bottom: 2 })
       }
     }
     .width('86%')
@@ -624,36 +659,116 @@ export struct MarkerInfoCard {
       .textOverflow({ overflow: TextOverflow.Ellipsis })
   }
 
-  /** 摄像头点位卡：参考社区违章点位分享卡格式 */
+  /**
+   * 摄像头点位卡。
+   *
+   * 版式（自上而下）：
+   *   标题行「点位名称 抓拍方向 [· 状态]  ✕」  ← 名称自动折行，方向紧跟名称
+   *   记录时间：2026-11-10                  ← 独占一行，灰小字，只到日
+   *   执法属性标签                          ← 彩色描边 chip
+   *   固定说明                              ← 解释记录时间口径
+   *   D 类区域提示（仅区域提示点位）
+   *
+   * 【为什么没有"点位名称/执法属性"明细表】名称已在标题行完整展示，
+   * 执法属性上方已有彩色标签，再列一遍是重复信息，只占高度。
+   *
+   * 【为什么状态挪到名称旁边】停拍/待确认是"这根杆子现在管不管用"的一票否决
+   * 信息，埋在表格里最容易漏看。做成名称后的小灰字（· 已停拍）既醒目又不抢戏，
+   * 与白色地图图标里那个灰点是同一套语义。管理员点它即可改状态。
+   */
   @Builder
   CameraCardBody() {
-    // 头行：点位名称 [方向]---更新时间（方向来源未提供时如实省略）
-    Text(this.cameraHeaderLine())
-      .fontSize(TEXT_CAPTION_SMALL)
-      .fontColor(COLOR_TEXT_SECONDARY)
-      .width('100%')
-      .margin({ top: 8 })
+    // 标题行：名称 + 抓拍方向 + 状态小灰字，✕ 靠右
+    Row({ space: 4 }) {
+      // 名称与方向包在可换行的 Flex 里：一行放得下就并排，
+      // 名字太长时方向自然落到第二行，既不会截断名称，也不会挤成一团。
+      Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Baseline }) {
+        Text(this.cardTitle())
+          .fontSize(TEXT_BODY)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(COLOR_TEXT_PRIMARY)
+        // 名称不设 maxLines：路口名动辄十几个字，截断后看不出是哪个路口
 
-    // 执法属性标签（如【六环内进京证】，可多标签并存）
-    if (this.data.enforcementTypes !== undefined
-      && this.data.enforcementTypes.length > 0) {
+        if (this.data.captureDirectionText !== undefined
+          && this.data.captureDirectionText !== '') {
+          // 字号字重与名称一致，只靠颜色区分主次：
+          // 方向是"这根杆子朝哪拍"的核心信息，比名称小一号会被当成附属说明略过。
+          Text(this.data.captureDirectionText)
+            .fontSize(TEXT_BODY)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(COLOR_TEXT_SECONDARY)
+            .margin({ left: 6 })
+        }
+        // 状态不再放在标题行：它和"管什么证"是同一层级的信息，
+        // 统一挪到下方的标签行与执法类型并排（见 CameraCardBody 的标签区）。
+      }
+      .layoutWeight(1)
+
+      Text('✕')
+        .fontSize(TEXT_CAPTION_SMALL)
+        .fontColor(COLOR_TEXT_MUTED)
+        .padding({ left: 8, right: 2, top: 4, bottom: 4 })
+        .alignSelf(ItemAlign.Start)
+        .onClick(() => {
+          this.onClose()
+        })
+    }
+    .width('100%')
+    .alignItems(VerticalAlign.Top)
+
+    // 记录时间独占一行：名称折行后挤在同一行会变成"名称 北向南 时间：…"混在一起
+    if (this.data.updatedAt > 0) {
+      Text('记录时间：' + formatDateOnly(this.data.updatedAt))
+        .fontSize(TEXT_CAPTION_SMALL)
+        .fontColor(COLOR_TEXT_MUTED)
+        .width('100%')
+        .margin({ top: 2 })
+    }
+
+    // 执法属性标签 + 点位状态并排（如【六环内进京证】【正常执法】）
+    //
+    // 【为什么状态和类型并排】两者回答的是同一类问题：
+    //   "管什么证"（执法属性）和"现在管不管用"（停拍/待确认）都是这根杆子的属性，
+    //   放在同一行视觉层级一致，比塞在标题行名称后面更好扫读。
+    //   状态标签是纯展示，点击不响应。
+    //
+    // 【条件要带上状态】有些点位没有执法属性（iconType 4/5，位置待确认），
+    //   只判 enforcementTypes 会让它们的状态标签一起消失。
+    if ((this.data.enforcementTypes !== undefined
+      && this.data.enforcementTypes.length > 0)
+      || this.statusBadgeText() !== '') {
       Row() {
-        ForEach(this.data.enforcementTypes, (type: EnforcementType) => {
-          Text(enforcementTypeLabel(type))
+        if (this.data.enforcementTypes !== undefined) {
+          ForEach(this.data.enforcementTypes, (type: EnforcementType) => {
+            Text(enforcementTypeLabel(type))
+              .fontSize(TEXT_CAPTION_SMALL - 1)
+              .fontColor(enforcementChipColor(type))
+              .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+              .borderRadius(4)
+              .border({ width: 0.5, color: enforcementChipColor(type) })
+              .margin({ right: 6 })
+          }, (type: EnforcementType) => type)
+        }
+
+        if (this.statusBadgeText() !== '') {
+          Text(this.statusBadgeText())
             .fontSize(TEXT_CAPTION_SMALL - 1)
-            .fontColor(enforcementChipColor(type))
+            .fontColor(this.statusBadgeColor())
             .padding({ left: 6, right: 6, top: 2, bottom: 2 })
             .borderRadius(4)
-            .border({ width: 0.5, color: enforcementChipColor(type) })
+            .border({ width: 0.5, color: this.statusBadgeColor() })
             .margin({ right: 6 })
-        }, (type: EnforcementType) => type)
+        }
       }
       .width('100%')
       .margin({ top: 8 })
     }
 
-    // 固定说明（与参考卡一致）
-    Text('注：更新时间系首次添加的时间，为了更具参考价值，下方违章图片如在后期有更清晰的会随时更换，所以会出现违章截图日期晚于更新日期的情况，并非未卜先知。')
+    // 记录时间口径说明：解释"记录时间"是什么、为什么可能和实景图日期不一致。
+    // 原句「更新时间系首次添加的时间…并非未卜先知」有两个问题：一是还叫"更新时间"，
+    // 与卡片头部的"记录时间"对不上；二是"并非未卜先知"像在辩解，读着别扭。
+    // 拆成两句短句：先说清记录时间的含义，再说实景图为何可能更新。
+    Text('注：记录时间为首次收录时间；实景图会持续更换，图中日期可能更晚。')
       .fontSize(TEXT_CAPTION_SMALL - 1)
       .fontColor(COLOR_TEXT_MUTED)
       .width('100%')
@@ -661,107 +776,52 @@ export struct MarkerInfoCard {
 
     // D 类点位提示：区域通行要求，不代表该位置一定存在实际摄像头执法
     if (isRegionHint(this.data)) {
-      Text('该区域办理六环外进京证即可通行（区域通行提示，不代表该位置存在实际摄像头执法）')
+      Text('办六环外进京证即可通行（区域提示，非执法点位）')
         .fontSize(TEXT_CAPTION_SMALL - 1)
         .fontColor(COLOR_CAMERA_OUTER_PERMIT)
         .margin({ top: 8 })
         .width('100%')
     }
 
-    // "信息/内容"两列表格
-    Column() {
-      Row() {
-        Text('信息')
-          .fontSize(TEXT_CAPTION_SMALL)
-          .fontColor(COLOR_TEXT_MUTED)
-          .width(76)
-
-        Text('内容')
-          .fontSize(TEXT_CAPTION_SMALL)
-          .fontColor(COLOR_TEXT_MUTED)
-          .layoutWeight(1)
-      }
-      .width('100%')
-      .margin({ top: 8, bottom: 2 })
-
-      this.InfoRow('点位名称', this.data.title)
-      this.InfoRow('执法属性', this.enforcementText())
-      this.InfoRow('当前状态', this.statusText())
-      this.InfoRow('信息来源', this.data.sourceLabel !== ''
-        ? this.data.sourceLabel : '待录入【支持上传违章图片】')
-      this.InfoRow('最后核实', this.data.updatedAt > 0
-        ? formatVerifyTime(this.data.updatedAt) : '待录入')
-    }
-    .width('100%')
+    // 不再单列"点位名称 / 执法属性"两行：名称已在标题行完整展示，
+    // 执法属性上方已有彩色标签，重复一遍只是占高度。
   }
 
   /**
-   * 摄像头实景图区块。
+   * 摄像头实景图入口。**有图才渲染，无图整块不出现。**
    *
-   * 没图：不渲染任何东西（不留空位占高度）。
-   * 有图：显示缩略图，点击进全屏看大图（这是卡片里主要的"看"的入口）。
+   * 【为什么不做"待补充"占位】实景图由运营在云端后台上传，绝大多数点位一开始
+   * 就没图。给每个没图的点位挂一行"待补充"，等于用一条永远兑现不了的承诺
+   * 占满卡片，还把下面的评论、反馈入口往下压。没有就干脆不显示，
+   * 用户也不会因为看不到一个空壳而困惑。
    *
-   * 【为什么由父组件传 PixelMap 而不是直接传沙箱路径】实测 Image 传
-   * file:///data/storage/el2/base/... 这类沙箱绝对路径时 backgroundImage 是
-   * "empty source"，图完全不显示。Image 组件只认 media 库 uri 或资源引用，
-   * 应用沙箱文件必须先解成 PixelMap。父组件用 CameraShotService.loadThumbnail
-   * 解码（顺带缩到 480px 以内），这里只负责画。
+   * 【为什么用一行按钮而不是缩略图】缩略图 140vp 会占掉卡片近一半高度，
+   * 而卡片是底部浮层，用户主要还是在看名称、方向、执法属性。
+   * 图的价值在于放大看清杆体和镜头，缩略图这个中间态反而两头不靠。
+   * 现在卡片只用一个 hasShot 布尔值判断显隐，不再解码图片。
    */
   @Builder
   CameraShotBlock() {
-    if (this.shotImage !== undefined) {
-      Column() {
-        // 缩略图就是"看实景"的入口：点一下弹全屏大图。
-        // 卡片里塞不下原图细节（杆子上到底几个镜头、朝哪边），必须能放大看。
-        Stack({ alignContent: Alignment.BottomEnd }) {
-          Image(this.shotImage)
-            .width('100%')
-            .height(140)
-            .objectFit(ImageFit.Cover)
-            .borderRadius(SIZE_BUTTON_RADIUS)
-
-          // 右下角提示可放大：不给提示的话，用户不会想到缩略图能点
-          Text('查看大图')
-            .fontSize(TEXT_CAPTION_SMALL - 2)
-            .fontColor(Color.White)
-            .padding({ left: 7, right: 7, top: 3, bottom: 3 })
-            .backgroundColor(COLOR_SCRIM_LIGHT)
-            .borderRadius(4)
-            .margin({ right: 6, bottom: 6 })
-        }
-        .width('100%')
-        .onClick(() => {
-          this.onOpenShot()
-        })
-
-        Text(this.adminMode ? '实景图 · 管理员可更新' : '实景图 · 点击查看大图')
+    if (this.hasShot) {
+      Row({ space: 8 }) {
+        Text('实景图')
+          .fontSize(TEXT_CAPTION_SMALL)
+          .fontColor(COLOR_ACCENT)
+          .fontWeight(FontWeight.Medium)
+        Blank()
+        Text('查看大图')
           .fontSize(TEXT_CAPTION_SMALL - 1)
           .fontColor(COLOR_TEXT_MUTED)
-          .margin({ top: 4 })
-          .width('100%')
       }
       .width('100%')
+      .padding({ left: 10, right: 10, top: 8, bottom: 8 })
       .margin({ top: 10 })
+      .borderRadius(SIZE_BUTTON_RADIUS)
+      .backgroundColor(COLOR_BUTTON_BACKGROUND)
+      .onClick(() => {
+        this.onOpenShot()
+      })
     }
-  }
-
-  /** 表格行：标签列固定宽 + 内容列自适应 */
-  @Builder
-  InfoRow(label: string, value: string) {
-    Row() {
-      Text(label)
-        .fontSize(TEXT_CAPTION_SMALL)
-        .fontColor(COLOR_TEXT_MUTED)
-        .width(76)
-
-      Text(value)
-        .fontSize(TEXT_CAPTION_SMALL)
-        .fontColor(COLOR_TEXT_PRIMARY)
-        .layoutWeight(1)
-    }
-    .width('100%')
-    .alignItems(VerticalAlign.Top)
-    .margin({ top: 6 })
   }
 
   /** 普通标记卡：类型、核实状态、描述、来源、坐标、最后核实的默认内容 */
@@ -769,6 +829,18 @@ export struct MarkerInfoCard {
   DefaultCardBody() {
     // 类型 + 可信度标识（独立核实状态）+ 点位执法状态徽标
     Row() {
+      // 「新增」标识排在最前：它回答的是"这个点我以前没见过"，
+      // 比类型/核实状态更该被先看到。判定依据是首次抓取时间，见 isRecentlyAdded。
+      if (isRecentlyAdded(this.data.firstSeenAt, Date.now())) {
+        Text('新增')
+          .fontSize(TEXT_CAPTION_SMALL - 1)
+          .fontColor(COLOR_TEXT_ON_COLOR)
+          .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+          .borderRadius(4)
+          .backgroundColor(COLOR_ACCENT)
+          .margin({ right: 8 })
+      }
+
       Text(markerKindLabel(this.data.kind))
         .fontSize(TEXT_CAPTION_SMALL - 1)
         .fontColor(COLOR_TEXT_SECONDARY)
@@ -831,7 +903,7 @@ export struct MarkerInfoCard {
 
     // D 类点位提示：区域通行要求，不代表该位置一定存在实际摄像头执法
     if (isRegionHint(this.data)) {
-      Text('该区域办理六环外进京证即可通行（区域通行提示，不代表该位置存在实际摄像头执法）')
+      Text('办六环外进京证即可通行（区域提示，非执法点位）')
         .fontSize(TEXT_CAPTION_SMALL - 1)
         .fontColor(COLOR_CAMERA_OUTER_PERMIT)
         .margin({ top: 8 })
@@ -867,47 +939,59 @@ export struct MarkerInfoCard {
     }
   }
 
-  /** 分享卡头行："点位名称 [方向]---更新时间：…"（方向未知如实省略，时间未知待录入）
-   *  数据文件的 title 本身就可能已含方向（如"梨园路与梨园北街交口北 北向南"），
-   *  此时不再追加，避免出现"…北向南 北向南"。 */
-  private cameraHeaderLine(): string {
-    const dir: string = this.appendDirection()
-    const time: string = this.data.updatedAt > 0
-      ? formatTimeWithSeconds(this.data.updatedAt) : '待录入'
-    return this.data.title + dir + '---更新时间：' + time
+  /**
+   * 评论入口文案。
+   *
+   * 有条数就显示「评论 3」，没有就只显示「评论」——不写「评论 0」，
+   * 那等于在卡片上告诉用户"这儿没人理"，反而劝退第一个想说话的人。
+   */
+  private commentLabel(): string {
+    return this.commentCount > 0 ? '评论 ' + this.commentCount : '评论'
   }
 
-  /** 需要额外拼出的方向文本；title 里已包含同一方向时返回空串 */
-  private appendDirection(): string {
-    const d: string | undefined = this.data.captureDirection
-    if (d === undefined || d === '') {
-      return ''
-    }
-    if (this.data.title.indexOf(d) >= 0) {
-      return ''
-    }
-    return ' ' + d
+  /**
+   * 是否是摄像头卡（走 CameraCardBody 版式：名称+方向+时间同一行）。
+   * 精简卡与底图要素卡不算，它们沿用「标题 + ✕」的通用头。
+   */
+  private isCameraCard(): boolean {
+    return this.data.kind === MarkerKind.CAMERA && !this.compact && !this.placeOnly
   }
 
-  /** 执法属性行：多标签用" + "连接；未提供如实显示"待录入" */
-  private enforcementText(): string {
-    const types: EnforcementType[] | undefined = this.data.enforcementTypes
-    if (types === undefined || types.length === 0) {
-      return '待录入'
+  /**
+   * 名称后的小灰字状态。
+   *
+   * 【为什么只对"异常态"出字】正常执法是绝大多数，人人都标一句"· 正常执法"
+   * 等于噪声；只有停拍、待确认才值得占一行小字。状态缺失（undefined）同样
+   * 不显示——数据源没给，不编一个。
+   */
+  private statusBadgeText(): string {
+    switch (this.data.pointStatus) {
+      case CameraPointStatus.INACTIVE:
+        return '已停拍'
+      case CameraPointStatus.UNCERTAIN:
+        return '个例待确认'
+      default:
+        // 正常执法不显示：它占绝大多数，人人都标一句只是噪声。
+        // 状态缺失（undefined）同样不显示——数据源没给，不编一个。
+        return ''
     }
-    let text: string = ''
-    for (let i: number = 0; i < types.length; i++) {
-      text += (i > 0 ? ' + ' : '') + enforcementTypeLabel(types[i])
-    }
-    return text
   }
 
-  /** 当前状态行：核实状态（+执法状态，如"已核实 · 在拍"） */
-  private statusText(): string {
-    let text: string = this.data.verifyStatus === VerifyStatus.VERIFIED ? '已核实' : '待核实'
-    if (this.data.pointStatus !== undefined) {
-      text += ' · ' + cameraPointStatusLabel(this.data.pointStatus)
+  /**
+   * 状态小灰字的颜色。
+   *
+   * 已停拍用真正的灰（地图图标此时也是灰的，语义一致）；个例待确认用警示色——
+   * 它既不是"能拍"也不是"不拍"，用灰会让人误以为已经没事了。
+   */
+  private statusBadgeColor(): ResourceColor {
+    if (this.data.pointStatus === CameraPointStatus.UNCERTAIN) {
+      return COLOR_STATUS_WARNING
     }
-    return text
+    if (this.data.pointStatus === CameraPointStatus.INACTIVE) {
+      return COLOR_TEXT_MUTED
+    }
+    // 正常执法：绿色表示"这根杆子正在工作"。普通用户看不到这段文字，
+    // 所以绿色只在管理员态出现，不会影响普通用户的信息层级。
+    return COLOR_STATUS_SUCCESS
   }
 }

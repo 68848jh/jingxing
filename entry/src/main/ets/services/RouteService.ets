@@ -1,5 +1,5 @@
 /**
- * 京行地图 - 应用内路线规划服务
+ * 京行 - 应用内路线规划服务
  *
  * 基于 Map Kit navi（路径规划）命名空间做驾车路线规划，
  * 并把规划路线与本应用内置的摄像头点位数据集做空间比对，
@@ -11,7 +11,8 @@
  * - 起终点坐标必须已经是底图坐标系（WGS84 先经 MapEngine.alignPointToMap
  *   对齐），navi 接口没有坐标系声明参数，传错坐标系会产生数百米偏移。
  * - 途经比对是"路线折线附近阈值范围内"的近似判断，不是车道级结论；
- *   阈值取 ROUTE_CAMERA_THRESHOLD_M（150 米），提示性质，不构成执法结论。
+ *   阈值取 ROUTE_CAMERA_THRESHOLD_M（派生自 CameraDirectionEngine.CAPTURE_REACH_M），
+ *   提示性质，不构成执法结论。
  * - 摄像头数据集是 WGS84，比对前同样先对齐到底图坐标系（MapEngine 负责），
  *   两边坐标系一致后才做距离计算，不允许拿未对齐坐标硬比。
  */
@@ -20,23 +21,52 @@ import { common } from '@kit.AbilityKit'
 import { mapCommon, navi } from '@kit.MapKit'
 import { BusinessError } from '@kit.BasicServicesKit'
 import { hilog } from '@kit.PerformanceAnalysisKit'
-import { CameraPointStatus, MapMarkerData } from '../models/MapDataSource'
+import { CameraSpatialEngine } from './CameraSpatialEngine'
+import { CameraDirectionEngine } from './CameraDirectionEngine'
+import { CameraPointStatus, MapMarkerData, shouldAvoidCamera } from '../models/MapDataSource'
 import { RouteModeSpec, routePlanModeService, routeModeSpec } from './RoutePlanModeService'
+import {
+  EVAL_CAMERA_THRESHOLD_M,
+  RouteEvaluation,
+  RouteEvaluationEngine
+} from './RouteEvaluationEngine'
+import {
+  RoutePruneResult,
+  RoutePruneVerdict,
+  RouteValidationEngine,
+  RouteValidationResult
+} from './RouteValidationEngine'
+import {
+  checkRouteWarp,
+  GraphCandidate,
+  RouteWarpCheckResult,
+  SmartRoutePlanningEngine
+} from './SmartRoutePlanningEngine'
 import {
   analyzeRiskClusters, describeClusters, RiskCluster, sortClustersByWeight
 } from './RiskAnalyzer'
 import {
+  azimuthLabel, BearingPlan, ClusterBearing, planClusterBearings, vectorOfAzimuth
+} from './CameraClusterGeometry'
+import {
   distanceBetweenM,
   planErrorMessage,
-  pointToPolylineDistanceM,
-  pointToSegmentDistanceM
+  pointAtArclenOnPolyline,
+  pointToSegmentDistanceM,
+  PolylineArclenPoint,
+  snapToPolyline
 } from './RouteGeometry'
+import { yieldToUi, yieldToUiIfDue } from '../utils/CoopYield'
 
 const DOMAIN: number = 0x0100
 const TAG: string = 'RouteService'
 
 function logi(msg: string): void {
   hilog.info(DOMAIN, TAG, '%{public}s', msg)
+}
+
+function logw(msg: string): void {
+  hilog.warn(DOMAIN, TAG, '%{public}s', msg)
 }
 
 function loge(msg: string): void {
@@ -54,6 +84,30 @@ function sv(value: Object): string {
   return String(value)
 }
 
+/** 同顺序途经点逐点相距不足 30 米时视为同一请求，避免吸附抖动重复消耗 navi 预算。 */
+const WAYPOINT_REQUEST_DUP_M: number = 30
+
+function isWaypointRequestTried(waypoints: Array<mapCommon.LatLng>,
+  tried: Array<Array<mapCommon.LatLng>>): boolean {
+  for (let i = 0; i < tried.length; i++) {
+    const previous: Array<mapCommon.LatLng> = tried[i]
+    if (previous.length !== waypoints.length) {
+      continue
+    }
+    let same: boolean = true
+    for (let p = 0; p < waypoints.length; p++) {
+      if (distanceBetweenM(previous[p], waypoints[p]) > WAYPOINT_REQUEST_DUP_M) {
+        same = false
+        break
+      }
+    }
+    if (same) {
+      return true
+    }
+  }
+  return false
+}
+
 /** 地球近似半径（米），用于平面近似距离计算 */
 const EARTH_RADIUS_M: number = 6371000
 /** 弧度换算 */
@@ -61,100 +115,410 @@ const DEG_TO_RAD: number = Math.PI / 180
 
 /** 途经摄像头判定阈值（米）：路线折线该范围内的点位计为"途经"。
  *  实测城区 300 米走廊把路口外两三百米的点位也计入，严重虚高；
- *  收紧到 150 米更接近"实际经过"，代价是坐标误差大的点位可能漏算。 */
-export const ROUTE_CAMERA_THRESHOLD_M: number = 150
+ *  先收到 150 米，再收到 40，现在是 18（见 ROUTE_CAMERA_THRESHOLD_M）。 */
+/**
+ * 「会不会被拍到」的判定口径（米）：路线与设备的横向距离上限。
+ *
+ * 【这个值只在这里定义一次】历史上清单按它取点、判定按另一套算，出现"卡片 3 个、红圈 0 个"。
+ * 现在判定（CameraDirectionEngine.captureReachM）、清单（matchCamerasOnRoute）、
+ * 红圈（collectFailedClusters）全部用同一个 18。
+ *
+ * 【为什么是 18】见 CameraDirectionEngine.CAPTURE_REACH_M 的注释：
+ * 竞品的 ±2.5 米太窄（路边 10 米外一律不算，真被拍也不提示），
+ * 原来的 40 米太宽（比含辅路的街道总宽还大，任何车道都在圈内，只能整条街绕）。
+ * 18 米覆盖"同一车道真可能被拍"，同时把隔一条辅路排除在外。
+ * 还要再过朝向与主辅路两道关，见 isDirectionRelevant / sameCarriageway。
+ */
+export const ROUTE_CAMERA_THRESHOLD_M: number = CameraDirectionEngine.captureReachM(undefined, 0)
+
+/** 判定"两条 navi 方案其实是同一条路"的里程差阈值（相对值）。
+ *  navi 对同一终点常给出"最后一段进出辅路不同"的近似方案，里程差通常 <1%；
+ *  取 3% 既能合并这类近似方案，又不会把"绕行 1 公里的另一条路"误合并。 */
+const NEAR_SAME_LEN_RATIO: number = 0.03
+/** 判定"同一条路"的时长差阈值（秒）。里程接近但走的是完全不同走廊时
+ *  （高速 vs 市区小路），时长通常差几分钟以上，用 90 秒拦住误合并。 */
+const NEAR_SAME_DURATION_S: number = 90
 
 // ==============================
 // 自动规避参数（全部为提示性质的近似策略，不是执法结论）
 // ==============================
+/** 自动绕行分级预算：短中距离默认执行并保留原有搜索能力；
+ *  复杂路线先出基础路线，用户手动尝试时才限制为一次图搜索、一次 navi、一个途经点。 */
+export const AUTO_DETOUR_MAX_DISTANCE_M: number = 30000
+const AUTO_DETOUR_MAX_HITS: number = 20
+const AUTO_DETOUR_MAX_GRAPH_NODES: number = 2000
+const AUTO_DETOUR_MAX_GRAPH_EDGES: number = 6000
+
+/** 途经摄像头比对时折线点数的软上限：超过则按等距抽样降到该值。
+ *  外地→北京这种长距离折线动辄上万点，每个点位全折线投影就是 O(N) 主线程
+ *  同步计算（数千点位 × 数万折线点 = 千万级），真机会被看门狗强杀。
+ *  1500 个抽样点对应每公里 1~2 个点，对十几米级判定圈的命中精度损失可忽略
+ *  （点位判定按"距折线最近距离"算，折线形状在抽样间隔内近似直线）。 */
+const MATCH_POLYLINE_MAX_POINTS: number = 1500
+
+/** 长距离比对折线点数的硬上限（>50km 路线用）：6347 池子 × 1500 折线点
+ *  仍是百万级投影 = 主线程数秒冻结。长距离路线对判定口径不敏感
+ *  （折线段在公里级近似直线），压到 300 点把单次比对压回亚秒级。 */
+const MATCH_POLYLINE_LONG_HAUL_POINTS: number = 300
+
+/** 触发激进抽稀的路线长度阈值（米） */
+const MATCH_LONG_HAUL_LENGTH_M: number = 50000
+
+/** 长距离比对的折线"有效段"裁剪半径（米）。
+ *  折线上距任何池内点位都超过该值的折线段对结果不可能有贡献（判定口径 + 余量），
+ *  直接剔除。10 公里阈值是经过权衡的：足够小能把 844km 折线裁到只剩北京周边段，
+ *  足够大不会误裁"经过摄像头城市边缘"的折线。 */
+const MATCH_POLYLINE_POOL_CLIP_RADIUS_M: number = 10000
+
+/** 折线抽稀：等距抽样把点数压到 maxPoints 以内；原折线 ≤ maxPoints 时原样返回。
+ *  抽样保留首尾点，保证比对用的折线始终覆盖完整行程。 */
+function decimatePolyline(polyline: Array<mapCommon.LatLng>,
+  maxPoints: number): Array<mapCommon.LatLng> {
+  if (polyline.length <= maxPoints) {
+    return polyline
+  }
+  const out: Array<mapCommon.LatLng> = []
+  const step: number = (polyline.length - 1) / (maxPoints - 1)
+  for (let i = 0; i < maxPoints; i++) {
+    out.push(polyline[Math.round(i * step)])
+  }
+  return out
+}
+
+/** 按点位池反剪折线：只保留"距池内某点不超过 radiusM"的折线点，其余剔除。
+ *  外地→北京这种长距离路线，绝大部分折线段在外地，那里根本没有池内点位——
+ *  不裁掉的话，比对循环对每个池内点位都要扫一遍完整折线（千万次级同步计算）。
+ *  池子为空时原样返回，不裁；折线点数 < 100 时原样返回，本来也不多。 */
+function clipPolylineToPool(polyline: Array<mapCommon.LatLng>,
+  pool: Array<CameraCandidate>, radiusM: number): Array<mapCommon.LatLng> {
+  if (polyline.length < 100 || pool.length === 0) {
+    return polyline
+  }
+  // 池子的包围盒
+  let minLat: number = Number.MAX_VALUE
+  let maxLat: number = -Number.MAX_VALUE
+  let minLon: number = Number.MAX_VALUE
+  let maxLon: number = -Number.MAX_VALUE
+  let valid: number = 0
+  for (let i = 0; i < pool.length; i++) {
+    const p: mapCommon.LatLng | null = pool[i].aligned
+    if (p === null) {
+      continue
+    }
+    valid++
+    if (p.latitude < minLat) { minLat = p.latitude }
+    if (p.latitude > maxLat) { maxLat = p.latitude }
+    if (p.longitude < minLon) { minLon = p.longitude }
+    if (p.longitude > maxLon) { maxLon = p.longitude }
+  }
+  if (valid === 0) {
+    return polyline
+  }
+  // 池子包围盒按 radiusM 外扩，再用它反剪折线
+  const dLat: number = radiusM / (DEG_TO_RAD * EARTH_RADIUS_M)
+  const minAbsLat: number = Math.min(Math.abs(minLat), Math.abs(maxLat))
+  const cosLat: number = Math.max(0.1, Math.cos(minAbsLat * DEG_TO_RAD))
+  const dLon: number = radiusM / (cosLat * DEG_TO_RAD * EARTH_RADIUS_M)
+  const out: Array<mapCommon.LatLng> = []
+  for (let i = 0; i < polyline.length; i++) {
+    const p: mapCommon.LatLng = polyline[i]
+    if (p.latitude >= minLat - dLat && p.latitude <= maxLat + dLat
+      && p.longitude >= minLon - dLon && p.longitude <= maxLon + dLon) {
+      out.push(p)
+    }
+  }
+  // 裁剪后必须有至少 2 个点才能继续比对；否则视为"路线不经过任何点位覆盖区"
+  return out.length >= 2 ? out : []
+}
 // 沿线聚类间距已改为动态阈值，见 RiskAnalyzer（原来固定 2500 米）。
 // 固定值的教训：1200 会拆成 3 簇把路线推进支路网，2500 又密疏不分——
 // 现在按每簇自身的间距中位数推阈值，密处早拆、疏处晚拆。
-/** 绕行途经点上限（navi 最多支持 5 个途经点） */
-const AVOID_WAYPOINT_LIMIT: number = 5
-/** 自动规避候选评估阈值（米）：比比对阈值（150）略宽，
- *  让"临界点位"的减少也算作改善（面板仍按 150 米阈值展示途经点位）。
+/** 绕行途经点上限（navi 最多支持 5 个途经点）。
+ *  导出供页面复用：手动长按添加途经点与自动规避共用同一个 navi 上限，
+ *  两处写死同一个数字迟早对不上（面板显示"最多 5 个"、实际 navi 只收 4 个）。 */
+export const AVOID_WAYPOINT_LIMIT: number = 5
+/** 手动避让点上限（长按地图「设为避让点」）。
+ *  避让点不占 navi 途经点名额（它只进比对池参与规避，不传给 navi 算路），
+ *  上限纯粹是面板列表与地图标记的展示 sanity，与途经点同值保持口径统一。
+ *  导出供页面复用：卡片预检、面板列表、添加提示三处都要报同一个数。 */
+export const AVOID_POINT_LIMIT: number = 5
+/** 自动规避候选评估阈值（米）：比交付判据宽 20 米，
+ *  让"临界点位"的减少也算作改善（面板仍按交付判据展示途经点位）。
  *  注意：这只是"搜索时往哪找"的宽松口径，不能用它判成功——
- *  170 米内还剩点位的路线，在界面上会被红圈标出，用户看到的就是"没避开"。
+ *  AVOID_SCORE_THRESHOLD_M 内还剩点位的路线，在界面上会被红圈标出，
+ *  用户看到的就是"没避开"。
  *  成功/失败一律按 ROUTE_CAMERA_THRESHOLD_M 判，见 countRemainingActiveOnRoute。 */
 const AVOID_SCORE_THRESHOLD_M: number = ROUTE_CAMERA_THRESHOLD_M + 20
 /** 候选在拍点位数与"当前最优"持平时的胜出条件：时长不超最优时长 × 该系数 + 120 秒。
  *  基准方案在首次评估时登记（时长平手即被替换），因此这里只用于规避候选之间比较。 */
 const AVOID_TIE_DURATION_FACTOR: number = 1.3
-/** 鼓包模式单簇跨度的拆分阈值（米）：跨度超过它就沿簇铺开多个锚点。
- *  单锚点只能把"经过点"拉出去，簇两头照样回原路线撞点，跨 2 公里的簇永远归零不了。 */
-const AVOID_BUMP_GROUP_SPACING_M: number = 900
 /** 路线净空（整条路线到最近点位的最小距离）的计算上限（米）。
- *  必须 ≥ 所有模式的 minClearM（最高为安全模式 300），否则"净空够不够"算不出来。
- *  取 600 是为了让日志里的 roadClear 有个明确的"无点位"含义。 */
-const AVOID_CLEAR_MAX_RADIUS_M: number = 600
+ *  必须 ≥ 所有模式的 minClearM（最高为安全模式 120）与 waypointClearM（最高 300），
+ *  否则"净空够不够"算不出来。净空超出该值一律按该值封顶：
+ *  所有模式的判定阈值都不超过 600，再远的距离对成败判定没有意义，
+ *  封顶还能让包围盒粗筛把"远处点位"整段跳过。 */
+const AVOID_CLEAR_MAX_RADIUS_M: number = 350
+/**
+ * 横向偏移（米）超过它，就判定设备立在主路旁边的平行车道（辅路）上，
+ * 即"车在哪条车道"的分界（见 sameCarriageway 判据 ②）。
+ *
+ * 【为什么不写死，必须从判定口径派生】这个判据只在**已经过了可拍区域判定**的
+ * 命中点里起作用，所以它的可用上限被判定口径卡死：单向扇形半径 CAPTURE_REACH_M、
+ * 半角 35°，能进扇形的横向偏移最多 CAPTURE_REACH_M×sin35°≈0.574×口径。
+ * 阈值一旦 ≥ 这个上限，分支就**一次都进不去**，等于死代码——
+ * 历史上写过 19（口径 18 时）和 10（口径缩到 12 后又超了），都是这个坑。
+ *
+ * 取口径的 0.6 倍：略高于单向扇形的横向上限（0.574），
+ * 使"能把扇形照得住的最外侧位置"仍算同一车道（保守、不放过），
+ * 再往外（对向车道、辅路）才判另一条车道。
+ */
+const CARRIAGEWAY_SIDE_WIDTH_M: number =
+  CameraDirectionEngine.captureReachM(undefined, 0) * 0.6
+/**
+ * 途经点被 navi 采纳的容差（米）：返回折线到途经点的最近距离超过它，
+ * 就判"这个途经点被静默忽略了"（见 planDrivingRoute 里的回传校验）。
+ *
+ * 【取 25】navi 的途经点是"经过这附近"，会吸附到最近的可行驶路径上；
+ * 正常吸附量级在 10 米以内（路宽 + 折线抽稀误差）。
+ * 我们的贴边探针最远摆在 22 米、近距档 70 米——一旦 snap 回主路，
+ * 距离就会跳到几十上百米，25 米能干净地把"正常吸附"和"完全没去"分开。
+ */
+const WAYPOINT_ACCEPT_M: number = 25
 /** 起终点附近"优先不用"的半径（米）：太近会被 navi 判起终点过近（1002602006）。
  *  注意这是优先级而非硬门槛——非近端一个途经点都布不上时，仍会用它兜底
- *  （城区从家门口出来的头几百米往往正是最容易撞点位的一段）。 */
-const AVOID_MIN_END_DIST_M: number = 800
+ *  （城区从家门口出来的头几百米往往正是最容易撞点位的一段）。
+ *  导出供页面复用：手动添加途经点时同样用它预判"离起终点太近会被 navi 拒"。 */
+export const AVOID_MIN_END_DIST_M: number = 800
+/** 短行程下"近端保护区"的实际下限（米）。
+ *  800 米是 navi"起终点过近"的经验门槛，但它是按长行程总结的：起终点只隔 500 米时，
+ *  整条路线上任何一点都落在 800 米内，布点集被压空——日志里成片的
+ *  "only near-end candidate available" / "all offsets inside 800m" 就是这个原因。
+ *  实际半径改为按起终点直线距离收缩：min(AVOID_MIN_END_DIST_M, 直距 × 该系数)，再用
+ *  AVOID_END_GUARD_MIN_M 兜底（再近 navi 会直接拒单）。
+ *  只作用于自动规避内部，不改导出常量：页面手动加点的 800 米预检属于交互口径，
+ *  用户手动点的位置是他自己的选择，不该跟着行程长短变。 */
+const AVOID_END_GUARD_RATIO: number = 0.35
+/** 自适应近端半径的绝对下限（米）：留足 navi 不报"起终点过近"的余量 */
+const AVOID_END_GUARD_MIN_M: number = 220
 /** 途经点最小间距（米）：原先与 AVOID_MIN_END_DIST_M 共用 800，城区密集点位下
- *  同簇相邻途经点、簇间途经点极易被全量过滤，等于主动放弃绕行；拆开放宽到 300。 */
-const AVOID_MIN_WAYPOINT_GAP_M: number = 300
-/** 规避路线时长 sanity 上限：基准时长 × 该系数 + 600 秒。
- *  只用于"两个候选在拍点位相同时优先更快的"，不再直接丢弃超限候选——
- *  实测丢弃逻辑会把唯一能避开摄像头的慢路线扔掉，导致"明明能规划成功"却报失败。 */
-const AVOID_MAX_DURATION_FACTOR: number = 2.0
+ *  同簇相邻途经点、簇间途经点极易被全量过滤，等于主动放弃绕行；拆开放宽到 300。
+ *  导出供页面复用：手动添加的途经点之间也按同一间距预检，
+ *  与自动规避布点保持一致，避免"手动点能加、自动布点被过滤"的双标。 */
+export const AVOID_MIN_WAYPOINT_GAP_M: number = 300
+/** 途经点"脱离影响圈"的最小净空（米）：途经点距最近在拍点位至少这么远，
+ *  才不会把 navi 拽回原路。
+ *
+ *  为什么是 200 而不是模式的 waypointClearM（450/300/260）：
+ *  模式净空是"希望绕多远"的偏好，用它当"选哪一档偏移"的门槛会把偏移量顶大——
+ *  1377 米的行程为了凑 450 米净空，途经点被推到 643 米外，路线直接绕小区一圈。
+ *  途经点只要干净到不落进判定圈就能起作用，绕不绕得开由重规划结果验证。 */
+const WPT_ESCAPE_M: number = 200
+/**
+ * 锚点纵向调整的边界（米）。
+ *
+ * 摄像头贴近终点（remain < endGuard*2）时不能前移越过它——越过后 navi 必须掉头
+ * 南下回终点，掉头那段就是原路，必过摄像头。此时改为后退，让车在摄像头之前拐出去。
+ * 后退量取 remain*0.5，并用这两个值夹住：太小等于没退（仍贴在摄像头判定圈内），
+ * 太大退回到路线中段，绕行段白拉长。实测案例 remain=179m → 退 90m 正好落在判定圈外。
+ */
+const AVOID_ANCHOR_BACK_MAX_M: number = 260
+const AVOID_ANCHOR_BACK_MIN_M: number = 40
+/**
+ * 双子点（单点位贴线场景）参数。
+ *
+ * AVOID_TWIN_NEAR_M：命中点到路线的横向偏移小于此值，才认为"贴线"——
+ *   这类点位单靠"绕出去一个点"永远绕不开（车走这条路就贴身），必须用
+ *   前后两个锚点夹出一段平行通道。
+ * AVOID_TWIN_ANCHOR_GAP_M：前后锚点相对摄像头沿路的前后距离。
+ *   取 320m：既要长到 navi 无法在两点之间折回原路，又不能长到跨过路口
+ *   找不到同侧平行道路。城区平行道路的连通路口间距通常 300~500 米。
+ */
+const AVOID_TWIN_NEAR_M: number = 30
+const AVOID_TWIN_ANCHOR_GAP_M: number = 320
 /** 绕行迭代轮数上限：第 1 轮"鼓包"式（每簇单点/小跨度铺开），第 2 轮"平行走廊"式 */
 const AVOID_MAX_ROUNDS: number = 2
-/** 增量逼近轮数上限：在两轮布点之上，沿"当前最优路线"继续补布剩余簇的次数。
- *  每轮会重新规划（网络请求），取 3 轮是"多给机会"与"不卡界面"的折中。 */
-const AVOID_REFINE_ROUNDS: number = 3
-/** 增量逼近每轮尝试的形态（先鼓包补小段，再走廊压整段） */
-const AVOID_REFINE_MODES: boolean[] = [false, true]
-/** 全程重规划次数上限：一次重规划 = 一次网络请求，超过这个数用户就要干等了。
- *  实测常规 case 在 6~10 次内收敛，留到 14 次给复杂路线余量。 */
-const AVOID_REFINE_MAX_PLANS: number = 14
-/** 归零后为"找到更远路线"追加的搜索预算（次重规划）。
- *  三档模式的差异全靠这段预算：路线归零后如果立刻停手，安全/常规/激进拿到的
- *  往往是同一条"第一次就绕干净"的路线，模式切换就毫无效果。
- *  这段预算专门用来换净空更大的路线，直到达到本模式 minClearM 为止。 */
-const AVOID_CLEAR_SEARCH_BUDGET: number = 6
-/** 串联绕行（每簇独立选侧）的阶段预算（次重规划）。
- *  现有的"整批布点"所有途经点共用一个 side（全左或全右），多段路线里
- *  各段需要的偏移侧往往相反（向南段要西侧、向东段要南侧），整批必然有一半落错。
- *  这一段逐簇单独试侧、绕完一个立刻重规划，用新路线算下一簇。 */
-const AVOID_CHAIN_MAX_PLANS: number = 8
-/** 串联绕行最多串几段：navi 途经点上限 5，留 1 个余量给收尾 */
-const AVOID_CHAIN_MAX_STEPS: number = 4
+/**
+ * 收尾轮次数：以"当前最好路线"为参考重新聚类后再布点的轮数。
+ *
+ * 取 2（第 1 轮鼓包、第 2 轮平行走廊），与主循环同形态。
+ * 主循环只围绕基准路线布点，绕出来后失败点位会漂移到基准簇覆盖不到的地方，
+ * 这时必须以新路线为参考重新聚类，否则一直在解决"已经解决掉的点位"。
+ */
+/** 终点贴身点位的判定半径（米）：距终点小于它的点位视为"端点段" */
+const UNROUTE_END_NEAR_M: number = 250
+/** 终点贴身点位的横向容差（米）：距路面小于它说明摄像头压在必经之路旁 */
+const UNROUTE_OFFSET_M: number = 25
+/** 终点贴身点位须落在路线最后多少比例内（0.25 = 末四分之一段） */
+const UNROUTE_END_TAIL_RATIO: number = 0.25
+/** navi 补路的规划预算（次重规划）。
+ *
+ *  【为什么从 18 降到 8】新架构里图搜索承担了主要工作量——它在已知路网上
+ *  一次能评估几十条走法，几十毫秒出结果，几乎不花时间。
+ *  navi 补路只在"图上确实没有那条绕行通道"时才需要跑（局部图的覆盖范围
+ *  等于跑过哪些路线，育知路那种"向南经同成街"的路从没被返回过就搜不出来）。
+ *  8 次预算 × 2~4 秒仍要十几秒，够覆盖典型 case，又不会让用户干等到超时。 */
+const AVOID_LEGACY_MAX_PLANS: number = 8
+/**
+ * 方向探测的独立预算（次重规划）。
+ *
+ * 取 2：探测的作用只是"确认预判指的那个方位上有没有路"，两次足够试
+ * "推荐方位"和"次推荐方位"。原来探测与布点共用 8 次预算，预判分不出侧时
+ * 8 个方位一次扫光，按簇布点（唯一真能推离路线的手段）一次都跑不到——
+ * 实测就是这样导致"一个摄像头也没避开"。探测必须限流，把预算还给布点。
+ *
+ * 【加了贴边档之后的注意点】贴边档（22 米，主路旁那条辅路）每簇给两侧两个点，
+ * 排在最前面，所以 2 次预算会被第一个簇的两侧吃光，70 米档一次都探不到。
+ * 这是刻意的取舍：贴边档最可能直接解决问题，预算就该优先花在它上面。
+ * 需要探到更外一档时，由"收尾补探"那一轮单独给预算（见 final near probe）。
+ */
+const AVOID_PROBE_MAX_PLANS: number = 2
+/**
+ * 定向禁行重搜允许的最大点位数。
+ *
+ * 【为什么设上限】定向禁行是"把这几个点位设成禁区，再在图上搜一次"。
+ * 禁 2~3 个点位时，路网还有充足腾挪空间，通常只多走一两百米就能绕过去；
+ * 但禁 10 个以上就接近"全局硬禁"——城区路边到处是点位，禁得越多越接近无解，
+ * 搜出来的要么是空结果、要么是一条绕出几公里的畸形路线，白白多花一次图搜索。
+ * 取 6：覆盖"一条普通城区路线上剩几个点位没避开"的典型规模。
+ */
+const AVOID_TARGETED_BAN_MAX: number = 6
+/**
+ * 定向禁行重搜的候选数（Yen 的 K）。
+ *
+ * 取 2：这一搜的目标很明确——绕开点名的那几个点位。第一条候选通常就够了，
+ * 多取一条是为了兜住"第一条是畸变路线被过滤掉"的情况。再往上加只是白评估。
+ */
+const AVOID_TARGETED_BAN_K: number = 2
+/**
+ * 定向禁行重搜结果的里程容忍度。
+ *
+ * 【为什么需要】禁行只是"把那几个点位设成禁区"，A* 仍按总代价选最便宜的路。
+ * 如果这几个点位恰好压在唯一的通道上（比如必经的桥），搜出来的"干净路线"
+ * 可能是绕出好几公里的另一条走廊。用户要的是"别被拍"，不是"绕半个城"——
+ * 里程暴涨的干净路线比"经过 1 个点位"更糟。
+ * 判据取两者中较小者：短路线按比例（多走 40% 以内），长路线按绝对值（多走 3km 以内）。
+ * 短路线多走 40% 通常就是一两个路口；长路线 40% 会是十几公里，显然不能接受。
+ */
+const AVOID_TARGETED_MAX_EXTRA_RATIO: number = 0.4
+const AVOID_TARGETED_MAX_EXTRA_M: number = 3000
+/**
+ * 普通候选（探针/布点轮）的里程预算：比基准路线最多多走多少。
+ *
+ * 【为什么必须有这条】原来候选是否"更好"只看命中数：少一台就换，多绕三公里也换。
+ * 城区探针很容易问出 3~4 公里的候选（基准只有 2.3 公里），只要它恰好命中更少，
+ * 交付出去就是"整条街绕出去"——实测回龙观那条 OD 上探针给出的正是 3247m / 4119m。
+ * 用户明确否掉了这个方向：能避开就行，不是越绕越好。
+ *
+ * 比定向禁行那一轮（40% / 3000m）更严，因为这一轮问的是"贴着走的下一条路"，
+ * 正常只该多走几十米。真正的远距离绕行留给后面定向禁行那一轮去权衡。
+ */
+const AVOID_NEAR_MAX_EXTRA_RATIO: number = 0.25
+const AVOID_NEAR_MAX_EXTRA_M: number = 800
+/**
+ * 里程预算的绝对下限（米）。
+ *
+ * 【为什么要有下限】短途（几百米）按比例算出来的额度太小，
+ * 500 米的路只给 125 米，等于"任何绕行都不许"，会误杀真正需要过桥/过街的方案。
+ */
+const AVOID_NEAR_MIN_EXTRA_M: number = 200
+/**
+ * 绕远档的里程上限（相对基准路线）。
+ *
+ * 【两档交付】常规预算内（AVOID_NEAR_MAX_EXTRA_*）避开的路线是默认方案；预算内没找到、
+ * 但多走不超过基准的一半就能全程避开的，作为"绕远全避开"交付——它同样算已避开，只是绕得多。
+ * 超过一半的不给：多绕半个行程去躲设备，对开车的人不划算，宁可如实报失败。
+ * 命中没清零的路线不属于任何一档（部分避开 = 规避失败）。
+ * 数值先取 0.5 看实测效果。
+ */
+const AVOID_FAR_MAX_EXTRA_RATIO: number = 0.5
+
+/**
+ * 候选不够时"换算路策略"补种的策略位（navi.RouteParams.avoids）。
+ *
+ * 【4 = 最短距离】默认策略是最快，navi 会把你往主干道上引；换成最短距离，
+ * 它会给出抄近路的走法——小巷、辅路、穿村路，正是"能从点位旁边挪开"的那类路。
+ * 【16 = 避开拥堵】换的是走廊而不是车道，用来在主干道之外多拿一条完全不同的候选。
+ *
+ * 本地路网图只能用 navi 返回过的折线建（RoadNetworkEngine），所以这两个策略
+ * 拿回来的折线等于"给图里补上了小路"。没有这一步，算法连小路的选项都没有。
+ */
+export const AVOID_VARIANT_POLICIES: Array<Array<number>> = [[4], [16]]
+/** 补种候选的条数上限：再多只会让方案列表变长，不会提高命中率 */
+const AVOID_VARIANT_MAX_ROUTES: number = 4
+/**
+ * 中间断言允许的命中数余量：候选命中数 ≤ 基准命中数 + 该余量才保留。
+ *
+ * 取 0：新候选的命中数不能比当前最好结果更差。放宽成 +1 会让
+ * "比最好结果还多一个点位"的路线进入候选集，它不可能被后续布点救成更优，
+ * 只会挤占 bestRoute 的位置、并触发一次无意义的图重搜。
+ * 命中数持平的候选则由 RoutePrunePolicy.minClearM 决定是否值得留。
+ */
+const PRUNE_HIT_SLACK: number = 0
+/**
+ * 命中数持平时要求的最小净空（米）：低于它判为"弱候选"直接丢弃。
+ *
+ * 【必须从判定口径派生，不能写死】"净空够不够"的唯一标准是"车会不会进可拍区域"，
+ * 也就是 CAPTURE_REACH_M=18。所以门槛只能是"判定口径 + 一点余量"，
+ * 写死一个与口径无关的数就会两边打架：
+ *   写 100 → 城区候选净空全是 4 米，全部剪光，bestRoute 永远停在基准图；
+ *   写 20（上一版）→ 比 18 只高 2 米，而贴边档探针本来只把路线外挪到
+ *     15~22 米，一半候选净空落在 18~20 之间被白白剪掉——"探了辅路却没用上"。
+ * 取 reach + 4：明确"已经出圈"再算改善，又不至于把贴着辅路走的解剪掉。
+ * 断言的职责是剪掉"比现状更烂的"，不是筛掉"不够好"的。
+ */
+const PRUNE_MIN_CLEAR_M: number =
+  CameraDirectionEngine.captureReachM(undefined, 0) + 4
+/** 束搜索在"条件变差但整体远离点位"时的容忍度。
+ *  总软代价 = 剩余点位数 × AVOID_SOFT_PENALTY_PER_POINT + 每点惩罚和，
+ *  只有总代价严格下降才被接受。相邻点位距离越近，惩罚越大，
+ *  这样即使剩余点数一时没降，算法也能感知"正在往远处挪"，而不是原地打转。 */
+const AVOID_SOFT_PENALTY_PER_POINT: number = 400
+/** 单点距路线的惩罚上限（米）：避免一个极远点位把总代价拉爆、掩盖其它点位 */
+const AVOID_SOFT_PENALTY_CAP_M: number = 200
 /** 平行走廊模式的途经点沿簇跨度铺开间距（米） */
 const AVOID_GROUP_SPACING_M: number = 2000
+/** 单簇铺开间距的自适应下限（米）：AVOID_GROUP_SPACING_M=2000 是按"几公里长的簇"设计的，
+ *  而城区短行程实测簇跨度只有 60~430 米（日志 421m / 407m / 73m / 59m），
+ *  按 2000 除下来永远是 1 个途经点——navi 只被要求"经过这一个点"，
+ *  该点前后的路段照旧沿着原路线走，于是路线整体贴线（实测 clear=1~4m），
+ *  永远达不到模式的 minClearM。改为把跨度切成不超过该长度的等分，
+ *  让整段被压到同一侧走廊上，而不是一个点出去又回来。 */
+const AVOID_GROUP_SPACING_MIN_M: number = 260
 /** 平行走廊模式单簇最多铺开的途经点数（navi 途经点总上限 5） */
 const AVOID_MAX_WAYPOINTS_PER_GROUP: number = 4
-/** 偏移方向扫描角度（度，相对"正垂直偏移"，正值为朝行进方向倾斜）：
+/** 偏移方向扫描角度（度，相对"正垂直偏移"，正值为朝行进方向倾斜，负值为朝来路方向倾斜）：
  *  城区里垂直方向常常落在小区内部/公园/水面上，navi 落地时只能用小路接，反而更慢更密；
  *  原来只补试一个 36.87° 斜向，角度不合适就整侧放弃——"明明能避开却报失败"的主因之一。
  *  这里按 0° → 25° → 45° → 70° 逐级倾斜扫描（越往后越接近沿路方向），
- *  第一个净空达标的方向即采用；都不达标时取净空最大的方向。 */
-const AVOID_SWEEP_ANGLES_BUMP: number[] = [0, 25, 45, 70]
+ *  第一个净空达标的方向即采用；都不达标时取净空最大的方向。
+ *
+ *  【为什么还要往后方倾斜（负角度）】某些点位的绕法要求"先退回去再横穿"，而不是
+ *  "往前走一点再横穿"：实测育知路 → 育知西路那条能避开的路线是
+ *  「育知路向南 → 同成街向西 → 育知西路向北」，起点就在摄像头南侧，
+ *  必须先往南（＝往行进反方向）退出去，再往西。只试正角度永远造不出这种走向。
+ *  负角度只是"多给一个方向"，是否真的更好仍由净空与重规划结果判定。 */
+const AVOID_SWEEP_ANGLES_BUMP: number[] = [0, 25, 45, 70, -35, -60]
 /** 走廊模式角度档：走廊要"平行"才有意义，倾斜角度不必太大 */
-const AVOID_SWEEP_ANGLES_SPREAD: number[] = [0, 25, 45]
+const AVOID_SWEEP_ANGLES_SPREAD: number[] = [0, 25, 45, -35]
 
 // ==============================
 // 失败红圈绘制参数（仅用于"哪里没避开"的视觉提示）
 // ==============================
-/** 红圈半径下限（米）：单个孤立点位也要有个看得见的小圈 */
-const AVOID_FAIL_CIRCLE_MIN_M: number = 60
+/**
+ * 红圈半径下限（米）。
+ *
+ * 【为什么从 60 收到 22】原来半径按"该点位离路线多远 + 大余量"放大（下限 60、
+ * 上限 160），一个 66 米开外的设备能画出 106 米的圈，把整条路线罩在里面——
+ * 用户看到的就是"路线明明在圈里，凭什么说没避开"，观感自相矛盾。
+ * 红圈是"哪个设备没避开"的定位提示，只该圈住设备本体，不该罩住路段。
+ */
+const AVOID_FAIL_CIRCLE_MIN_M: number = 22
 /** 红圈半径上限（米）：单点圈不该大过这个值 */
-const AVOID_FAIL_CIRCLE_MAX_M: number = 160
+const AVOID_FAIL_CIRCLE_MAX_M: number = 34
 /** 红圈在该点位本体之外再留的余量（米） */
-const AVOID_FAIL_CIRCLE_PAD_M: number = 40
+const AVOID_FAIL_CIRCLE_PAD_M: number = 8
 /** 红圈总数上限：城区长路线可能有很多点位，圈太多反而糊成一片 */
 const AVOID_FAIL_CLUSTER_LIMIT: number = 12
-
-// ==============================
-// 拍向相关性判定参数
-// ==============================
-/** 行进方向与拍向的夹角超过该值即视为"背对镜头"，该点位与本路线无关。
- *  取 100°：用户口径是"同向 + 斜角都算相关，仅排除反向"。
- *  90°（正垂直）仍留作相关——路口的侧向设备确实可能扫到垂直方向的来车；
- *  超过 100° 就是车辆正朝着远离镜头的方向开，这台设备基本拍不到，属于误报。 */
-const TURN_IRRELEVANT_DEG: number = 100
-const TURN_IRRELEVANT_COS: number = Math.cos(TURN_IRRELEVANT_DEG * Math.PI / 180)
 
 /** 单条规划路线（已换算成本应用展示所需的字段） */
 export interface RoutePlanItem {
@@ -176,10 +540,28 @@ export interface RoutePlanItem {
   avoidFailed: boolean
   /** 相对基准（最快）路线少途经的在拍点位数（仅规避路线有意义） */
   avoidedCount: number
-  /** 这条路线自己还剩几处在拍点位（150 米口径，0 = 真避开）。
+  /** 这条路线自己还剩几处在拍点位（交付判据口径，0 = 真避开）。
    *  与 avoidedCount 不同：avoidsCount 是"比基准少了几处"，这里是"自己还剩几处"。
    *  只有 remainingActiveCameras === 0 才算规避成功。 */
   remainingActiveCameras: number
+  /** 分段路名与转向（按 navi 返回的 roads 顺序）。
+   *  用途一：日志诊断"这条路线实际走了哪几条路"——同成街那种绕法能不能算出来，
+   *          看路名序列一目了然，不必对着折线坐标猜。
+   *  用途二：找路口。规避需要把车引到另一条路上，关键落点是"摄像头之前的那个路口"，
+   *          而路口就在一段路的起点/终点处（road.startLocation/endLocation）。 */
+  roadSegments?: Array<RouteSegment>
+}
+
+/** 一段路：路名 + 走向 + 该段起终点（路口位置） */
+export interface RouteSegment {
+  /** 路名（navi 未提供时为空串） */
+  name: string
+  /** 转向动作（如"直行""左转"，navi 未提供时为空串） */
+  action: string
+  /** 该段起点（上一个路口） */
+  start: mapCommon.LatLng
+  /** 该段终点（下一个路口） */
+  end: mapCommon.LatLng
 }
 
 /** 规划结果 */
@@ -220,6 +602,12 @@ interface RouteHit {
   cameraOffsetM: number
   /** 摄像头抓拍方向（"北向南"/"东南向西北"/"双向"）；无法解析为 undefined */
   captureDirection: string | undefined
+  /**
+   * 命中点 → 摄像头本体 的单位向量（东/北分量）。
+   * 仅用于诊断日志，不参与 CameraDirectionEngine 的方向命中判定。
+   */
+  toCamEast: number
+  toCamNorth: number
 }
 
 /** 规避算法的绕行组：沿线相邻的在拍点位命中集合 + 组中心（弧长中位数元素）命中 */
@@ -245,6 +633,58 @@ interface AvoidStrategy {
   groupTotal: number
   /** 真正生成了途经点的簇数（覆盖率分子） */
   groupCovered: number
+}
+
+/** 一次几何遍历同时得到的路线评估指标。
+ *  原来对同一条折线要分三趟各扫一遍池子（交付口径剩余数、宽松口径数、净空距离），
+ *  现在一趟全出，候选评估的几何开销降到约三分之一。 */
+interface RouteAvoidMetrics {
+  /** 交付口径：路线自身还剩几处相关在拍点位（唯一交付判据，与红圈/徽标同口径） */
+  remaining: number
+  /** 宽松口径（AVOID_SCORE_THRESHOLD_M）：搜索用相关在拍点位数（只决定"往哪找"，不判成败） */
+  activeWide: number
+  /** 路线净空（米）：离最近相关在拍点位的最小距离，封顶 AVOID_CLEAR_MAX_RADIUS_M；
+   *  计算范围内没有相关点位时为 Number.MAX_VALUE */
+  nearestClearM: number
+  /** 连续软代价：每个相关点位按"离路线多近"累加惩罚，越近罚得越重。
+   *  remaining 是整数计数，大量路线并列在同一个值上，搜索没有梯度；
+   *  软代价提供"同一剩余点数下谁更远离"的连续信号，只用于束搜索排序，
+   *  不参与成败判定（判成败仍只看 remaining 与 nearestClearM）。 */
+  softCost: number
+}
+
+/** 折线的经纬度包围盒（点位粗筛用） */
+interface PolylineBBox {
+  minLat: number
+  maxLat: number
+  minLon: number
+  maxLon: number
+}
+
+/** 近端途经点候选 + 预计算净空（排序比较器里不再反复全池扫描） */
+interface NearEndCandidate {
+  point: mapCommon.LatLng
+  clearM: number
+}
+
+/** 串联绕行的单侧候选：点 + 预计算净空 + 侧向（净空好的先试） */
+interface ChainSideCandidate {
+  /** 该侧要追加的途经点（单点案例长度 1，整簇铺开时多个） */
+  points: Array<mapCommon.LatLng>
+  /** 这些途经点里最差的净空（米）：排序用，保证整体质量 */
+  clearM: number
+  side: number
+}
+
+/** 束搜索里的一个候选分支：路线 + 生成它的途经点 + 连续软代价。
+ *  软代价用来在"剩余点数并列"时区分"谁更远离点位"，避免整数计数形成的平台。 */
+interface AvoidBeamEntry {
+  route: RoutePlanItem
+  waypoints: Array<mapCommon.LatLng>
+  remaining: number
+  activeWide: number
+  clearM: number
+  softCost: number
 }
 
 /** 规避失败时仍无法避开的一个在拍点位（地图红圈标出"哪里失败"） */
@@ -284,19 +724,27 @@ export interface AvoidPlanOutcome {
   minClearM: number
   /** 本次模式要求的净空下限（米） */
   requiredClearM: number
+  /** 最终验证结果（统一验收入口产出，上层据此判成败） */
+  validation?: RouteValidationResult
+  /** 为避免主线程冻结而未执行自动绕行的原因；有值时页面应如实展示基础方案 */
+  degradedReason?: string
+  /** 复杂路线是否允许用户主动发起一次受限绕行 */
+  manualDetourAvailable?: boolean
+  /** 是否为"绕远全避开"：全程避开，但多走的里程超出常规预算（上限见 AVOID_FAR_MAX_EXTRA_RATIO） */
+  farDetour?: boolean
+  /** 比基准路线多走的里程比例（0.5 = 多走一半）；farDetour 为 true 时有值 */
+  extraRatio?: number
 }
 
 export class RouteService {
   /**
    * 驾车路线规划（起终点必须已是底图坐标系）。
-   * 不传 viaWaypoints：最多返回 3 条备选方案；传入 viaWaypoints（最多 5 个，
-   * 途经型不停留）：多数情况只按途经点算 1 条方案。
-   * 两种情况都请求 alternatives——带途经点时服务端仍可能返回多条过点方案，
-   * 只取 routes[0] 会白白丢掉"同样绕过该点、但整体更干净"的那条。
-   * 失败/空结果如实返回 message。
+   * 短中距离保留多方案，长距离只取单条基础方案，兼顾规避成功率与响应性。
+   * 途经拍摄点按统一口径评估并在面板/红圈中展示；失败/空结果如实返回 message。
    */
   async planDrivingRoute(context: common.Context, origin: mapCommon.LatLng,
-    destination: mapCommon.LatLng, viaWaypoints?: Array<mapCommon.LatLng>): Promise<RoutePlanResult> {
+    destination: mapCommon.LatLng, viaWaypoints?: Array<mapCommon.LatLng>,
+    avoids?: Array<number>): Promise<RoutePlanResult> {
     const params: navi.DrivingRouteParams = {
       origins: [
         {
@@ -309,30 +757,109 @@ export class RouteService {
         longitude: destination.longitude
       },
       language: 'zh_CN',
-      alternatives: true
+      // 短中距离保留多方案搜索能力，避免误伤原本能规避成功的路线；
+      // 长距离只取基础方案，复杂绕行再由用户手动触发。
+      alternatives: distanceBetweenM(origin, destination) <= AUTO_DETOUR_MAX_DISTANCE_M
+    }
+    // 算路策略位（navi.RouteParams.avoids）：0 最快 / 4 最短距离 / 16 避开拥堵 / 64 智能。
+    // 不传 = 最快，返回的候选基本都是主干道；传 4 时 navi 会给出抄近路的走法，
+    // 小巷、辅路这类"能绕开点位的小路"才会出现在折线里（见 planVariantRoutes）。
+    if (avoids !== undefined && avoids.length > 0) {
+      params.avoids = avoids
     }
     if (viaWaypoints !== undefined && viaWaypoints.length > 0) {
       params.waypoints = viaWaypoints
       params.isViaType = true
+      // 途经点回传校验：navi 是否真的收到了这些点、规划出的路线是否真的经过了它们。
+      // 曾经出现"布点净空 448m 但返回路线净空 0m 且长度与基准几乎相同"的情况——
+      // 说明途经点被静默忽略，而日志里看不出来。这行把入参逐一打出来便于对照。
+      let wptText: string = ''
+      for (let w = 0; w < viaWaypoints.length; w++) {
+        wptText += (w > 0 ? ' | ' : '') + viaWaypoints[w].latitude.toFixed(6)
+          + ',' + viaWaypoints[w].longitude.toFixed(6)
+      }
+      logi('planDrivingRoute with ' + viaWaypoints.length + ' waypoint(s), isViaType=true: ' + wptText)
     }
     try {
       const result: navi.RouteResult = await navi.getDrivingRoutes(context, params)
       const items: Array<RoutePlanItem> = []
-      for (let i = 0; i < result.routes.length; i++) {
-        const route: navi.Route = result.routes[i]
+      // 长距离（外地→北京）或边界场景下，navi 可能返回 routes/steps 为 undefined
+      // 的骨架响应；逐字段判空防止 TypeError 崩溃（catch 块只接 BusinessError，
+      // JS 层的 TypeError 会冒泡到顶层变成闪退）。
+      const routes: Array<navi.Route> = (result !== undefined && result !== null
+        && result.routes !== undefined && result.routes !== null)
+        ? result.routes : []
+      for (let i = 0; i < routes.length; i++) {
+        const route: navi.Route = routes[i]
+        if (route === undefined || route === null) {
+          logi('skip route ' + i + ': route is null')
+          continue
+        }
         const polyline: Array<mapCommon.LatLng> = route.overviewPolyline !== undefined
+          && route.overviewPolyline !== null
           ? route.overviewPolyline : []
         if (polyline.length < 2) {
           // 没有折线的方案画不出来，跳过并如实记日志
           logi('skip route ' + i + ': no overviewPolyline')
           continue
         }
+        // 【途经点回传校验】navi 对途经点的处理是"经过这附近的路"，
+        // 遇到路网里没有对应几何的坐标（比如我们按法向算出来的 22 米点、
+        // 或用户点在小路上的点），它会**静默吸附回最近的主路**，
+        // 返回一条根本不经过该点的折线，接口却是 success。
+        // 结果就是"加了途经点等于没加"——上面那行入参日志看不出任何异常。
+        // 这里逐点算折线到途经点的最近距离，超过 WAYPOINT_ACCEPT_M 就明确报出来，
+        // 免得再靠"净空没变"这种现象去反推。
+        if (viaWaypoints !== undefined && viaWaypoints.length > 0) {
+          let wptMissText: string = ''
+          let missedCount: number = 0
+          for (let w = 0; w < viaWaypoints.length; w++) {
+            const near: RouteHit | null = RouteService.closestOnPolyline(
+              viaWaypoints[w], polyline, viaWaypoints[w], undefined, undefined)
+            const missM: number = near === null ? Number.MAX_VALUE : near.cameraOffsetM
+            if (missM > WAYPOINT_ACCEPT_M) {
+              missedCount++
+              if (wptMissText.length === 0) {
+                wptMissText = 'waypoint ' + w + ' off by ' + Math.round(missM) + 'm'
+              }
+            }
+          }
+          if (missedCount > 0) {
+            logi('route ' + i + ' IGNORED ' + missedCount + '/' + viaWaypoints.length
+              + ' waypoint(s): ' + wptMissText + ' (navi snapped back to nearest road)')
+          }
+        }
         let distanceMeters: number = 0
         let durationSeconds: number = 0
-        for (let s = 0; s < route.steps.length; s++) {
-          const step: navi.RouteStep = route.steps[s]
+        // 分段路名：navi 的 steps[].roads[] 才有 roadName 与路口坐标，
+        // 只解析 steps 求和距离/时长是不够的——绕行要"在正确路口拐弯"，
+        // 必须知道每段走的是哪条路、段起终点（＝路口）在哪。
+        const segments: Array<RouteSegment> = []
+        const steps: Array<navi.RouteStep> = (route.steps !== undefined && route.steps !== null)
+          ? route.steps : []
+        for (let s = 0; s < steps.length; s++) {
+          const step: navi.RouteStep = steps[s]
+          if (step === undefined || step === null) {
+            continue
+          }
           distanceMeters += step.distance !== undefined ? step.distance : 0
           durationSeconds += step.duration !== undefined ? step.duration : 0
+          if (step.roads === undefined || step.roads === null) {
+            continue
+          }
+          for (let k = 0; k < step.roads.length; k++) {
+            const rd: navi.RouteRoad = step.roads[k]
+            if (rd === undefined || rd === null) {
+              continue
+            }
+            const nm: string = rd.roadName !== undefined ? rd.roadName : ''
+            const act: string = rd.action !== undefined ? rd.action : ''
+            // 无名路段（匝道、内部道路）也保留：它的起终点仍是真实路口的锚点
+            segments.push({
+              name: nm, action: act,
+              start: rd.startLocation, end: rd.endLocation
+            })
+          }
         }
         items.push({
           distanceMeters: distanceMeters,
@@ -344,96 +871,351 @@ export class RouteService {
           isAvoiding: false,
           avoidFailed: false,
           avoidedCount: 0,
-          remainingActiveCameras: -1
+          remainingActiveCameras: -1,
+          roadSegments: segments
         })
+        // 路名序列：诊断"到底走了哪几条路"。同成街那种绕法能不能被算出来，
+        // 看这行比对着折线坐标猜要快得多。
+        // 同时打出前 300 米的方向（南/北），用来判断"从起点出来到底往哪边走"——
+        // 首段路名都是「育知路」时，仅看名字分不出是往北还是往南。
+        let roadTrace: string = ''
+        for (let k = 0; k < segments.length; k++) {
+          if (segments[k].name.length === 0) {
+            continue
+          }
+          if (roadTrace.length > 0) {
+            roadTrace += ' > '
+          }
+          roadTrace += segments[k].name
+        }
+        let headDir: string = ''
+        if (polyline.length >= 2) {
+          const probeIdx: number = Math.min(polyline.length - 1, 12)
+          const dnM: number = (polyline[probeIdx].latitude - polyline[0].latitude)
+            * DEG_TO_RAD * EARTH_RADIUS_M
+          const deM: number = (polyline[probeIdx].longitude - polyline[0].longitude)
+            * Math.cos(polyline[0].latitude * DEG_TO_RAD) * DEG_TO_RAD * EARTH_RADIUS_M
+          const nsLabel: string = dnM > 40 ? '北' : (dnM < -40 ? '南' : '')
+          const ewLabel: string = deM > 40 ? '东' : (deM < -40 ? '西' : '')
+          headDir = ', 首段朝' + nsLabel + ewLabel
+            + '(N' + Math.round(dnM) + ',E' + Math.round(deM) + ')'
+        }
+        logi('route[' + i + '] roads: ' + Math.round(distanceMeters) + 'm, '
+          + (roadTrace.length > 0 ? roadTrace : '(无名)') + headDir)
       }
-      logi('planDrivingRoute ok: ' + items.length + ' route(s)')
+      // navi 常对同一个终点给出"最后一段进出辅路 / 终点吸附点不同"的近似方案：
+      // 里程、时长几乎一致，全览视图下两条线基本重合，并排两张卡用户完全看不出区别，
+      // 反而以为是重复 bug。这里按"里程差 ≤3% 且时长差 ≤90 秒"判定为同一方案，
+      // 只保留先出现的那条（navi 按最优排序，第一条即最快）。
+      //
+      // 【为什么不按折线几何判重】两条近似方案的折线点数往往不同（吸附点差几百米），
+      // 逐点比对成本高且阈值难调；里程+时长在"几乎重合"的情况下必然同时接近，
+      // 用它做粗判足够，也不会误合并"里程接近但走的是完全不同走廊"的方案
+      // （那种情况时长通常差很多，会被第二道条件拦住）。
+      const deduped: Array<RoutePlanItem> = []
+      for (let i = 0; i < items.length; i++) {
+        let isDup: boolean = false
+        for (let j = 0; j < deduped.length; j++) {
+          if (RouteService.isNearSameRoute(items[i], deduped[j])) {
+            isDup = true
+            break
+          }
+        }
+        if (isDup) {
+          logi('dedupe route ' + i + ': ' + Math.round(items[i].distanceMeters) + 'm/'
+            + Math.round(items[i].durationSeconds) + 's is near-same as an earlier one')
+          continue
+        }
+        deduped.push(items[i])
+      }
+      logi('planDrivingRoute ok: ' + deduped.length + ' route(s)'
+        + (deduped.length !== items.length ? ' (deduped ' + items.length + ')' : ''))
       return {
         serviceOk: true,
-        routes: items,
-        message: items.length > 0 ? '' : '两地之间没有规划出可用的驾车路线'
+        routes: deduped,
+        message: deduped.length > 0 ? '' : '两地之间没有规划出可用的驾车路线'
       }
     } catch (err) {
+      // 异常兜底：navi 返回结构异常（routes/steps 缺字段）时是 TypeError，
+      // 不是 BusinessError，直接访问 e.code/e.message 会拿到 undefined。
+      // 用 String(err) 全量打印，既覆盖 BusinessError 也覆盖 TypeError/RangeError。
+      const errText: string = String(err)
+      loge('getDrivingRoutes failed: ' + errText)
       const e = err as BusinessError
-      loge('getDrivingRoutes failed: ' + sv(e.code) + ' ' + sv(e.message))
+      const isBiz: boolean = e !== null && typeof e === 'object'
+        && typeof e.code === 'number' && typeof e.message === 'string'
       return {
         serviceOk: false,
         routes: [],
-        message: planErrorMessage(e)
+        message: isBiz ? planErrorMessage(e) : '路径规划异常（' + errText + '）'
       }
     }
   }
 
   /**
-   * 找出距路线折线 thresholdM 范围内的摄像头点位。
-   * 只做几何比对：候选坐标未对齐（null）的如实跳过，不拿原始 WGS84 硬比。
-   * 结果按距离升序排列。
+   * 换算路策略再要一批候选路线（只用于"默认策略拿不到干净路线"时补种子）。
+   *
+   * 【为什么必须这么做】本地路网图是用"navi 返回过的折线"反向建的（见 RoadNetworkEngine），
+   * **navi 没走过的路，图上就不存在**。而默认策略（avoids 不传 = 最快）返回的候选
+   * 基本都走主干道——小巷、辅路这些"能绕开点位的路"根本进不了图，
+   * 于是"钻小路躲摄像头"这件事算法连选项都没有，不是它不愿意选。
+   *
+   * 换一次「最短距离」（avoids=[4]）navi 就会给出抄近路的走法，那些折线进了图，
+   * 图搜索才第一次拥有"小路"这个选项。多策略并发请求，总耗时约等于一次算路。
+   *
+   * @param policies 策略位数组的数组，例如 [[4], [64]]
+   * @param viaWaypoints 用户固定途经点；换策略只是换偏好，不能把这些点丢掉
+   */
+  async planVariantRoutes(context: common.Context, origin: mapCommon.LatLng,
+    destination: mapCommon.LatLng, policies: Array<Array<number>>,
+    viaWaypoints?: Array<mapCommon.LatLng>): Promise<Array<RoutePlanItem>> {
+    if (policies.length === 0) {
+      return []
+    }
+    const t0: number = Date.now()
+    const tasks: Array<Promise<RoutePlanResult>> = []
+    for (let i = 0; i < policies.length; i++) {
+      tasks.push(this.planDrivingRoute(context, origin, destination, viaWaypoints, policies[i]))
+    }
+    const out: Array<RoutePlanItem> = []
+    try {
+      const results: Array<RoutePlanResult> = await Promise.all(tasks)
+      for (let i = 0; i < results.length; i++) {
+        const r: RoutePlanResult = results[i]
+        if (!r.serviceOk) {
+          logi('variant policy [' + policies[i].join(',') + '] failed: ' + r.message)
+          continue
+        }
+        for (let k = 0; k < r.routes.length; k++) {
+          out.push(r.routes[k])
+        }
+      }
+    } catch (err) {
+      loge('planVariantRoutes failed: ' + String(err))
+      return []
+    }
+    logi('planVariantRoutes: policies=' + policies.length + ' routes=' + out.length
+      + ', ' + (Date.now() - t0) + 'ms')
+    return out
+  }
+
+  /**
+   * 从补种候选里挑出"现有方案没有的新走廊"。
+   *
+   * 判重两道：①里程+时长近似（同一方案的细微差别）②折线签名相同（同一条线）。
+   * 只留前 maxNew 条，按里程升序——短的那条更可能真的绕得回来。
+   */
+  static pickNewVariants(existing: Array<RoutePlanItem>,
+    candidates: Array<RoutePlanItem>, maxNew: number): Array<RoutePlanItem> {
+    const kept: Array<RoutePlanItem> = []
+    const sigs: Array<string> = []
+    for (let i = 0; i < existing.length; i++) {
+      sigs.push(RouteService.polylineSigOf(existing[i].polyline))
+    }
+    for (let i = 0; i < candidates.length; i++) {
+      const cand: RoutePlanItem = candidates[i]
+      if (cand.polyline.length < 2) {
+        continue
+      }
+      let dup: boolean = false
+      const candSig: string = RouteService.polylineSigOf(cand.polyline)
+      for (let j = 0; j < existing.length; j++) {
+        if (RouteService.isNearSameRoute(cand, existing[j]) || candSig === sigs[j]) {
+          dup = true
+          break
+        }
+      }
+      if (dup) {
+        continue
+      }
+      for (let j = 0; j < kept.length; j++) {
+        if (RouteService.isNearSameRoute(cand, kept[j])) {
+          dup = true
+          break
+        }
+      }
+      if (dup) {
+        continue
+      }
+      kept.push(cand)
+    }
+    kept.sort((a: RoutePlanItem, b: RoutePlanItem): number => a.distanceMeters - b.distanceMeters)
+    return kept.length > maxNew ? kept.slice(0, maxNew) : kept
+  }
+
+  /** 补种候选的条数上限（对外只读，页面据此截断） */
+  static variantMaxRoutes(): number {
+    return AVOID_VARIANT_MAX_ROUTES
+  }
+
+  /**
+   * 找出与路线相关、且落在该点位可拍区域内的摄像头点位。
+   *
+   * 【口径必须与判定一致】早先这里只做纯距离比对（`pointToPolylineDistanceM <= thresholdM`），
+   * 不看拍向、不看镜头前方——于是出现"卡片说经过 3 台、红圈一个都没有"，
+   * 用户看到的就是"路过摄像头却报成功"。现在走 closestOnPolyline + isDirectionRelevant，
+   * 与红圈、徽标、交付判据同一个函数，三处数字不可能再对不上。
+   *
+   * 结果按距离升序；只返"会被拍到"的——与红圈/徽标/交付判据同一个判定入口。
    */
   static matchCamerasOnRoute(polyline: Array<mapCommon.LatLng>,
     candidates: Array<CameraCandidate>, thresholdM: number): Array<MatchedCamera> {
     const matched: Array<MatchedCamera> = []
+    // 长距离路线（外地→北京）必须先把折线裁到"靠近池内点位的有效段"——
+    // 否则 844km 折线 + 6347 个点位 = 千万级同步投影，主线程冻结被看门狗强杀。
+    // 反剪后再抽稀，双管齐下把单次比对的折线点数压到 1500 以内。
+    const clipped: Array<mapCommon.LatLng> = clipPolylineToPool(
+      polyline, candidates, MATCH_POLYLINE_POOL_CLIP_RADIUS_M)
+    if (clipped.length < 2) {
+      // 整条路线都不在任何点位覆盖区附近：如实返回空，不做无意义扫描
+      return matched
+    }
+    // 长距离激进抽稀：路线 >50km 时压到 300 点，否则 6347×1500 仍是百万级投影
+    const clippedLenM: number = RouteService.polylineLengthM(clipped)
+    const maxPts: number = clippedLenM > MATCH_LONG_HAUL_LENGTH_M
+      ? MATCH_POLYLINE_LONG_HAUL_POINTS : MATCH_POLYLINE_MAX_POINTS
+    const line: Array<mapCommon.LatLng> = decimatePolyline(clipped, maxPts)
+    const bbox: PolylineBBox | null = RouteService.bboxOf(line)
     for (let i = 0; i < candidates.length; i++) {
       const aligned: mapCommon.LatLng | null = candidates[i].aligned
       if (aligned === null) {
         continue
       }
-      const d: number = pointToPolylineDistanceM(aligned, polyline)
-      if (d <= thresholdM) {
-        matched.push({
-          data: candidates[i].data,
-          distanceMeters: d,
-          alignedPosition: aligned
-        })
+      const dirText: string | undefined = candidates[i].data.captureDirection
+      const reachM: number = CameraDirectionEngine.captureReachM(dirText, thresholdM)
+      if (bbox !== null && !RouteService.withinExpandedBBox(aligned, bbox, reachM)) {
+        continue
       }
+      const hit: RouteHit | null = RouteService.closestOnPolyline(
+        aligned, line, aligned, undefined, dirText)
+      if (hit === null || hit.cameraOffsetM > reachM) {
+        continue
+      }
+      // 与红圈/徽标同源：只留"会被拍到"的，否则清单会列出根本拍不到的设备
+      if (!RouteService.isDirectionRelevant(hit)) {
+        continue
+      }
+      // 主辅路：设备在另一条平行车道上时同样不算命中——这条关原先只有
+      // 评估引擎那边过，清单这边漏了，于是"判定说绕开了、清单still列着它"。
+      // 路名判据需要分段信息，这里拿不到（只有折线），几何判据仍需生效。
+      if (!RouteService.sameCarriageway(undefined, hit.point, candidates[i].data.title,
+        hit.camera)) {
+        continue
+      }
+      matched.push({
+        data: candidates[i].data,
+        distanceMeters: hit.cameraOffsetM,
+        alignedPosition: aligned
+      })
     }
     matched.sort((x: MatchedCamera, y: MatchedCamera): number => x.distanceMeters - y.distanceMeters)
     return matched
   }
 
+
   /**
-   * 自动规避在拍点位（多策略尝试，只交付"全程干净"的路线）：
-   * 把路线阈值范围内的在拍点位按弧长聚类成绕行组，为每组在指定侧生成绕行途经点，
-   * 途经点之间 ≥300 米，全程 ≤navi 上限 5 个。两种绕行形态 × 左右两侧 × 多个偏移角度：
-   * - "鼓包"：簇跨度短时单途经点；跨度 >AVOID_BUMP_GROUP_SPACING_M 时沿簇拆成多个锚点。
-   *   单锚点只能把"经过点"拉出去，簇两头照样回原路线撞点，长簇永远压不到 0 处；
-   * - "平行走廊"：沿簇跨度按 ~2 公里铺开多个同侧途经点，把路线整段压到平行走廊上走。
+   * 自动规避在拍点位（新架构：图搜索优先 + navi 补路兜底）。
    *
-   * 【规划模式】偏移档、净空目标、时长预算全部来自 RouteModeSpec（安全/常规/激进）：
-   *   模式越"安全"，要求路线离点位越远、允许绕得越久；激进模式要求贴近但仍有下限。
-   *   三种模式共用同一套"必须真避开"的判据，模式只改变"绕多远"。
+   * 【这一版做了什么改变】
+   * 旧方案是"布途经点 → 让 navi 重算 → 看结果"的黑盒试探，18 次预算也就探
+   * 十几个点，而且每次重规划 2~4 秒。新方案先用本轮 navi 返回的折线建一张
+   * 局部有向路网图，在图上跑 Yen K-最短路径直接搜索候选——一次能评估几十条
+   * 走法，几十毫秒出结果。
    *
-   * 候选评估：
-   * - 基准路线本身先作为候选登记，所以"绕行反而更差"时给的是基准而不是更差的绕线；
-   * - **交付判据双条件**：① 路线自己还剩 0 处在拍点位（150 米口径）；
-   *   ② 路线离最近在拍点位 ≥ 本模式 minClearM。任一不满足即失败；
-   * - 170 米宽松口径只用于搜索时挑候选，不参与成败判定——
-   *   混用两套阈值会造成"算法说避开了、界面却还圈着红圈"；
-   * - 时长超预算只降权、不丢弃（超预算的慢路线也可能真避开）；
-   * - 偏移方向按 AVOID_SWEEP_ANGLES_* 角度档扫描（垂直落不到路网时换斜向）；
-   * - 同一组途经点若返回多条过点方案，逐条评估，不只看 routes[0]；
-   * - 两轮布点之后还有【增量逼近】：沿当前最优路线继续补布剩余簇，见 AVOID_REFINE_*。
+   * 三级递进（详见各段注释）：
+   *   ① 图上搜索：局部路网上直接找"不经过摄像头"的走法；
+   *   ② navi 补路：图上没有干净解时，布途经点让 navi 补出图上缺失的路，
+   *      把返回的折线并入图后重搜；
+   *   ③ 诚实失败：都不行就判失败，红圈标出仍会经过的点位。
    *
-   * 交付语义（2026-11-04 用户确认口径）：
-   * - 成功：route 非 null、success=true；
-   * - 失败：不达标就算失败（success=false），且 **route 为 null** ——
-   *   没达标的路线不进方案列表；failedClusters 给出还没避开的位置，供界面画红圈。
+   * 【交付判据没有变，也不允许变】
+   * 路线自己只剩 0 处"会被拍到"的点位（交付判据口径 + 拍向相关）才算成功。
+   * 时长、净空都只是偏好：只要不经过摄像头就算成功，快慢只影响排序。
+   * 唯一额外的硬条件仍是"里程畸变"——途经点落进小区院子导致路线穿院绕圈时，
+   * 即使不经过摄像头也不交付（用户看到的是"为什么走到小区里"）。
    *
-   * 能力边界：花瓣地图拉起（openMapNavi）只支持起终点，途经点无法带入
-   * 实际导航，规避路线仅应用内展示参考（UI 需如实标注）。
+   * 固定途经点（用户长按添加）语义不变：每次重规划都带上，绕行布点只用剩余名额。
    */
   async planCameraAvoidingRoute(context: common.Context, origin: mapCommon.LatLng,
     destination: mapCommon.LatLng, base: RoutePlanItem,
-    pool: Array<CameraCandidate>, mode?: string): Promise<AvoidPlanOutcome> {
+    pool: Array<CameraCandidate>, mode?: string,
+    fixedWaypoints?: Array<mapCommon.LatLng>,
+    extraBases?: Array<RoutePlanItem>, manualDetour: boolean = false): Promise<AvoidPlanOutcome> {
     const t0: number = Date.now()
     const spec: RouteModeSpec = routeModeSpec(mode === undefined ? routePlanModeService.current() : mode)
-    const baseActiveCount: number = RouteService.activeCountOnPolyline(base.polyline, pool)
-    if (baseActiveCount === 0) {
-      // 基准路线 170 米内没有"会被拍到"的点位：直接算达标。
-      // 净空如实给最大值（范围内没有相关点位），不要拿阈值 150 冒充距离。
-      //
-      // route 必须回传基准路线本体，不能是 null：上层按"route 非空 + 自检归零"判成功，
-      // 返回 null 会把这次达标硬判成失败，进而走兜底逻辑拿 navi 原始方案画红圈——
-      // 用户看到的"路线没问题却标了无关点位"就是这么来的（4747 实例）。
+    const fixed: Array<mapCommon.LatLng> = fixedWaypoints === undefined ? [] : fixedWaypoints
+    // 入口无条件日志：新架构跑没跑、跑了多久，只看这一行。缺了它就无法区分
+    // "方法没被调用"和"方法里提前返回"——本轮的排查就卡在这里。
+    logi('=== smart avoid ENTER [' + spec.value + '] pool=' + pool.length
+      + ' bases=' + (1 + (extraBases === undefined ? 0 : extraBases.length))
+      + ' fixed=' + fixed.length + ', manual=' + manualDetour)
+    // 固定途经点溯源：用户加了点但路线没走，hilog 又被系统日志挤出时，
+    // 只能靠 diag 落盘的这一行判断"点到底传没传进来、基准路线有没有真经过它"。
+    if (fixed.length > 0) {
+      let fxText: string = ''
+      for (let w = 0; w < fixed.length; w++) {
+        fxText += (w > 0 ? ' | ' : '') + fixed[w].latitude.toFixed(6) + ',' + fixed[w].longitude.toFixed(6)
+      }
+      logi('fixed waypoint(s): ' + fxText)
+      let baseMiss: number = 0
+      for (let w = 0; w < fixed.length; w++) {
+        const near: RouteHit | null = RouteService.closestOnPolyline(
+          fixed[w], base.polyline, fixed[w], undefined, undefined)
+        const missM: number = near === null ? Number.MAX_VALUE : near.cameraOffsetM
+        if (missM > WAYPOINT_ACCEPT_M) {
+          baseMiss++
+          logi('base route IGNORED fixed waypoint ' + w + ' off by ' + Math.round(missM) + 'm'
+            + ' (navi snapped back to nearest road)')
+        }
+      }
+      if (baseMiss === 0) {
+        logi('base route passed all ' + fixed.length + ' fixed waypoint(s)')
+      }
+    }
+
+    // 基准评估：空间索引 + 评估引擎算一遍，成败口径与界面徽标/红圈同源。
+    // 评估器/验证器只保存在本轮局部上下文：本服务是单例，两次并发规划若
+    // 写入共享字段，前一轮会在 await 后用到后一轮的索引，结论与折线对不上。
+    // 建索引 + 基准评估 + 交叉校验是连续三段同步计算，进门前先让一帧
+    await yieldToUi('index+base-eval')
+    const index: CameraSpatialEngine = new CameraSpatialEngine(pool)
+    const evaluator: RouteEvaluationEngine = new RouteEvaluationEngine(index)
+    const validator: RouteValidationEngine = new RouteValidationEngine(evaluator, index)
+    // 长距离路线（>30km 注定要走 degraded 分支）跳过基准评估：
+    // 评估目的是判"基准是否干净可走捷径"，长距离路线几乎不会干净，
+    // 而 844km 折线 × 6347 点位的全量比对在主线程要跑数秒，会被看门狗强杀。
+    // 既然结果反正都是 fallback，不如把代价省下来——交给 degrade 分支处理。
+    const baseLenM: number = RouteService.polylineLengthM(base.polyline)
+    const skipBaseEval: boolean = !manualDetour && baseLenM > AUTO_DETOUR_MAX_DISTANCE_M
+    const baseEval: RouteEvaluation = skipBaseEval
+      ? {
+          hitCount: 1, nearCount: 0, clearM: 0, riskCost: 0,
+          lengthM: baseLenM, hitIds: [], hitPositions: []
+        }
+      : evaluator.evaluate(base.polyline)
+    // 双引擎交叉校验：新旧两套评估必须在同一批点位上给出同一个结论。
+    // 长距离场景下跳过：baseEval 是占位值，不存在交叉校验的对象。
+    // 交叉校验是第二遍全量比对，与上面一次评估之间让一帧
+    await yieldToUiIfDue('legacy-crosscheck')
+    const legacyHits: number = skipBaseEval
+      ? baseEval.hitCount
+      : RouteService.evaluateAvoidMetrics(base.polyline, pool, base.roadSegments).remaining
+    logi('smart avoid base eval: hits=' + baseEval.hitCount + ', near=' + baseEval.nearCount
+      + ', clear=' + Math.round(Math.min(baseEval.clearM, 99999)) + 'm, length='
+      + Math.round(baseEval.lengthM) + 'm, ' + (Date.now() - t0) + 'ms'
+      + (skipBaseEval ? ' (skipped: long-haul)' : '')
+      + (skipBaseEval ? '' : ', legacy hits=' + legacyHits
+        + (legacyHits !== baseEval.hitCount ? ' <<< MISMATCH' : ''))
+      + ', ' + RouteEvaluationEngine.zoneStatsText())
+    if (!skipBaseEval && legacyHits !== baseEval.hitCount) {
+      // 不一致时逐点位打印两套引擎的判定，定位是哪一步分叉
+      RouteService.traceLegacyVerdicts(base.polyline, pool)
+    }
+
+    if (baseEval.hitCount === 0
+      && RouteService.polylinePassesWaypoints(base.polyline, fixed)) {
+      // 基准路线本来就干净且经过全部手动途经点：直接算达标，不绕任何路
+      logi('smart avoid early return: base already clean (hits=0)')
       base.cameraCount = 0
       base.isAvoiding = true
       base.avoidFailed = false
@@ -442,473 +1224,1526 @@ export class RouteService {
       return {
         route: base, evaluatedRoute: base, success: true, baseActiveCount: 0, routeActiveCount: 0,
         waypoints: [], failedClusters: [],
-        mode: spec.value, minClearM: Number.MAX_VALUE, requiredClearM: spec.minClearM
+        mode: spec.value, minClearM: baseEval.clearM, requiredClearM: spec.minClearM,
+        validation: validator.validate(base.polyline)
       }
     }
 
-    // 基准路线本身作为第一个候选登记：任何绕行都必须"严格更好"才能取代它，
-    // 否则交付的就是绕得更远却撞得更多的路线（原来 bestRoute 从 null 起步，
-    // 只要重规划成功就无条件收下，等于把更差的结果当成果展示）
+    // 复杂路线不默认自动绕行，但保留用户主动尝试的入口；短中距离正常进入。
+    const autoAllowed: boolean = baseEval.lengthM <= AUTO_DETOUR_MAX_DISTANCE_M
+      && baseEval.hitCount <= AUTO_DETOUR_MAX_HITS
+    if (!manualDetour && !autoAllowed) {
+      logi('smart avoid fallback: base has ' + baseEval.hitCount
+        + ' hit(s), skip graph and navi detour')
+      return {
+        route: null, evaluatedRoute: base, success: false,
+        baseActiveCount: baseEval.hitCount, routeActiveCount: baseEval.hitCount,
+        waypoints: [], failedClusters: RouteService.collectFailedClusters(base, pool),
+        mode: spec.value, minClearM: baseEval.clearM, requiredClearM: spec.minClearM,
+        validation: validator.validate(base.polyline),
+        degradedReason: '路线较复杂，已先展示基础路线，可手动尝试自动绕行',
+        manualDetourAvailable: true
+      }
+    }
+
+    // 本轮 navi 返回的全部路线（基准 + 备选）：建图的唯一数据来源
+    const seedRoutes: Array<RoutePlanItem> = [base]
+    if (extraBases !== undefined) {
+      for (let i = 0; i < extraBases.length; i++) {
+        if (extraBases[i] !== base) {
+          seedRoutes.push(extraBases[i])
+        }
+      }
+    }
+    // 建图是同步块（全部折线拆边 + 顶点吸附 + 邻接表），复杂路网要几十毫秒到上百毫秒，
+    // 构造前先让一帧，别让它和前面的基准评估连成一大段无帧区间
+    await yieldToUi('build-graph')
+    const engine: SmartRoutePlanningEngine = new SmartRoutePlanningEngine(
+      index, spec, origin, destination, seedRoutes)
+    engine.setBaseline(base)
+    // ── 大图不再"整个放弃"，只降低预算 ────────────────────────────────
+    //
+    // 【旧行为的问题】图一旦超过 2000 顶点 / 6000 边就直接 return 一句
+    // "路网较复杂，可手动尝试"，本地搜索一次都不跑。而顶点是"折线上的每个点位"
+    // 按 12 米合并出来的，三条 navi 折线（各 600~1200 点）建图就有 1800~3600 顶点——
+    // 也就是说**城区 15km 以上的路线基本全部命中这条门槛**，
+    // 用户看到的永远是"和以前一样"，算法改进完全没机会生效。
+    //
+    // 【新行为】图大只是"搜不起 5 条候选 + 全局硬搜索"，不是"不能搜"：
+    //   · k 从 5 降到 2（A* 次数减少一个量级）
+    //   · 不做全局硬搜索（城区基本无解，却是最贵的一档）
+    //   · 不进 navi 补路（8 次网络请求 × 2~4 秒，长路线上等不起）
+    // 本地图搜索 + 定向禁行加起来通常几百毫秒，拿得到干净解就直接交付。
+    const graphNodes: number = engine.graphNodeCount()
+    const graphEdges: number = engine.graphEdgeCount()
+    const graphHuge: boolean = graphNodes > AUTO_DETOUR_MAX_GRAPH_NODES
+      || graphEdges > AUTO_DETOUR_MAX_GRAPH_EDGES
+    const allowNaviDetour: boolean = manualDetour || !graphHuge
+    if (!manualDetour && graphHuge) {
+      logi('smart avoid: graph large (nodes=' + graphNodes + ', edges=' + graphEdges
+        + '), reduced budget: k=2, no hard search, no navi detour')
+    }
+
+    // ── 第一级：图上搜索 ──────────────────────────────────────────────
+    // 起终点挂图的最大距离：取 300 米。太严（<100）会因为图顶点稀疏而挂不上，
+    // 太松（>800）会把起点错挂到隔一条街的路上，路线起点明显不对。
+    //
+    // 【k 的取值】图搜索是几十毫秒级的本地计算，一次 navi 请求要 2~4 秒，
+    // 两者差两个数量级——所以宁可多搜几条候选。原来手动尝试时只给 1 条，
+    // 恰好是反的：用户已经明确点了"再试试"，却把最有力的工具收起来了。
+    const graphK: number = graphHuge ? 2 : (manualDetour ? 3 : 5)
+    let graphBest: GraphCandidate | null = await engine.planFromGraph(graphK, 300, !graphHuge)
+    // 绕远档候选（全避开但超常规里程预算）：图搜索阶段与 navi 补路阶段共用
+    let farRoute: RoutePlanItem | null = null
+    let farClearM: number = 0
+    const keepFar = (route: RoutePlanItem, lengthM: number, clearM: number, label: string): void => {
+      if (!RouteService.polylinePassesWaypoints(route.polyline, fixed)) {
+        logi('far detour rejected [' + spec.value + '] ' + label + ': fixed waypoint missed')
+        return
+      }
+      if (farRoute !== null && farRoute.distanceMeters <= route.distanceMeters) {
+        return
+      }
+      farRoute = route
+      farClearM = clearM
+      logi('far detour kept [' + spec.value + '] ' + label + ': ' + Math.round(lengthM) + 'm (base '
+        + Math.round(baseLenM) + 'm, +' + Math.round((lengthM / baseLenM - 1) * 100) + '%)')
+    }
+    const farOutcome = (fr: RoutePlanItem): AvoidPlanOutcome => {
+      const farLenM: number = RouteService.polylineLengthM(fr.polyline)
+      RouteService.markDeliveredClean(fr, baseEval.hitCount)
+      logi('avoid plan [' + spec.value + '] delivered as far detour: ' + Math.round(farLenM) + 'm')
+      return {
+        route: fr, evaluatedRoute: fr, success: true,
+        baseActiveCount: baseEval.hitCount, routeActiveCount: 0,
+        waypoints: [], failedClusters: [],
+        mode: spec.value, minClearM: farClearM, requiredClearM: spec.minClearM,
+        validation: validator.validate(fr.polyline),
+        farDetour: true,
+        extraRatio: baseLenM > 0 ? farLenM / baseLenM - 1 : 0
+      }
+    }
+    // ── 加强一：定向禁行重搜 ─────────────────────────────────────────
+    // 第一级没搜出干净解时，先别急着去花 navi 的预算：把这条候选上
+    // **真正还没避开的几个点位**单独设成禁区，在图上再搜一次。
+    // 这比"全局硬禁"精确得多——全局硬禁在城区几乎必然无解（路边到处是点位），
+    // 而只禁三五个点位时路网还有腾挪空间，通常只多走一两百米。
+    if (graphBest !== null && graphBest.evaluation.hitCount > 0) {
+      const current: GraphCandidate = graphBest
+      const bannedIds: Array<string> = current.evaluation.hitIds
+      if (bannedIds.length <= AVOID_TARGETED_BAN_MAX) {
+        const targeted: GraphCandidate | null =
+          await engine.planAvoidingCameras(bannedIds, AVOID_TARGETED_BAN_K, 300)
+        if (targeted === null) {
+          logi('avoid plan [' + spec.value + '] targeted ban search: no usable candidate'
+            + ' (banned ' + bannedIds.length + ')')
+        } else {
+          const accepted: boolean = RouteService.betterTargeted(current, targeted)
+          logi('avoid plan [' + spec.value + '] targeted ban search: hits '
+            + current.evaluation.hitCount + ' -> ' + targeted.evaluation.hitCount
+            + ', ' + Math.round(current.evaluation.lengthM) + 'm -> '
+            + Math.round(targeted.evaluation.lengthM) + 'm'
+            + ' (banned ' + bannedIds.length + ': ' + bannedIds.join(',') + ')'
+            + (accepted ? ' <<< ADOPTED' : ' (not adopted)'))
+          if (accepted) {
+            graphBest = targeted
+          } else if (targeted.evaluation.hitCount === 0
+            && RouteService.isFarDetour(targeted.evaluation.lengthM, baseLenM)) {
+            // 绕远档：全避开了但超出常规里程预算，先留着，常规档找不到再交付
+            keepFar(engine.toPlanItem(targeted, base), targeted.evaluation.lengthM,
+              targeted.evaluation.clearM, 'targeted ban')
+          }
+        }
+      } else {
+        logi('avoid plan [' + spec.value + '] targeted ban skipped: '
+          + bannedIds.length + ' > ' + AVOID_TARGETED_BAN_MAX + ' hit(s)')
+      }
+    }
+    let safeGraphBest: GraphCandidate | null = null
+    if (graphBest !== null) {
+      // 畸变候选在 planFromGraph 内部已经过滤掉了（见 pickBest），但图搜索只约束起终点，
+      // 不知道手动途经点；拼出来的线即使干净，漏掉固定途经点也不能交付。
+      const graphItem: RoutePlanItem = engine.toPlanItem(graphBest, base)
+      const graphPassesFixed: boolean = RouteService.polylinePassesWaypoints(graphItem.polyline, fixed)
+      if (graphBest.evaluation.hitCount === 0 && graphPassesFixed) {
+        const delivered: RoutePlanItem = graphItem
+        delivered.cameraCount = 0
+        delivered.avoidedCount = baseEval.hitCount
+        delivered.remainingActiveCameras = 0
+        logi('avoid plan [' + spec.value + '] graph hit (clean): '
+          + Math.round(graphBest.evaluation.lengthM) + 'm, clear='
+          + Math.round(Math.min(graphBest.evaluation.clearM, 99999)) + 'm')
+        return {
+          route: delivered, evaluatedRoute: delivered, success: true,
+          baseActiveCount: baseEval.hitCount, routeActiveCount: 0,
+          waypoints: [], failedClusters: [],
+          mode: spec.value, minClearM: graphBest.evaluation.clearM,
+          requiredClearM: spec.minClearM,
+          validation: validator.validate(delivered.polyline, graphBest.truncated)
+        }
+      } else if (graphPassesFixed) {
+        safeGraphBest = graphBest
+        logi('avoid plan [' + spec.value + '] graph best not clean: hits='
+          + graphBest.evaluation.hitCount + ' (base ' + baseEval.hitCount
+          + '), fall through to navi detour')
+      } else {
+        logi('avoid plan [' + spec.value + '] graph candidate dropped: fixed waypoint missed')
+      }
+    }
+
+    // 大图：本地图搜索（含定向禁行）已经跑完，到此为止，不花 navi 的预算。
+    // 交付物仍然是 null（没避干净就不交付），但 evaluatedRoute 换成图搜索得到的最好候选，
+    // 红圈因此落在"真正评估过的那条线"上，而不是原始基准路线。
+    if (!allowNaviDetour) {
+      if (farRoute !== null) {
+        return farOutcome(farRoute)
+      }
+      const evalRoute: RoutePlanItem = safeGraphBest !== null
+        ? engine.toPlanItem(safeGraphBest, base) : base
+      const remainHits: number = safeGraphBest !== null
+        ? safeGraphBest.evaluation.hitCount : baseEval.hitCount
+      logi('smart avoid fallback: graph large, stop after local search (best hits='
+        + remainHits + '), skip navi detour')
+      return {
+        route: null, evaluatedRoute: evalRoute, success: false,
+        baseActiveCount: baseEval.hitCount, routeActiveCount: remainHits,
+        waypoints: [], failedClusters: RouteService.collectFailedClusters(evalRoute, pool),
+        mode: spec.value, minClearM: safeGraphBest !== null ? safeGraphBest.evaluation.clearM : baseEval.clearM,
+        requiredClearM: spec.minClearM,
+        validation: validator.validate(evalRoute.polyline),
+        degradedReason: '路网较复杂，已先展示基础路线，可手动尝试自动绕行',
+        manualDetourAvailable: true
+      }
+    }
+
+    // ── 第二级：navi 补路 + 重搜 ──────────────────────────────────────
+    // 图上没有干净解，多半是"绕行通道"没被任何已有折线覆盖（图不完整）。
+    // 这时只能让 navi 去跑那条路：布途经点 → 重规划 → 把新折线并入图。
+    logi('smart avoid -> stage 2 (navi detour), graphBest='
+      + (safeGraphBest === null ? 'null' : 'hits ' + safeGraphBest.evaluation.hitCount))
+    const naviOutcome: AvoidPlanOutcome = await this.legacyAvoidPlan(
+      context, origin, destination, base, pool, spec, fixed, extraBases, engine,
+      baseEval, safeGraphBest, evaluator, validator, manualDetour)
+
+    // navi 补路阶段已经会自己保留绕远档并在最后交付（见 legacyAvoidPlan）；
+    // 只有它没给出可用结论时，才退回图搜索阶段留下的那条
+    if (!naviOutcome.success && farRoute !== null) {
+      return farOutcome(farRoute)
+    }
+
+    // ── 第三级：给出结论 ──────────────────────────────────────────────
+    logi('avoid plan [' + spec.value + '] done: success=' + naviOutcome.success
+      + ', base=' + baseEval.hitCount + ' -> ' + naviOutcome.routeActiveCount
+      + ', ' + (Date.now() - t0) + 'ms, ' + engine.stageReport())
+    return naviOutcome
+  }
+
+  /**
+   * 中间断言：对一个**已经算好评估结果**的候选做"留不留"的判断。
+   *
+   * 【为什么不直接调 validator.assess】assess 会重新评估一遍折线，
+   * 而调用点（navi 候选循环）刚刚为了打日志已经评估过了——重复评估
+   * 一次整折线投影在长路线上是几毫秒到几十毫秒，每轮多算一次就是白花。
+   * 这里复用已有的 ev，只做阈值判断；需要"评估 + 断言"合并时再调 assess。
+   *
+   * @param ev 候选的评估结果
+   * @param bestRemaining 当前最好结果的命中数（作为容忍上限）
+   */
+  /** 命中数相同但剩余点位不同，说明绕行已推进到新位置，应留给下一轮继续处理 */
+  private static changesRiskPlateau(ev: RouteEvaluation, bestRemaining: number,
+    bestHitIds: Array<string>): boolean {
+    if (ev.hitCount !== bestRemaining || ev.hitCount === 0
+      || ev.hitIds.length !== bestHitIds.length) {
+      return false
+    }
+    for (let i = 0; i < ev.hitIds.length; i++) {
+      if (bestHitIds.indexOf(ev.hitIds[i]) < 0) {
+        return true
+      }
+    }
+    return false
+  }
+
+  /** 风险集合用于识别 refining 是否走回旧平台，顺序不影响集合身份 */
+  private static riskPlateauKey(hitIds: Array<string>): string {
+    return hitIds.slice().sort().join('|')
+  }
+
+  /**
+   * 定向禁行重搜的结果值不值得替换当前候选。
+   *
+   * 两个条件同时成立才算：
+   *   ① 命中点位确实更少——否则这次禁行没带来任何收益；
+   *   ② 里程没有离谱地变长（见 AVOID_TARGETED_MAX_EXTRA_*）。
+   * 第 ② 条不能省：禁掉点位之后，A* 只保证"绕开它们的代价最低"，
+   * 如果那几个点位压在唯一通道上，它给出的可能是绕出好几公里的另一条走廊。
+   * 交付那条路等于用"多绕三公里"换"少经过一台设备"，比不绕更糟。
+   */
+  private static betterTargeted(current: GraphCandidate, targeted: GraphCandidate): boolean {
+    if (targeted.evaluation.hitCount >= current.evaluation.hitCount) {
+      return false
+    }
+    const extraM: number = targeted.evaluation.lengthM - current.evaluation.lengthM
+    const allowanceM: number = Math.min(
+      current.evaluation.lengthM * AVOID_TARGETED_MAX_EXTRA_RATIO, AVOID_TARGETED_MAX_EXTRA_M)
+    return extraM <= allowanceM
+  }
+
+  /**
+   * 候选值不值得作为"交付路线"替换当前最好结果。
+   *
+   * 两个条件必须同时成立：
+   *   ① 命中点位更少（或命中持平但净空更大）；
+   *   ② 里程没有超出基准路线的预算（见 AVOID_NEAR_MAX_EXTRA_*）。
+   *
+   * 【为什么 ② 不能省】原来只看 ①：少一台就换，多绕三公里也换。
+   * 城区探针很容易问出 3~4 公里的候选（基准 2.3 公里），只要它恰好命中更少，
+   * 交付出去就是"整条街绕出去"。用户要的是"能避开就行"，不是"越绕越好"。
+   *
+   * 【为什么拿基准路线当锚点，而不是当前最好路线】用当前路线会逐轮放宽：
+   * 每次 +25%，五轮下来翻一倍。基准路线长度是固定锚点，"总共多绕多少"才有上限。
+   *
+   * 注意：这个判据只管"交付不交付"，不管"进不进图"。
+   * 超预算的候选照样要并进路网图——图搜索自己会按里程权衡，
+   * 提前丢掉它等于把后面可能用到的边一起丢了。
+   */
+  private static deliveryImproves(ev: RouteEvaluation, bestRemaining: number,
+    bestClear: number, baseLenM: number): boolean {
+    const better: boolean = ev.hitCount < bestRemaining
+      || (ev.hitCount === bestRemaining && ev.clearM > bestClear)
+    if (!better) {
+      return false
+    }
+    if (baseLenM <= 0) {
+      return true
+    }
+    const allowanceM: number = Math.max(AVOID_NEAR_MIN_EXTRA_M,
+      Math.min(baseLenM * AVOID_NEAR_MAX_EXTRA_RATIO, AVOID_NEAR_MAX_EXTRA_M))
+    return ev.lengthM - baseLenM <= allowanceM
+  }
+
+  /** 绕远档额度：比基准路线最多多走多少（米）。基准长度未知时不设限。 */
+  private static farExtraAllowanceM(baseLenM: number): number {
+    return baseLenM > 0 ? baseLenM * AVOID_FAR_MAX_EXTRA_RATIO : Number.MAX_VALUE
+  }
+
+  /**
+   * 是否够得上"绕远档"：只看里程上限。调用方已确认命中为 0——
+   * 命中没清零的路线不属于任何一档。
+   */
+  private static isFarDetour(lengthM: number, baseLenM: number): boolean {
+    return lengthM - baseLenM <= RouteService.farExtraAllowanceM(baseLenM)
+  }
+
+  /** 把一条候选路线标成"已避开的交付路线" */
+  private static markDeliveredClean(route: RoutePlanItem, baseHits: number): void {
+    route.cameraCount = 0
+    route.isAvoiding = true
+    route.avoidFailed = false
+    route.avoidedCount = baseHits
+    route.remainingActiveCameras = 0
+  }
+
+  private static judgeCandidate(ev: RouteEvaluation, bestRemaining: number): RoutePruneResult {
+    if (ev.hitCount === 0) {
+      return {
+        verdict: RoutePruneVerdict.KEEP, keep: true, hitCount: 0, passed: true,
+        evaluation: ev, reason: '已无剩余风险'
+      }
+    }
+    const maxHits: number = bestRemaining + PRUNE_HIT_SLACK
+    if (ev.hitCount > maxHits) {
+      return {
+        verdict: RoutePruneVerdict.PRUNE, keep: false, hitCount: ev.hitCount, passed: false,
+        evaluation: null,
+        reason: '命中 ' + ev.hitCount + ' > 上限 ' + maxHits + '，剪枝'
+      }
+    }
+    // 命中数持平但贴脸：后续布点几乎救不回来，剪掉省一次重规划
+    if (ev.hitCount === bestRemaining && ev.clearM < PRUNE_MIN_CLEAR_M) {
+      return {
+        verdict: RoutePruneVerdict.PRUNE, keep: false, hitCount: ev.hitCount, passed: false,
+        evaluation: null,
+        reason: '命中持平但净空 ' + Math.round(ev.clearM) + 'm < '
+          + PRUNE_MIN_CLEAR_M + 'm，判为弱候选'
+      }
+    }
+    return {
+      verdict: RoutePruneVerdict.KEEP, keep: true, hitCount: ev.hitCount, passed: false,
+      evaluation: ev,
+      reason: '命中 ' + ev.hitCount + ' ≤ 上限 ' + maxHits + '，保留'
+    }
+  }
+
+  /**
+   * 旧引擎逐点位判定明细（仅在双引擎不一致时调用）。
+   * 把判定圈内每个点位的 walk/toCam/拍向/判定结果打出来，
+   * 与新引擎的 near cam 明细逐行对照，就能看出是哪一步算法分叉。
+   */
+  private static traceLegacyVerdicts(polyline: Array<mapCommon.LatLng>,
+    pool: Array<CameraCandidate>): void {
+    const hits: Array<RouteHit> = RouteService.collectHits(
+      RouteService.wrapPolyline(polyline), pool, ROUTE_CAMERA_THRESHOLD_M)
+    logi('legacy: ' + hits.length + ' hit(s) within ' + ROUTE_CAMERA_THRESHOLD_M + 'm')
+    for (let i = 0; i < hits.length; i++) {
+      let dirText: string = '(none)'
+      const d: string | undefined = hits[i].captureDirection
+      if (d !== undefined) {
+        dirText = d
+      }
+      logi('legacy hit ' + hits[i].camera.latitude.toFixed(6) + ','
+        + hits[i].camera.longitude.toFixed(6)
+        + ' dir=' + dirText
+        + ' offset=' + hits[i].cameraOffsetM.toFixed(1) + 'm'
+        + ' walk=(' + hits[i].dirEast.toFixed(2) + ',' + hits[i].dirNorth.toFixed(2) + ')'
+        + ' toCam=(' + hits[i].toCamEast.toFixed(2) + ',' + hits[i].toCamNorth.toFixed(2) + ')')
+    }
+  }
+
+  /**
+   * 旧方案（布途经点 + navi 重规划）的保留版本：作为图搜索的补路阶段。
+   *
+   * 【为什么不全删掉】局部路网的覆盖范围等于"跑过哪些路线"。育知路那个 case
+   * 之所以绕不开，很可能正是因为"向南经同成街绕"这条路从没被 navi 返回过，
+   * 图里根本没有那条边——图搜索再正确也搜不出来。此时唯一的办法是让 navi
+   * 去跑一次那条路。删掉它等于放弃"向 navi 要新路"的能力。
+   *
+   * 与旧版的差别：
+   *   - 每次重规划返回的折线都会并进图（engine.addSourcesAndRebuild），
+   *     并在并入后立刻重搜一次——navi 补出的一条新路，可能直接让图搜索出解；
+   *   - 预算从 18 次收到 8 次：图搜索已经承担了主要工作量，
+   *     navi 只在"图上确实没有那条路"时才需要跑。
+   */
+  private async legacyAvoidPlan(context: common.Context, origin: mapCommon.LatLng,
+    destination: mapCommon.LatLng, base: RoutePlanItem, pool: Array<CameraCandidate>,
+    spec: RouteModeSpec, fixed: Array<mapCommon.LatLng>,
+    extraBases: Array<RoutePlanItem> | undefined, engine: SmartRoutePlanningEngine,
+    baseEval: RouteEvaluation, graphBest: GraphCandidate | null,
+    evaluator: RouteEvaluationEngine, validator: RouteValidationEngine,
+    manualDetour: boolean): Promise<AvoidPlanOutcome> {
+    const poolSize: number = pool.length
+    // 里程预算的锚点：所有"候选值不值得交付"的判断都以基准路线长度为参考
+    // （见 deliveryImproves）。用基准而不是当前最好路线，是为了让"总共多绕多少"
+    // 有绝对上限，而不是逐轮放宽。
+    const baseLenM: number = baseEval.lengthM > 0
+      ? baseEval.lengthM : RouteService.polylineLengthM(base.polyline)
+    // 短中距离自动绕行保留原有成功率；只有用户手动尝试复杂路线时才限单次预算。
+    const detourBudget: number = manualDetour
+      ? Math.min(1, AVOID_WAYPOINT_LIMIT - fixed.length)
+      : AVOID_WAYPOINT_LIMIT - fixed.length
     let bestRoute: RoutePlanItem = base
-    let bestActiveCount: number = baseActiveCount
-    // 与 bestActiveCount 同口径（150 米）的剩余在拍点位数：判成功只看它是否为 0
-    let bestRemaining: number = RouteService.countRemainingActiveOnRoute(base.polyline, pool)
-    const baseRemainingAtStart: number = bestRemaining
+    let bestRemaining: number = baseEval.hitCount
+    let bestClear: number = baseEval.clearM
+    let bestHitIds: Array<string> = baseEval.hitIds.slice()
     let bestWaypoints: Array<mapCommon.LatLng> = []
-    // 当前最优路线离最近在拍点位的最小距离（米）：模式净空判定用
-    let bestClear: number = RouteService.nearestCameraDistanceMOnPolyline(base.polyline, pool)
-    let usableStrategies: number = 0
-    let totalStrategies: number = 0
-    /** 归零后为逼近模式净空目标花掉的额外预算 */
-    let clearSearchUsed: number = 0
-    // 时长预算按模式放宽：模式越安全，绕得越远是预期的，不能按同一把尺子卡
-    const durationBudget: number = base.durationSeconds * AVOID_MAX_DURATION_FACTOR + spec.extraDurationS
-
-    /**
-     * 是否已经"搜够了"可以停。
-     * 停的条件必须是：① 路线一处不剩（150 米口径）；② 净空 ≥ 本模式 minClearM；
-     * ③ 要么净空已经达到"很可观"的 waypointClearM，要么"找更远路线"的专项预算花完了。
-     *
-     * 为什么不能只判 ①：路线一归零就停手的话，安全/常规/激进拿到的都是
-     * "第一次刚好绕过点位"的那条路线，三档切换完全看不出差别——模式等于没做。
-     * 为什么不能只判 ②：有残留点位时净空再大也不能算成功（会再次出现红圈+成功）。
-     * 为什么要有 ③ 的预算：净空越大越难找，不封顶会一路算到导航超时。
-     */
-    const searchSatisfied: () => boolean = (): boolean => {
-      if (bestRemaining > 0 || bestClear < spec.minClearM) {
-        return false
+    // 图搜索已经给出过一个候选（可能还有几个点位没避开）：把它作为起点，
+    // 只要 navi 阶段拿不到更好的，就交付"图上那条最少经过的"——
+    // 这比交付原始基准路线更有信息量，也让红圈落在真正评估过的路线上
+    if (graphBest !== null) {
+      bestRoute = engine.toPlanItem(graphBest, base)
+      bestRemaining = graphBest.evaluation.hitCount
+      bestClear = graphBest.evaluation.clearM
+      bestHitIds = graphBest.evaluation.hitIds.slice()
+    }
+    // 交付最优与下一轮继续规避的参考路线分开：高净空旧风险可以更新前者，
+    // 但不能把刚推进到的新风险平台覆盖掉；历史集合同时阻止 1807 <-> 3494 往返。
+    let refineRoute: RoutePlanItem = bestRoute
+    let refineHitIds: Array<string> = bestHitIds.slice()
+    const refineRiskHistory: Set<string> = new Set<string>()
+    refineRiskHistory.add(RouteService.riskPlateauKey(refineHitIds))
+    // 绕远档候选：全程避开、但多走的里程超出常规预算（上限见 AVOID_FAR_MAX_EXTRA_RATIO）。
+    // 不参与"当前最好"的比较——常规档找到之前搜索照常继续；只有最后没找到常规档才交付它。
+    let farRoute: RoutePlanItem | null = null
+    let farClearM: number = 0
+    let farWaypoints: Array<mapCommon.LatLng> = []
+    const keepFar = (ev: RouteEvaluation, route: RoutePlanItem,
+      waypoints: Array<mapCommon.LatLng>, label: string): void => {
+      if (!RouteService.polylinePassesWaypoints(route.polyline, fixed)) {
+        logi('far detour rejected: ' + label + ' (fixed waypoint missed)')
+        return
       }
-      return clearSearchUsed >= AVOID_CLEAR_SEARCH_BUDGET || bestClear >= spec.waypointClearM
+      if (ev.hitCount !== 0 || !RouteService.isFarDetour(ev.lengthM, baseLenM)) {
+        return
+      }
+      if (farRoute !== null && farRoute.distanceMeters <= route.distanceMeters) {
+        return
+      }
+      farRoute = route
+      farClearM = ev.clearM
+      farWaypoints = waypoints
+      logi('far detour kept: ' + label + ' ' + Math.round(ev.lengthM) + 'm (base '
+        + Math.round(baseLenM) + 'm, +' + Math.round((ev.lengthM / baseLenM - 1) * 100) + '%)')
     }
 
-    for (let round = 1; round <= AVOID_MAX_ROUNDS; round++) {
+    const knownRoads: Array<Array<mapCommon.LatLng>> = []
+    knownRoads.push(base.polyline)
+    if (extraBases !== undefined) {
+      for (let i = 0; i < extraBases.length; i++) {
+        if (extraBases[i] !== base) {
+          knownRoads.push(extraBases[i].polyline)
+        }
+      }
+    }
+    const endGuardM: number = RouteService.endGuardRadiusM(origin, destination)
+    const triedWaypointSets: Array<Array<mapCommon.LatLng>> = []
+    let plans: number = 0
+    const maxPlans: number = manualDetour ? 1 : AVOID_LEGACY_MAX_PLANS
+    /**
+     * 方向探测的独立预算。
+     *
+     * 【为什么必须独立】探测和按簇布点共用 maxPlans 时，只要预判分不出侧
+     * （decided=0 → 退回 8 方位全扫），8 次预算在一次探测循环里就被烧光，
+     * `plans < maxPlans` 让后面的按簇布点**一次都进不去**——而按簇布点
+     * 才是唯一真正能把路线推离摄像头的手段。实测日志就是这个形态：
+     * probe az 连打 8 次、legacy round / avoid build 各 0 次，结果"一个也没避开"。
+     *
+     * 探测只是"问路"，布点才是"绕路"，预算必须分开记。
+     */
+    const maxProbePlans: number = manualDetour ? 0 : AVOID_PROBE_MAX_PLANS
+    let probes: number = 0
+    const odM: number = distanceBetweenM(origin, destination)
+    logi('legacy avoid START: bestRemaining=' + bestRemaining + ', budget=' + maxPlans
+      + ', detourBudget=' + detourBudget + ', endGuard=' + Math.round(endGuardM)
+      + 'm, od=' + Math.round(odM) + 'm')
+
+    // ── 方向预判 → 定向探测 ──────────────────────────────────────
+    // 在按簇布点之前，先弄清"摄像头在哪、该往哪侧绕"，再只往有依据的方位发探测。
+    //
+    // 【旧做法的问题】起点往 8 个方位（0/45/.../315°）各发一次 navi 请求，
+    // 每次 2~4 秒，8 个方位扫完 AVOID_LEGACY_MAX_PLANS 预算就见底——
+    // 后面真正该做的按簇布点一次都执行不到。而且盲扫不知道摄像头在哪一侧，
+    // 常常在绕着摄像头的那一侧反复试错。
+    //
+    // 【新做法】先对每个簇做几何预判（簇中心 + 主方向 + 左右侧净空），
+    // 只对"能分侧且明显能绕开"的簇，往它推荐侧的方位发探测点。
+    // 探测结果仍然交给 navi 验证（我们只知道几何方向，不知道那里有没有路），
+    // 但方位数量从 8 个降到 1~3 个，省下的预算留给按簇布点。
+    //
+    // 【为什么要探测而不是直接算】几何上算得出"左侧 240 米处净空 400 米"，
+    // 但算不出"那里有没有一条能走的路"。navi 是唯一知道这件事的组件，
+    // 所以预判只负责缩小搜索范围，不替代 navi 验证。
+    let bearingPlan: BearingPlan | null = null
+    if (bestRemaining > 0 && plans < maxPlans) {
+      // activeHitsOnRoute 是整条折线 × 整个池子的同步比对，密集城区一次几十毫秒
+      await yieldToUiIfDue('base-hits')
+      const baseHits: Array<RouteHit> = RouteService.activeHitsOnRoute(base, pool)
+      if (baseHits.length > 0) {
+        const baseClusters: Array<RiskCluster> =
+          sortClustersByWeight(analyzeRiskClusters(baseHits))
+        // 周边活跃点位：净空必须对"所有点位"取最小距离，只看簇内会退化成恒等于
+        // PROBE_SIDE_M 的自证循环（见 clearanceOfProbe 注释）。
+        const poolCoords: Array<mapCommon.LatLng> = []
+        for (let i = 0; i < pool.length; i++) {
+          const ap: mapCommon.LatLng | null = pool[i].aligned
+          if (ap !== null) {
+            poolCoords.push(ap)
+          }
+        }
+        bearingPlan = planClusterBearings(baseClusters, origin, destination, poolCoords)
+        logi('cluster bearing plan: ' + bearingPlan.summary)
+      }
+    }
+    if (bestRemaining > 0 && probes < maxProbePlans && bearingPlan !== null) {
+      const scanRadiusM: number = 600
+      // ── 探测目标：簇探针优先，起点盲扫兜底 ──────────────────────
+      // ① 簇探针：距摄像头 PROBE_SIDE_M、垂直于行进方向。navi 会把它吸到那个位置最近
+      //    的实际道路（小巷 / 辅路 / 平行街道），返回的折线带着那条路；折线并入本地
+      //    路网图后，A* 才第一次拥有"小路"这个选项。这是唯一能把小路带进图的入口。
+      // ② 起点沿方位 600 米：预判连探针都给不出来时的兜底。它的落点跟簇、跟横向通道
+      //    都没关系，探到了也加不进有用的边——所以只当兜底，不当主力。
+      const probePts: Array<mapCommon.LatLng> = []
+      const probeTags: Array<string> = []
+      // 「路名一变就停」的记账：同簇同侧探出隔壁那条路后就跳过更远的档
+      let headCrossedCluster: number = -1
+      let headCrossedSide: number = 0
+      let headMainRoad: string = ''
+      if (bearingPlan.probePoints.length > 0) {
+        for (let i = 0; i < bearingPlan.probePoints.length; i++) {
+          probePts.push(bearingPlan.probePoints[i])
+          probeTags.push('簇探针#' + (i + 1))
+        }
+        logi('probe targets: ' + probePts.length + ' cluster probe(s)')      } else {
+        let scanDirs: Array<number> = bearingPlan.probeAzimuths
+        if (scanDirs.length === 0) {
+          scanDirs = [0, 45, 90, 135, 180, 225, 270, 315]
+          logi('bearing plan gave no probe target, fallback to full 8-direction scan (capped at '
+            + maxProbePlans + ')')
+        }
+        for (let d = 0; d < scanDirs.length; d++) {
+          const vec: Array<number> = vectorOfAzimuth(scanDirs[d])
+          const probe: mapCommon.LatLng = RouteService.offsetLatLng(
+            origin, vec[1] * scanRadiusM, vec[0] * scanRadiusM)
+          // 兜底探测点要吸附到已知路网，避免落在小区院子里
+          const snapped: mapCommon.LatLng | null = RouteService.snapToRoads(
+            probe, knownRoads, origin)
+          probePts.push(snapped === null ? probe : snapped)
+          probeTags.push('az' + scanDirs[d] + '(' + azimuthLabel(scanDirs[d]) + ')')
+        }
+      }
+      for (let d = 0; d < probePts.length && probes < maxProbePlans; d++) {
+        // 吸附/遍历已知折线是同步重活，每个探测点前都让一帧
+        await yieldToUiIfDue('probe-snap')
+        const probePt: mapCommon.LatLng = probePts[d]
+        // 【路名一变就停】（与收尾补探同一口径）递进档同簇同侧一旦探出隔壁那条路，
+        // 更远的档只会换来更长的绕行，直接跳过，把预算留给别的簇。
+        const pCl: number = d < bearingPlan.probeClusterOf.length
+          ? bearingPlan.probeClusterOf[d] : -1
+        const pSide: number = d < bearingPlan.probeSideOf.length
+          ? bearingPlan.probeSideOf[d] : 0
+        if (pCl >= 0 && headCrossedCluster === pCl && headCrossedSide === pSide) {
+          logi('probe ' + probeTags[d] + ': skip — cluster ' + pCl + '/' + pSide
+            + ' already crossed, farther rungs waste budget')
+          continue
+        }
+        if (isWaypointRequestTried([probePt], triedWaypointSets)) {
+          continue
+        }
+        triedWaypointSets.push([probePt])
+        probes++
+        const plan: RoutePlanResult = await this.planDrivingRoute(
+          context, origin, destination, fixed.concat([probePt]))
+        if (!plan.serviceOk || plan.routes.length === 0) {
+          continue
+        }
+        const r0: RoutePlanItem = plan.routes[0]
+        const r0Len: number = r0.distanceMeters > 0 ? r0.distanceMeters
+          : RouteService.polylineLengthM(r0.polyline)
+        const warpCheck: RouteWarpCheckResult = checkRouteWarp(r0.polyline, origin, destination)
+        if (warpCheck.warped) {
+          logi('probe ' + probeTags[d] + ': warped '
+            + warpCheck.reason + ' len='
+            + Math.round(warpCheck.routeLengthM) + 'm ratio=' + warpCheck.lengthRatio.toFixed(2) + ', skip')
+          continue
+        }
+        // 首段方向：相对起点的位移，判断 navi 到底往哪走了
+        const firstN: number = (r0.polyline[Math.min(12, r0.polyline.length - 1)].latitude
+          - r0.polyline[0].latitude) * DEG_TO_RAD * EARTH_RADIUS_M
+        const firstE: number = (r0.polyline[Math.min(12, r0.polyline.length - 1)].longitude
+          - r0.polyline[0].longitude)
+          * Math.cos(r0.polyline[0].latitude * DEG_TO_RAD) * DEG_TO_RAD * EARTH_RADIUS_M
+        const dirLabel: string = (firstN > 40 ? '北' : (firstN < -40 ? '南' : ''))
+          + (firstE > 40 ? '东' : (firstE < -40 ? '西' : ''))
+        // 【这一档探到的是不是隔壁那条路】判据同收尾补探：途经点没被吸附 + 路名与主路不同。
+        // 主路名取基准路线在同一位置的路名（只在第一次需要时算一次，基准不会变）。
+        const headProbeRoad: string = RouteService.routeRoadNameAt(r0.roadSegments, probePt)
+        if (headMainRoad.length === 0) {
+          headMainRoad = RouteService.routeRoadNameAt(base.roadSegments, probePt)
+        }
+        const headProbeHit: RouteHit | null = RouteService.closestOnPolyline(
+          probePt, r0.polyline, probePt, undefined, undefined)
+        const headGapM: number = headProbeHit === null ? Number.MAX_VALUE : headProbeHit.cameraOffsetM
+        const headSnapped: boolean = headGapM > WAYPOINT_ACCEPT_M
+        const headCrossed: boolean = !headSnapped && headProbeRoad.length > 0
+          && headMainRoad.length > 0 && headProbeRoad !== headMainRoad
+        // 探测折线无条件进图：探测的目的是"让图知道有这条路"，不是"立刻选它"。
+        // 贴边/递进探针问 navi"旁边那条辅路能不能走"，navi 返回的折线就是答案——
+        // 即使它命中数没改善（绕不开全部点位），A* 后续拼路时仍可能用到其中一段。
+        // 原来只把"被采纳"或"朝南"的候选进图，其余扔进 keepFar 当废稿，
+        // 等于花 2~4 秒问来的答案从没进过图，A* 永远不知道有小路。
+        // 翘曲候选已在上面被 skip，走到这里的折线都过了一遍 sanity check。
+        engine.addSourcesAndRebuild([r0])
+        const ev: RouteEvaluation = evaluator.evaluate(r0.polyline)
+        // 中间断言：探测出来的候选如果比当前最好结果更差，立即剪掉。
+        // 探测阶段每条候选都要花一次 navi 请求，剪枝省下的是最有价值的那部分预算。
+        const riskChanged: boolean = RouteService.changesRiskPlateau(ev, bestRemaining, refineHitIds)
+        const riskKey: string = RouteService.riskPlateauKey(ev.hitIds)
+        const refineAdvanced: boolean = riskChanged && !refineRiskHistory.has(riskKey)
+        const hitImproved: boolean = ev.hitCount < bestRemaining
+        // 交付判据带里程预算：命中更少但多绕太远的不换（见 deliveryImproves）
+        const deliveryBetter: boolean = RouteService.deliveryImproves(
+          ev, bestRemaining, bestClear, baseLenM)
+        const refineBetter: boolean = hitImproved || refineAdvanced
+          || (deliveryBetter && riskKey === RouteService.riskPlateauKey(refineHitIds))
+        const verdict: RoutePruneResult = RouteService.judgeCandidate(ev, bestRemaining)
+        logi('probe ' + probeTags[d] + '@' + probePt.latitude.toFixed(5) + ','
+          + probePt.longitude.toFixed(5) + ': ' + Math.round(r0Len) + 'm'
+          + ', head=' + dirLabel + '(N' + Math.round(firstN) + ',E' + Math.round(firstE) + ')'
+          + ', hits=' + ev.hitCount + ', clear='
+          + Math.round(Math.min(ev.clearM, 99999)) + 'm'
+          + ' [' + verdict.reason + ']'
+          + (riskChanged ? ' [refine risk: ' + refineHitIds.join(',')
+            + ' -> ' + ev.hitIds.join(',') + (refineAdvanced ? ', new' : ', already tried') + ']' : '')
+          + ' [road@probe=' + (headProbeRoad.length === 0 ? '?' : headProbeRoad.slice(0, 14))
+          + (headSnapped ? ' SNAPPED' : (headCrossed ? ' CROSSED' : '')) + ']'
+          + (hitImproved ? ' <<< BETTER' : ''))
+        if (!verdict.keep && !refineAdvanced) {
+          continue
+        }
+        if (deliveryBetter) {
+          bestRemaining = ev.hitCount
+          bestClear = ev.clearM
+          bestHitIds = ev.hitIds.slice()
+          bestRoute = r0
+          bestWaypoints = [probePt]
+          // 采纳了才记"这一侧已换路"：被否掉的候选不能用来证明"隔壁没路"。
+          if (headCrossed && pCl >= 0) {
+            headCrossedCluster = pCl
+            headCrossedSide = pSide
+            logi('probe ' + probeTags[d] + ': cluster ' + pCl + '/' + pSide
+              + ' crossed to "' + headProbeRoad.slice(0, 14) + '" — farther rungs skipped')
+          }
+        } else {
+          keepFar(ev, r0, [probePt], 'probe ' + probeTags[d])
+        }
+        if (refineBetter) {
+          refineRoute = r0
+          refineHitIds = ev.hitIds.slice()
+          refineRiskHistory.add(riskKey)
+        }
+        // （进图已挪到评估前，所有探测折线无条件进图，见上方注释）
+        if (bestRemaining === 0) {
+          break
+        }
+      }
+    }
+
+    // 两轮形态 × 左右两侧，每侧取净空最好的角度档
+    //
+    // 【侧别顺序按预判排】预判给出了明确推荐侧时，先试推荐侧：
+    // 每侧要扫 4~6 个角度档且每档都重规划，先试错侧会白烧 2~4 次预算。
+    // 预判分不出侧（0）时保持原来的"左先右后"顺序，不做无依据的猜测。
+    const sideOrder: Array<number> = [1, -1]
+    if (bearingPlan !== null) {
+      let leftVotes: number = 0
+      let rightVotes: number = 0
+      for (let i = 0; i < bearingPlan.bearings.length; i++) {
+        const cb: ClusterBearing = bearingPlan.bearings[i]
+        if (cb.preferredSide > 0) {
+          leftVotes += cb.viable ? 2 : 1
+        } else if (cb.preferredSide < 0) {
+          rightVotes += cb.viable ? 2 : 1
+        }
+      }
+      if (rightVotes > leftVotes) {
+        sideOrder[0] = -1
+        sideOrder[1] = 1
+      }
+      logi('legacy side order: ' + (sideOrder[0] > 0 ? 'L first' : 'R first')
+        + ' (bearing votes L=' + leftVotes + ' R=' + rightVotes + ')')
+    }
+    let switchToFinal: boolean = false
+    for (let round = 1; round <= AVOID_MAX_ROUNDS && !switchToFinal; round++) {
+      if (bestRemaining === 0 || plans >= maxPlans) {
+        break
+      }
       const spread: boolean = round === 2
-      const modeLabel: string = spread ? 'corridor' : 'bump'
-      for (let side = 0; side < 2; side++) {
-        const sideValue: number = side === 0 ? 1 : -1
-        // 偏移方向按角度扫描：0° = 正垂直偏移，正数为朝行进方向倾斜（斜向），
-        // 负数为朝后方倾斜。城区里"垂直方向"常常正好是小区/公园/水面落不了地，
-        // 原来只补试一个 36.87° 斜向，方向不合适就整侧放弃——这是"能避开却报失败"的
-        // another 主因。这里依次试几个角度，只要有一个方向造出途经点就先用它；
-        // 若造出的途经点净空不达标，再继续试下一个角度（净空差的方向大概率也绕不开）。
+      for (let side = 0; side < sideOrder.length && !switchToFinal; side++) {
+        if (bestRemaining === 0 || plans >= maxPlans) {
+          break
+        }
+        const sideValue: number = sideOrder[side]
         const anglesDeg: Array<number> = spread ? AVOID_SWEEP_ANGLES_SPREAD : AVOID_SWEEP_ANGLES_BUMP
         let strategy: AvoidStrategy | null = null
         for (let a = 0; a < anglesDeg.length; a++) {
+          // buildDetourWaypoints 每个角度档都要在折线上做偏移扫描 + 净空复算，
+          // 单档几十毫秒；每侧 4~6 档 × 2 侧 × 2 轮连着跑，中间不让帧就冻住
+          await yieldToUiIfDue('detour-angles')
           const s: AvoidStrategy = RouteService.buildDetourWaypoints(
-            base, pool, origin, destination, sideValue, [], spread, anglesDeg[a], spec)
-          totalStrategies++
+            base, pool, origin, destination, sideValue, fixed, spread, anglesDeg[a], spec,
+            endGuardM, knownRoads)
           if (s.waypoints.length === 0) {
+            logi('legacy round ' + round + ' side ' + (sideValue > 0 ? 'L' : 'R')
+              + ' angle ' + anglesDeg[a] + ': no waypoint')
             continue
           }
           if (strategy === null || s.clearM > strategy.clearM) {
             strategy = s
           }
-          if (s.clearM >= spec.waypointClearM) {
-            // 净空已经达标，没必要再试别的角度（第一个达标角度最接近原方向）
+          if (s.clearM >= WPT_ESCAPE_M) {
             break
           }
         }
-        if (strategy === null) {
-          logi('avoid plan round ' + round + ' (' + modeLabel + ') side '
-            + (side === 0 ? 'L' : 'R') + ': no usable waypoint in any angle, skip')
+        if (strategy === null || strategy.waypoints.length > detourBudget) {
+          logi('legacy round ' + round + ' side ' + (sideValue > 0 ? 'L' : 'R')
+            + ': strategy=' + (strategy === null ? 'null'
+              : 'wpt=' + strategy.waypoints.length + '/budget ' + detourBudget))
           continue
         }
-        const waypoints: Array<mapCommon.LatLng> = strategy.waypoints
-        const plan: RoutePlanResult = await this.planDrivingRoute(context, origin, destination, waypoints)
+        if (isWaypointRequestTried(strategy.waypoints, triedWaypointSets)) {
+          logi('legacy round ' + round + ' side ' + (sideValue > 0 ? 'L' : 'R')
+            + ': waypoint set already tried')
+          continue
+        }
+        triedWaypointSets.push(strategy.waypoints.slice())
+        plans++
+        const plan: RoutePlanResult = await this.planDrivingRoute(context, origin, destination,
+          fixed.concat(strategy.waypoints))
         if (!plan.serviceOk || plan.routes.length === 0) {
-          logi('avoid plan round ' + round + ' (' + modeLabel + ') side ' + (side === 0 ? 'L' : 'R')
-            + ': re-plan failed: ' + plan.message)
           continue
         }
-        // 【关键】可交付与否只看"重规划后实际路线的在拍点位数"，不看途经点净空。
-        // 途经点净空只说明那个点本身离摄像头远，navi 从它绕过去时其它路段照样可能撞点；
-        // 反之净空偏小的途经点，navi 算出来完全可能是条干净路线。
-        // 原来这里用 strategy.clearM < AVOID_CLEAR_HARD_MIN_M 直接 continue，
-        // 把"净空不够但实际路线更干净"的候选整条扔掉——这是"明明能避开却报失败"的主因之一。
-        usableStrategies++
-        // 已归零但净空还没达标：这次重规划花的是"找更远路线"的专项预算，与增量逼近同口径记账
-        if (bestRemaining === 0) {
-          clearSearchUsed++
-        }
-        // 同一组途经点可能返回多条过点方案，逐条评估：只要有一条更干净就采用它，
-        // 只看 routes[0] 会白白丢掉"同样绕过该点、但整体更干净"的那条。
+        RouteService.collectRoads(knownRoads, plan.routes)
+        // 新折线并入图：navi 补出的这条路可能就是图上缺的那条绕行通道。
+        // 但只收"不畸变"的——被途经点拽进小区院子的折线没有路网价值，
+        // 并入图只会让后续重搜在错误的路线上白费几秒。
+        const freshRoutes: Array<RoutePlanItem> = []
         for (let r = 0; r < plan.routes.length; r++) {
           const cand: RoutePlanItem = plan.routes[r]
-          const candActive: number = RouteService.activeCountOnPolyline(cand.polyline, pool)
-          const candRemaining: number = RouteService.countRemainingActiveOnRoute(cand.polyline, pool)
-          // 路线离最近在拍点位的最小距离：模式要求的净空下限就靠它衡量
-          const candClear: number = RouteService.nearestCameraDistanceMOnPolyline(cand.polyline, pool)
-          const slower: boolean = cand.durationSeconds > durationBudget
-          logi('avoid plan [' + spec.value + '] round ' + round + ' (' + modeLabel + ') side '
-            + (side === 0 ? 'L' : 'R') + ' angle ' + strategy.angleDeg + '° route[' + r
-            + ']: remaining ' + candRemaining + ' (170m ' + candActive + ') / base '
-            + baseRemainingAtStart + ' (170m ' + baseActiveCount + '), roadClear='
-            + Math.round(candClear) + 'm (need ' + spec.minClearM + '), wptClear='
-            + Math.round(strategy.clearM) + 'm, waypoints=' + waypoints.length + ', +'
-            + Math.round(cand.durationSeconds - base.durationSeconds) + 's' + (slower ? ' [slow]' : ''))
-          // 候选之间按 150 米口径比：优先"剩得更少"，再比"离点位更远"，最后比时长。
-          // 170 米宽松口径只用来确认"确实比基准好"，不作为胜出依据。
-          if (candRemaining < bestRemaining ||
-            (candRemaining === 0 && bestRemaining === 0 && candClear > bestClear) ||
-            (candRemaining === bestRemaining && candActive < bestActiveCount &&
-              RouteService.isBetterCandidate(candActive, cand, true, false, bestRoute, slower)) ||
-            (candRemaining === bestRemaining &&
-              RouteService.isBetterCandidate(candActive, cand, false, true, bestRoute, slower))) {
-            bestRemaining = candRemaining
-            bestActiveCount = candActive
-            bestClear = candClear
+          const lengthM: number = cand.distanceMeters > 0 ? cand.distanceMeters
+            : RouteService.polylineLengthM(cand.polyline)
+          const warpCheck: RouteWarpCheckResult = checkRouteWarp(cand.polyline, origin, destination)
+          if (warpCheck.warped) {
+            logi('legacy navi route[' + r + '] rejected as warped: ' + warpCheck.reason
+              + ' len=' + Math.round(warpCheck.routeLengthM)
+              + 'm ratio=' + warpCheck.lengthRatio.toFixed(2) + ', skip graph rebuild')
+            continue
+          }
+          freshRoutes.push(cand)
+          const ev: RouteEvaluation = evaluator.evaluate(cand.polyline)
+          // 中间断言：命中的轨迹还没被评估过就先判一次——
+          // freshRoutes 已经收下（并入图有价值，与它能不能交付无关），
+          // 但"值不值得作为交付候选 / 值不值得再重搜一次"由断言决定。
+          // 这里不再重复评估，直接把已有的 ev 交给断言判断阈值。
+          const riskChanged: boolean = RouteService.changesRiskPlateau(ev, bestRemaining, refineHitIds)
+          const riskKey: string = RouteService.riskPlateauKey(ev.hitIds)
+          const refineAdvanced: boolean = riskChanged && !refineRiskHistory.has(riskKey)
+          const hitImproved: boolean = ev.hitCount < bestRemaining
+          const deliveryBetter: boolean = RouteService.deliveryImproves(
+            ev, bestRemaining, bestClear, baseLenM)
+          const refineBetter: boolean = hitImproved || refineAdvanced
+            || (deliveryBetter && riskKey === RouteService.riskPlateauKey(refineHitIds))
+          const verdict: RoutePruneResult = RouteService.judgeCandidate(ev, bestRemaining)
+          if (refineAdvanced || hitImproved) {
+            // 命中下降或风险平台变化都应立即转向最新路线收尾，避免基础轮耗尽预算。
+            switchToFinal = true
+          }
+          logi('legacy navi route[' + r + ']: ' + Math.round(lengthM) + 'm, hits='
+            + ev.hitCount + ', clear=' + Math.round(Math.min(ev.clearM, 99999)) + 'm'
+            + ' [' + verdict.reason + ']'
+            + (riskChanged ? ' [refine risk: ' + refineHitIds.join(',')
+              + ' -> ' + ev.hitIds.join(',') + (refineAdvanced ? ', new' : ', already tried') + ']' : ''))
+          if (!verdict.keep && !refineAdvanced) {
+            continue
+          }
+          if (deliveryBetter) {
+            bestRemaining = ev.hitCount
+            bestClear = ev.clearM
+            bestHitIds = ev.hitIds.slice()
             bestRoute = cand
-            bestWaypoints = waypoints.slice()
+            bestWaypoints = strategy.waypoints.slice()
+          } else {
+            keepFar(ev, cand, strategy.waypoints.slice(), 'waypoint plan')
+          }
+          if (refineBetter) {
+            refineRoute = cand
+            refineHitIds = ev.hitIds.slice()
+            refineRiskHistory.add(riskKey)
           }
         }
-      }
-      // 【关键修正】原来这里有一条"鼓包轮覆盖了半数以上的簇 → 直接 break 跳过走廊轮"。
-      // 覆盖半数只说明"有一半的簇布上了途经点"，跟"整条路线是否归零"毫无关系：
-      // 明明走廊轮（不同偏移带、不同走向）能算出干净路线，却因为鼓包"看着还行"被提前掐断。
-      // 现在的退出条件是 searchSatisfied()：归零**且**净空达到本模式目标。
-      // 注意这里不能再写死 bestRemaining === 0 —— 那样一归零就停，
-      // 安全模式拿到的会是"贴着点位擦过去"的路线，三档模式结果完全一样。
-      if (searchSatisfied()) {
-        break
+        // 新道路是否直接变优与“组合后能否避开”是两件事：只要图实际变化就重搜
+        const graphChanged: boolean = freshRoutes.length > 0 && engine.addSourcesAndRebuild(freshRoutes)
+        if (graphChanged && bestRemaining > 0) {
+          const re: GraphCandidate | null = await engine.planFromGraph(2, 300)
+          // 畸变候选已在 planFromGraph 内部过滤（见 SmartRoutePlanningEngine.pickBest）
+          if (re !== null) {
+            const ev: RouteEvaluation = re.evaluation
+            const riskChanged: boolean = RouteService.changesRiskPlateau(ev, bestRemaining, refineHitIds)
+            const riskKey: string = RouteService.riskPlateauKey(ev.hitIds)
+            const refineAdvanced: boolean = riskChanged && !refineRiskHistory.has(riskKey)
+            const hitImproved: boolean = ev.hitCount < bestRemaining
+            const deliveryBetter: boolean = RouteService.deliveryImproves(
+              ev, bestRemaining, bestClear, baseLenM)
+            const refineBetter: boolean = hitImproved || refineAdvanced
+              || (deliveryBetter && riskKey === RouteService.riskPlateauKey(refineHitIds))
+            logi('graph re-search after navi fill: hits=' + ev.hitCount
+              + ', clear=' + Math.round(Math.min(ev.clearM, 99999)) + 'm'
+              + ', risk=' + ev.hitIds.join(',') + ', delivery=' + deliveryBetter
+              + ', refine=' + refineBetter + (riskChanged && !refineAdvanced ? ' (old platform)' : ''))
+            if (deliveryBetter) {
+              bestRemaining = ev.hitCount
+              bestClear = ev.clearM
+              bestHitIds = ev.hitIds.slice()
+              bestRoute = engine.toPlanItem(re, base)
+              bestWaypoints = []
+            } else {
+              keepFar(ev, engine.toPlanItem(re, base), [], 'graph re-search')
+            }
+            if (refineBetter) {
+              refineRoute = engine.toPlanItem(re, base)
+              refineHitIds = ev.hitIds.slice()
+              refineRiskHistory.add(riskKey)
+            }
+          }
+        }
+        if (bestRemaining === 0) {
+          break
+        }
+        if (switchToFinal) {
+          logi('legacy -> final early: new risk=' + refineHitIds.join(',')
+            + ', plans=' + plans + '/' + maxPlans)
+          break
+        }
       }
     }
 
-    // 【增量逼近】上面两轮是"对基准路线一次性布点"：一次布完所有簇的途经点，只能试一批。
-    // 城区密集路段往往需要"先绕开这一簇，再在新的路线上接着绕下一簇"——
-    // 一次布完的话，后面几簇的途经点会撞上前面绕出来的新路线，整批作废。
-    // 这里在已有最优解的基础上继续滚：拿"当前最优路线 + 已用途经点"重新布点，
-    // 只补还没消掉的那几簇，直到归零或用完 navi 的 5 个途经点预算。
+    // ── 收尾轮：针对"当前 refining 参考路线"上真正剩下的点位再绕一次 ──────────
     //
-    // 预算控制（每次重规划 = 一次网络请求，不能无限试）：
-    // - 轮内一旦发现"加上这批途经点后剩下的簇数不再减少"，就判定这个方向没戏，换下一个，
-    //   不把 4 个角度白跑一遍；
-    // - 全程最多 AVOID_REFINE_MAX_PLANS 次重规划（含上面两轮的次数），用完即止。
-    // - 归零后若净空还没达到本模式目标，用 AVOID_CLEAR_SEARCH_BUDGET 额外预算继续找更远的路。
-    for (let refine = 1; refine <= AVOID_REFINE_ROUNDS; refine++) {
-      if (searchSatisfied() || bestWaypoints.length >= AVOID_WAYPOINT_LIMIT) {
-        break
-      }
-      if (usableStrategies >= AVOID_REFINE_MAX_PLANS) {
-        logi('avoid refine stop: plan budget exhausted (' + usableStrategies + ')')
-        break
-      }
-      let improvedThisRound: boolean = false
-      for (let side = 0; side < 2; side++) {
-        if (searchSatisfied()) {
-          break
-        }
-        const sideValue: number = side === 0 ? 1 : -1
-        for (let m = 0; m < AVOID_REFINE_MODES.length; m++) {
-          if (searchSatisfied()) {
-            break
-          }
-          const spread: boolean = AVOID_REFINE_MODES[m]
-          const anglesDeg: Array<number> = spread ? AVOID_SWEEP_ANGLES_SPREAD : AVOID_SWEEP_ANGLES_BUMP
-          for (let a = 0; a < anglesDeg.length; a++) {
-            if (searchSatisfied() || usableStrategies >= AVOID_REFINE_MAX_PLANS) {
-              break
+    // 【为什么必须有这一轮】前两轮都是围绕**基准路线**的簇布点，但每轮
+    // 拿到的候选常常"绕出去了又绕回来"——失败点位已不在基准簇覆盖范围内
+    // （路线变了，命中位置也跟着变）。收尾轮以 refineRoute 为参考重新聚类，
+    // 只针对**真正没绕开的那些点位**布点，不再对已解决的簇反复试。
+    //
+    // 【预算从哪来】主补路和收尾共用 maxPlans；发现新风险平台会提前切入收尾。
+    // 收尾只受同一预算约束，每次都用最新 refineRoute 重新布点，风险从 A 变为 B 后，
+    // 下一次请求直接处理 B，不再继续消耗在已经解决的 A 上。
+    if (bestRemaining > 0 && plans < maxPlans) {
+      const remainHits: Array<RouteHit> = RouteService.activeHitsOnRoute(refineRoute, pool)
+      if (remainHits.length > 0) {
+        const remainClusters: Array<RiskCluster> =
+          sortClustersByWeight(analyzeRiskClusters(remainHits))
+        logi('final round: ' + remainClusters.length + ' remaining cluster(s) on refine route'
+          + ' (hits=' + remainHits.length + ', budget left=' + (maxPlans - plans) + ')'
+          + ', risk=' + refineHitIds.join(',') + ', ' + describeClusters(remainClusters))
+        let finalPlans: number = 0
+        for (let round = 1; round <= maxPlans && plans < maxPlans; round++) {
+          const spread: boolean = round >= 2
+          logi('final round ' + round + ' target: risk=' + refineHitIds.join(',')
+            + ', plans=' + plans + '/' + maxPlans)
+          for (let side = 0; side < sideOrder.length && plans < maxPlans; side++) {
+            const sideValue: number = sideOrder[side]
+            const anglesDeg: Array<number> = spread
+              ? AVOID_SWEEP_ANGLES_SPREAD : AVOID_SWEEP_ANGLES_BUMP
+            let strategy: AvoidStrategy | null = null
+            for (let a = 0; a < anglesDeg.length; a++) {
+              // 与 legacy 轮同样：每个角度档都是一次折线偏移 + 净空复算的同步块
+              await yieldToUiIfDue('final-detour-angles')
+              // 关键差别：参考路线传 refineRoute，不能被交付最优的旧风险路线覆盖
+              const s: AvoidStrategy = RouteService.buildDetourWaypoints(
+                refineRoute, pool, origin, destination, sideValue, fixed, spread,
+                anglesDeg[a], spec, endGuardM, knownRoads, true, spread)
+              if (s.waypoints.length === 0) {
+                continue
+              }
+              // 在角度扫描内部排除近重复请求，让下一轮预算落到不同通道，而不是直接跳过本侧。
+              if (isWaypointRequestTried(s.waypoints, triedWaypointSets)) {
+                logi('final round ' + round + ' side ' + (sideValue > 0 ? 'L' : 'R')
+                  + ' angle ' + anglesDeg[a] + ': near duplicate, try next angle')
+                continue
+              }
+              if (strategy === null || s.clearM > strategy.clearM) {
+                strategy = s
+              }
+              if (s.clearM >= WPT_ESCAPE_M) {
+                break
+              }
             }
-            // 快照当前最优的途经点：本轮内更新 bestWaypoints 时不能动摇正在用的这批
-            const priorWaypoints: Array<mapCommon.LatLng> = bestWaypoints.slice()
-            const curBest: RoutePlanItem = bestRoute
-            const s: AvoidStrategy = RouteService.buildDetourWaypoints(
-              curBest, pool, origin, destination, sideValue, priorWaypoints, spread,
-              anglesDeg[a], spec)
-            totalStrategies++
-            if (s.waypoints.length === 0) {
+            if (strategy === null || strategy.waypoints.length > detourBudget) {
               continue
             }
+            if (isWaypointRequestTried(strategy.waypoints, triedWaypointSets)) {
+              logi('final round ' + round + ' side ' + (sideValue > 0 ? 'L' : 'R')
+                + ': waypoint set already tried')
+              continue
+            }
+            triedWaypointSets.push(strategy.waypoints.slice())
+            plans++
+            finalPlans++
             const plan: RoutePlanResult = await this.planDrivingRoute(
-              context, origin, destination, s.waypoints)
+              context, origin, destination, fixed.concat(strategy.waypoints))
             if (!plan.serviceOk || plan.routes.length === 0) {
               continue
             }
-            usableStrategies++
-            // 已归零、但净空还没达到本模式目标：这次重规划花的是"找更远路线"的专项预算。
-            // 不记账的话这段搜索会一直撞 AVOID_REFINE_MAX_PLANS 的总额，
-            // 常规/激进档刚归零就把预算耗光，安全档再没机会绕远。
-            if (bestRemaining === 0) {
-              clearSearchUsed++
-            }
+            RouteService.collectRoads(knownRoads, plan.routes)
+            const fresh: Array<RoutePlanItem> = []
             for (let r = 0; r < plan.routes.length; r++) {
               const cand: RoutePlanItem = plan.routes[r]
-              const candRemaining: number = RouteService.countRemainingActiveOnRoute(cand.polyline, pool)
-              const candClear: number = RouteService.nearestCameraDistanceMOnPolyline(cand.polyline, pool)
-              logi('avoid refine [' + spec.value + '] ' + refine + ' side ' + (side === 0 ? 'L' : 'R')
-                + (spread ? ' spread' : ' bump') + ' angle ' + anglesDeg[a] + '° route[' + r
-                + ']: remaining ' + candRemaining + ' (best ' + bestRemaining
-                + '), clear=' + Math.round(candClear) + 'm (need ' + spec.minClearM
-                + '), waypoints=' + s.waypoints.length)
-              // 归零后还要比净空：同样"0 处"，净空更大的那条才算更安全（模式的意义就在这里）
-              const better: boolean = candRemaining < bestRemaining ||
-                (candRemaining === 0 && bestRemaining === 0 && candClear > bestClear)
-              if (better) {
-                bestRemaining = candRemaining
-                bestActiveCount = RouteService.activeCountOnPolyline(cand.polyline, pool)
-                bestClear = candClear
+              const warpCheck: RouteWarpCheckResult =
+                checkRouteWarp(cand.polyline, origin, destination)
+              if (warpCheck.warped) {
+                continue
+              }
+              fresh.push(cand)
+              const ev: RouteEvaluation = evaluator.evaluate(cand.polyline)
+              const riskChanged: boolean = RouteService.changesRiskPlateau(
+                ev, bestRemaining, refineHitIds)
+              const riskKey: string = RouteService.riskPlateauKey(ev.hitIds)
+              const refineAdvanced: boolean = riskChanged && !refineRiskHistory.has(riskKey)
+              const hitImproved: boolean = ev.hitCount < bestRemaining
+              const deliveryBetter: boolean = RouteService.deliveryImproves(
+                ev, bestRemaining, bestClear, baseLenM)
+              const refineBetter: boolean = hitImproved || refineAdvanced
+                || (deliveryBetter && riskKey === RouteService.riskPlateauKey(refineHitIds))
+              logi('final round ' + round + ' side ' + (sideValue > 0 ? 'L' : 'R')
+                + ' route[' + r + ']: hits=' + ev.hitCount
+                + ', clear=' + Math.round(Math.min(ev.clearM, 99999)) + 'm'
+                + (riskChanged ? ', refine risk=' + refineHitIds.join(',') + '->' + ev.hitIds.join(',')
+                  + (refineAdvanced ? ' (new)' : ' (already tried)') : ''))
+              if (deliveryBetter) {
+                bestRemaining = ev.hitCount
+                bestClear = ev.clearM
+                bestHitIds = ev.hitIds.slice()
                 bestRoute = cand
-                improvedThisRound = true
-                // 拷贝一份：s.waypoints 是本轮临时对象，下一轮可能复用/改写
-                bestWaypoints = s.waypoints.slice()
+                bestWaypoints = strategy.waypoints.slice()
+              } else {
+                keepFar(ev, cand, strategy.waypoints.slice(), 'final round plan')
+              }
+              if (refineBetter) {
+                refineRoute = cand
+                refineHitIds = ev.hitIds.slice()
+                refineRiskHistory.add(riskKey)
               }
             }
-          }
-        }
-      }
-      // 一整轮下来剩余簇数毫无进展：说明这个基准再怎么加途经点都压不下去，别白跑剩下的轮
-      if (!improvedThisRound) {
-        logi('avoid refine stop: no progress at round ' + refine + ', remaining=' + bestRemaining)
-        break
-      }
-    }
-
-    // 【串联绕行】前面所有阶段都有一处共同限制：同一次布点里所有途经点共用
-    // 一个 side（全左或全右）。可多段路线各段需要的偏移侧经常相反——
-    // 实测「育知路向南 → 同成街向西 → 育知西路向北 → 回南北路向东」这条能
-    // 完全避开的路线，育知路那段要往西偏、同成街那段要往南偏，整批布点
-    // 必然有一半落在错误一侧，两轮（鼓包/走廊）跑完都归不了零。
-    //
-    // 这里换一种滚法：每步只看"当前路线上还剩哪一簇"，单独给这一簇试左右两侧，
-    // 谁的净空好就用谁，立刻重规划，再用新路线去找下一簇。
-    // 相当于让算法自己"一段一段换路"，而不是一次性把所有偏移量算死。
-    if (!searchSatisfied()) {
-      for (let step = 1; step <= AVOID_CHAIN_MAX_STEPS; step++) {
-        if (searchSatisfied() || usableStrategies >= AVOID_REFINE_MAX_PLANS + AVOID_CHAIN_MAX_PLANS) {
-          break
-        }
-        // 再串一个就超 navi 的途经点上限了（push 前先判，不能等 push 完再发现）
-        if (bestWaypoints.length + 1 > AVOID_WAYPOINT_LIMIT) {
-          break
-        }
-        // 每步都基于"当前最优路线"重新找簇：上一步绕出来的新路线上，
-        // 原来那一簇可能已经消失，硬套旧弧长会去绕一段根本不存在的位置
-        const curHits: Array<RouteHit> = RouteService.collectHits(bestRoute, pool,
-          ROUTE_CAMERA_THRESHOLD_M)
-        if (curHits.length === 0) {
-          break
-        }
-        // 取第一个簇（按弧长最早）：先解决上路就先撞到的那一段，
-        // 顺序推进比"挑最大的簇"更稳定，也更容易让 navi 的途经点形成顺路。
-        // 簇边界同样交给 RiskAnalyzer，不再用固定 2500 米切。
-        const curClusters: Array<RiskCluster> = analyzeRiskClusters(curHits)
-        const groupHits: Array<RouteHit> = curClusters[0].hits
-        const anchorHit: RouteHit = groupHits[Math.floor(groupHits.length / 2)]
-        // 该簇左右两侧各试一次，取净空更好的那侧
-        let pickSide: number = 0
-        let pickCand: mapCommon.LatLng | null = null
-        let pickClear: number = -1
-        for (let sd = 0; sd < 2; sd++) {
-          const sideValue: number = sd === 0 ? 1 : -1
-          const cand: mapCommon.LatLng | null = RouteService.buildSingleDetour(
-            anchorHit, sideValue, pool, origin, destination, spec)
-          if (cand === null) {
-            continue
-          }
-          const clear: number = RouteService.nearestCameraDistanceM(cand, pool)
-          // 离已有途经点太近会让 navi 报"途经点过近"，这一侧直接不用
-          let tooClose: boolean = false
-          for (let w = 0; w < bestWaypoints.length; w++) {
-            if (distanceBetweenM(cand, bestWaypoints[w]) < AVOID_MIN_WAYPOINT_GAP_M) {
-              tooClose = true
+            const graphChanged: boolean = fresh.length > 0 && engine.addSourcesAndRebuild(fresh)
+            if (graphChanged && bestRemaining > 0) {
+              const re: GraphCandidate | null = await engine.planFromGraph(2, 300)
+              // 畸变候选已在 planFromGraph 内部过滤（见 SmartRoutePlanningEngine.pickBest）
+              if (re !== null) {
+                const ev: RouteEvaluation = re.evaluation
+                const riskChanged: boolean = RouteService.changesRiskPlateau(ev, bestRemaining, refineHitIds)
+                const riskKey: string = RouteService.riskPlateauKey(ev.hitIds)
+                const refineAdvanced: boolean = riskChanged && !refineRiskHistory.has(riskKey)
+                const hitImproved: boolean = ev.hitCount < bestRemaining
+                const deliveryBetter: boolean = RouteService.deliveryImproves(
+                  ev, bestRemaining, bestClear, baseLenM)
+                const refineBetter: boolean = hitImproved || refineAdvanced
+                  || (deliveryBetter && riskKey === RouteService.riskPlateauKey(refineHitIds))
+                logi('graph re-search after final fill: hits=' + ev.hitCount
+                  + ', clear=' + Math.round(Math.min(ev.clearM, 99999)) + 'm'
+                  + ', risk=' + ev.hitIds.join(',') + ', delivery=' + deliveryBetter
+                  + ', refine=' + refineBetter + (riskChanged && !refineAdvanced ? ' (old platform)' : ''))
+                if (deliveryBetter) {
+                  bestRemaining = ev.hitCount
+                  bestClear = ev.clearM
+                  bestHitIds = ev.hitIds.slice()
+                  bestRoute = engine.toPlanItem(re, base)
+                  bestWaypoints = []
+                } else {
+                  keepFar(ev, engine.toPlanItem(re, base), [], 'graph re-search after final fill')
+                }
+                if (refineBetter) {
+                  refineRoute = engine.toPlanItem(re, base)
+                  refineHitIds = ev.hitIds.slice()
+                  refineRiskHistory.add(riskKey)
+                }
+              }
+            }
+            if (bestRemaining === 0) {
               break
             }
           }
-          if (tooClose) {
+          if (bestRemaining === 0) {
+            break
+          }
+        }
+        logi('final round done: ' + finalPlans + ' plan(s), remaining=' + bestRemaining)
+      }
+    }
+
+    // ── 收尾补探：对"最终还剩下的点位"贴边问一次 navi ──────────────────────
+    //
+    // 【为什么必须单独一轮】开头的簇探针预算只有 2 次，会被"第一个挡路的簇"吃光，
+    // 真正卡住交付的那台点位一次都没被问过。实测：基础路线 offset=1m 命中
+    // json-cam-4757，两次探针全打在北边另一个簇上，最后仍以 4757 收场。
+    //
+    // 【为什么是贴边而不是绕远】点位常常就在路中线上（offset=1m），绕开它只需要
+    // 走旁边那条辅路/巷子——几十米的事。240 米的探针会得到几公里的绕行，
+    // 用户要的是"能避开就行"，不是"越绕越好"。所以这一轮只用近距档。
+    //
+    // 【预算给到 4 而不是 2】planClusterBearings 现在先给贴边档（22 米，主路旁那条
+    // 辅路），每簇两侧各一个点。预算是 2 时会被第一簇两侧吃光，万一辅路不在这一簇
+    // 对应的路段上，这一轮就白跑了。给 4 能覆盖"贴边档两侧 + 下一簇贴边档"，
+    // 仍是纯本地几何 + 最多 4 次 navi，代价可控。
+    if (bestRemaining > 0) {
+      await yieldToUiIfDue('final-near-probe')
+      const remHits: Array<RouteHit> =
+        RouteService.activeHitsOnRoute(bestRoute, pool)
+      if (remHits.length > 0) {
+        const remOthers: Array<mapCommon.LatLng> = []
+        for (let i = 0; i < pool.length; i++) {
+          const ap: mapCommon.LatLng | null = pool[i].aligned
+          if (ap !== null) {
+            remOthers.push(ap)
+          }
+        }
+        const remPlan: BearingPlan = planClusterBearings(
+          sortClustersByWeight(analyzeRiskClusters(remHits)), origin, destination, remOthers)
+        logi('final near probe: ' + remPlan.probePoints.length + ' target(s) for '
+          + remHits.length + ' remaining hit(s) [' + remPlan.summary + ']')
+        let probed: number = 0
+        const finProbeBudget: number = 4
+        // 【路名一变就停】递进档（12/22/35/55/80/120 米）的判据不是距离，是"跨出这条路没有"。
+        // 同一簇、同一侧：一旦有一档探出了与主路不同的路名，说明隔壁那条路已经找到了，
+        // 更远的档只会给出更长的绕行（实测 22 米没出育知东路，先探 240 米反而得到几公里绕行）。
+        // 所以记下"这个簇这一侧已经成功换路"，后续同簇同侧的更远档直接跳过。
+        // 判据为空串时（图搜索候选没有分段信息）不能当成"换了路"，必须继续往外探。
+        const mainRoadByIdx: Map<number, string> = new Map<number, string>()
+        let crossedCluster: number = -1
+        let crossedSide: number = 0
+        for (let i = 0; i < remPlan.probePoints.length && probed < finProbeBudget; i++) {
+          const pt: mapCommon.LatLng = remPlan.probePoints[i]
+          const clIdx: number = remPlan.probeClusterOf === undefined
+            ? -1 : remPlan.probeClusterOf[i]
+          const sideFlag: number = remPlan.probeSideOf === undefined ? 0 : remPlan.probeSideOf[i]
+          if (clIdx >= 0 && clIdx === crossedCluster && sideFlag === crossedSide) {
+            logi('final near probe: skip ' + clIdx + '/' + sideFlag
+              + ' — already crossed this road, farther rungs waste budget')
             continue
           }
-          if (clear > pickClear) {
-            pickClear = clear
-            pickCand = cand
-            pickSide = sideValue
+          if (isWaypointRequestTried([pt], triedWaypointSets)) {
+            continue
           }
-        }
-        if (pickCand === null) {
-          logi('avoid chain step ' + step + ': no candidate on either side, stop')
-          break
-        }
-        const nextWaypoints: Array<mapCommon.LatLng> = bestWaypoints.slice()
-        nextWaypoints.push(pickCand)
-        const plan: RoutePlanResult = await this.planDrivingRoute(
-          context, origin, destination, nextWaypoints)
-        if (!plan.serviceOk || plan.routes.length === 0) {
-          logi('avoid chain step ' + step + ': re-plan failed: ' + plan.message)
-          break
-        }
-        usableStrategies++
-        let progressed: boolean = false
-        for (let r = 0; r < plan.routes.length; r++) {
-          const cand: RoutePlanItem = plan.routes[r]
-          const candRemaining: number = RouteService.countRemainingActiveOnRoute(cand.polyline, pool)
-          const candClear: number = RouteService.nearestCameraDistanceMOnPolyline(cand.polyline, pool)
-          logi('avoid chain step ' + step + ' side ' + (pickSide > 0 ? 'L' : 'R')
-            + ' route[' + r + ']: remaining ' + candRemaining + ' (best ' + bestRemaining
-            + '), clear=' + Math.round(candClear) + 'm, wptClear=' + Math.round(pickClear)
-            + 'm, waypoints=' + nextWaypoints.length)
-          if (candRemaining < bestRemaining ||
-            (candRemaining === 0 && bestRemaining === 0 && candClear > bestClear)) {
-            bestRemaining = candRemaining
-            bestActiveCount = RouteService.activeCountOnPolyline(cand.polyline, pool)
-            bestClear = candClear
-            bestRoute = cand
-            bestWaypoints = nextWaypoints.slice()
-            progressed = true
+          triedWaypointSets.push([pt])
+          plans++
+          const cand: RoutePlanResult = await this.planDrivingRoute(
+            context, origin, destination, fixed.concat([pt]))
+          if (!cand.serviceOk || cand.routes.length === 0) {
+            continue
           }
-        }
-        if (!progressed) {
-          logi('avoid chain step ' + step + ': no improvement, stop')
-          break
+          probed++
+          const c0: RoutePlanItem = cand.routes[0]
+          // 辅路探针有没有被 navi 吸到辅路上：贴边档只有 22 米，若 navi 返回的折线
+          // 仍原路从设备旁边走（净空还是几米），说明这条侧向上根本没有独立道路，
+          // 该换另一侧，而不是加预算在这一侧重试。
+          const probeRoadName: string = RouteService.routeRoadNameAt(c0.roadSegments, pt)
+          // 【途经点生效校验】navi 对"路网上没有对应几何"的途经点是静默吸附的：
+          // 接口 success、折线完整，但压根没经过我们摆的那个点（它被拉回最近的主路）。
+          // 这一轮探针就白问了——不能当成"这条路探过了，不行"，否则会得出
+          // "辅路走不通"的假结论，实际是"根本没去辅路"。
+          const probeHit: RouteHit | null = RouteService.closestOnPolyline(
+            pt, c0.polyline, pt, undefined, undefined)
+          const probeGapM: number = probeHit === null ? Number.MAX_VALUE : probeHit.cameraOffsetM
+          const probeIgnored: boolean = probeGapM > WAYPOINT_ACCEPT_M
+          // 【这一档是不是真的换到了隔壁那条路】两个条件同时成立才算：
+          //   ① 途经点没被 navi 吸附回主路（gap ≤ 容差）；② 探针处的路名与主路不同。
+          // 主路名取自基准路线在同一位置的路名——它必须**每簇现取一次**，不能跨簇复用。
+          let roadNote: string = ''
+          let mainRoadName: string = ''
+          if (clIdx >= 0) {
+            const cached: string | undefined = mainRoadByIdx.get(clIdx)
+            if (cached === undefined) {
+              mainRoadName = bestRoute === null ? ''
+                : RouteService.routeRoadNameAt(bestRoute.roadSegments, pt)
+              mainRoadByIdx.set(clIdx, mainRoadName)
+            } else {
+              mainRoadName = cached
+            }
+          }
+          let crossed: boolean = false
+          if (probeIgnored) {
+            roadNote = ' [waypoint snapped back, verdict void]'
+          } else if (probeRoadName.length > 0 && mainRoadName.length > 0) {
+            if (probeRoadName === mainRoadName) {
+              roadNote = ' [same road as base, go farther]'
+            } else {
+              crossed = true
+              roadNote = ' [==> crossed to "' + probeRoadName.slice(0, 14) + '"]'
+            }
+          }
+          logi('final near probe #' + probed + ' cluster=' + clIdx + '/' + sideFlag
+            + ' road@probe=' + (probeRoadName.length === 0 ? '?' : probeRoadName.slice(0, 18))
+            + ' vs base=' + (mainRoadName.length === 0 ? '?' : mainRoadName.slice(0, 18))
+            + ' gap=' + (probeIgnored ? '>' + WAYPOINT_ACCEPT_M + 'm IGNORED' : Math.round(probeGapM) + 'm')
+            + roadNote)
+          const warp: RouteWarpCheckResult = checkRouteWarp(c0.polyline, origin, destination)
+          if (warp.warped) {
+            logi('final near probe #' + probed + ': warped, skip')
+            continue
+          }
+          // 折线先进图：这一轮问出来的那条"贴着的路"就是后面定向禁行的解空间
+          engine.addSourcesAndRebuild([c0])
+          const ev: RouteEvaluation = evaluator.evaluate(c0.polyline)
+          // 命中更少但多绕太远的不采纳：这一轮问的是"贴着走的下一条路"，
+          // 正常只多几十米。实测基准 2285m，成功那条 2354m（+69m）；
+          // 同一轮另一侧给出的 3103m 就该被挡住。
+          const adopt: boolean = RouteService.deliveryImproves(
+            ev, bestRemaining, bestClear, baseLenM)
+          logi('final near probe #' + probed + '@' + pt.latitude.toFixed(5) + ','
+            + pt.longitude.toFixed(5) + ': ' + Math.round(ev.lengthM) + 'm hits=' + ev.hitCount
+            + ' clear=' + Math.round(Math.min(ev.clearM, 99999)) + 'm'
+            + (probeIgnored ? ' [途经点被 navi 吸附回主路，这次没真正探到，结论不作数]' : '')
+            + (adopt ? ' <<< BETTER'
+              : (ev.hitCount < bestRemaining ? ' [命中更少但超里程预算，不采纳]' : '')))
+          if (adopt) {
+            bestRemaining = ev.hitCount
+            bestClear = ev.clearM
+            bestHitIds = ev.hitIds.slice()
+            bestRoute = c0
+            bestWaypoints = [pt]
+            // 只有"这条候选被采纳"时才认定换路成功：没采纳的候选要么绕太远、要么没更好，
+            // 用它去掐掉同簇更远的档，等于用一条被否掉的路证明"隔壁没路"。
+            if (crossed && clIdx >= 0) {
+              crossedCluster = clIdx
+              crossedSide = sideFlag
+              logi('final near probe: cluster ' + clIdx + '/' + sideFlag
+                + ' crossed — farther rungs on this side will be skipped')
+            }
+          } else {
+            keepFar(ev, c0, [pt], 'final near probe #' + probed)
+          }
+          if (bestRemaining === 0) {
+            break
+          }
         }
       }
     }
 
-    const baseDurationS: number = base.durationSeconds
-    // 交付判据用 150 米口径（和界面"途经 N 点"、红圈完全同口径）：
-    // bestRemaining 每轮候选比较时就已按该口径维护，这里直接用它。
-    // 曾经用 AVOID_SCORE_THRESHOLD_M（170 米）判"能否交付"，于是出现
-    // "150~170 米这一圈剩下的点位不算数"——界面按 150 米照样标红圈，
-    // 却报"规划成功 / 避开 N 处"，用户看到的就是"明明没避开还说成功"。
+    // ── 最后一搏：把"真正剩下的那几个点位"设成禁区，在图上再搜一次 ────────────
     //
-    // 模式净空是第二个必要条件：整条路线离最近在拍点位还要 ≥ spec.minClearM。
-    // 安全模式 300 / 常规 180 / 激进 80——三种模式都要求"路线安全"，
-    // 只是安全的尺度不同，所以任何一档都不允许"贴着点位走"冒充成功。
+    // 【为什么放在 navi 之后而不是之前】前面所有轮次都在用"布途经点 → 让 navi 重算"
+    // 的方式要新路，每次 2~4 秒；这里是一次纯本地的图搜索，几十毫秒。
+    // 到这一步图已经被 navi 补过好几轮（新折线都并进去了），覆盖范围是全程最大的，
+    // 定向禁行在这个图上最有可能一次搜出解——而且不花网络请求。
     //
-    // 注意 bestClear 只在"候选被接受"时更新，而接受条件里有一条是
-    // "归零后净空更大"。因此若最终 bestRemaining === 0 但 bestClear 偏低，
-    // 说明确实没找到更远的干净路线——如实报失败，让用户换更激进/更宽松的模式或换时段。
-    // 这里对当前最优路线重新算一次净空，防止上面的增量维护与真实值漂移。
-    const deliveredClear: number = RouteService.nearestCameraDistanceMOnPolyline(
-      bestRoute.polyline, pool)
-    if (bestRoute === base || bestRemaining > 0 || deliveredClear < spec.minClearM) {
-      const clearShort: boolean = bestRemaining === 0 && deliveredClear < spec.minClearM
+    // 【为什么只禁 bestHitIds】这是"当前最好路线上真正剩下的点位"（交付口径 + 拍向）。
+    // 禁掉它们再搜，等于直接问"有没有一条路能绕开这几台设备"；
+    // 禁得越少，解空间越大，搜出来的路线越短。
+    if (bestRemaining > 0 && bestHitIds.length > 0
+      && bestHitIds.length <= AVOID_TARGETED_BAN_MAX) {
+      await yieldToUiIfDue('targeted-ban-final')
+      const targeted: GraphCandidate | null =
+        await engine.planAvoidingCameras(bestHitIds, AVOID_TARGETED_BAN_K, 300)
+      if (targeted === null) {
+        logi('final targeted ban: no usable candidate (banned ' + bestHitIds.length + ': '
+          + bestHitIds.join(',') + ')')
+      } else {
+        // 里程容忍度与第一级同一口径：只少经过一台设备却多绕三公里，不值得交付
+        const bestLenM: number = RouteService.polylineLengthM(bestRoute.polyline)
+        const extraM: number = targeted.evaluation.lengthM - bestLenM
+        const allowanceM: number = Math.min(bestLenM * AVOID_TARGETED_MAX_EXTRA_RATIO,
+          AVOID_TARGETED_MAX_EXTRA_M)
+        const accepted: boolean = targeted.evaluation.hitCount === 0 && extraM <= allowanceM
+        logi('final targeted ban: hits ' + bestRemaining + ' -> '
+          + targeted.evaluation.hitCount + ', ' + Math.round(targeted.evaluation.lengthM) + 'm'
+          + ' (+' + Math.round(extraM) + 'm / allowed ' + Math.round(allowanceM) + 'm)'
+          + ' (banned ' + bestHitIds.length + ')'
+          + (accepted ? ' <<< ADOPTED' : ' (not adopted)'))
+        if (accepted) {
+          bestRemaining = 0
+          bestClear = targeted.evaluation.clearM
+          bestHitIds = []
+          bestRoute = engine.toPlanItem(targeted, base)
+          bestWaypoints = []
+        } else {
+          keepFar(targeted.evaluation, engine.toPlanItem(targeted, base), [], 'final targeted ban')
+        }
+      }
+    }
+
+
+    const deliveredClear: number = bestClear
+    const deliveredWarp: RouteWarpCheckResult = checkRouteWarp(bestRoute.polyline, origin, destination)
+    // 常规档没找到、但留有一条"绕远全避开"的路线：交付它（同样算已避开）
+    if (bestRemaining > 0 && farRoute !== null) {
+      const farOnly: RoutePlanItem = farRoute
+      const farWarp: RouteWarpCheckResult = checkRouteWarp(farOnly.polyline, origin, destination)
+      if (!farWarp.warped && RouteService.polylinePassesWaypoints(farOnly.polyline, fixed)) {
+        const farLenM: number = RouteService.polylineLengthM(farOnly.polyline)
+        RouteService.markDeliveredClean(farOnly, baseEval.hitCount)
+        logi('avoid plan [' + spec.value + '] delivered as far detour: ' + Math.round(farLenM)
+          + 'm (base ' + Math.round(baseLenM) + 'm), navi plans=' + plans + '/' + maxPlans)
+        return {
+          route: farOnly,
+          evaluatedRoute: farOnly,
+          success: true,
+          baseActiveCount: baseEval.hitCount,
+          routeActiveCount: 0,
+          waypoints: farWaypoints,
+          failedClusters: [],
+          mode: spec.value,
+          minClearM: farClearM,
+          requiredClearM: spec.minClearM,
+          validation: validator.validate(farOnly.polyline),
+          farDetour: true,
+          extraRatio: baseLenM > 0 ? farLenM / baseLenM - 1 : 0
+        }
+      }
+    }
+    const bestPassesFixed: boolean = RouteService.polylinePassesWaypoints(bestRoute.polyline, fixed)
+    if (bestRoute === base || bestRemaining > 0 || deliveredWarp.warped || !bestPassesFixed) {
       logi('avoid plan [' + spec.value + '] failed: remaining ' + bestRemaining
-        + (clearShort ? ', clear ' + Math.round(deliveredClear) + 'm < need '
-          + spec.minClearM + 'm' : '')
-        + ' active cameras (base ' + baseActiveCount + ', best attempt ' + bestActiveCount
-        + ' by wider threshold, strategies=' + totalStrategies + ', usable=' + usableStrategies
-        + '), ' + (Date.now() - t0) + 'ms')
+        + ' (base ' + baseEval.hitCount + '), clear='
+        + Math.round(Math.min(deliveredClear, 99999)) + 'm, navi plans=' + plans
+        + '/' + maxPlans + ', pool=' + poolSize
+        + (deliveredWarp.warped ? ', warped=' + deliveredWarp.reason : '')
+        + (!bestPassesFixed ? ', fixed waypoint missed' : ''))
+      // 失败归因：区分"还能绕"和"绕不了"，避免下次对着同一批点位反复空烧预算。
+      RouteService.explainUnavoidable(bestRoute, pool, destination)
       return {
         route: null,
         evaluatedRoute: bestRoute,
         success: false,
-        baseActiveCount: baseActiveCount,
+        baseActiveCount: baseEval.hitCount,
         routeActiveCount: bestRemaining,
         waypoints: [],
-        failedClusters: RouteService.collectFailedClusters(
-          bestRoute === base ? base : bestRoute, pool),
+        failedClusters: RouteService.collectFailedClusters(bestRoute, pool),
         mode: spec.value,
         minClearM: deliveredClear,
-        requiredClearM: spec.minClearM
+        requiredClearM: spec.minClearM,
+        validation: validator.validate(bestRoute.polyline)
       }
     }
-    // 徽标口径与红圈、交付判据保持一致：只统计"拍向与行进方向不冲突"的在拍点位
-    bestRoute.cameraCount = RouteService.countRemainingActiveOnRoute(bestRoute.polyline, pool)
+    bestRoute.cameraCount = 0
     bestRoute.isAvoiding = true
     bestRoute.avoidFailed = false
-    bestRoute.avoidedCount = baseActiveCount - bestRemaining
+    bestRoute.avoidedCount = baseEval.hitCount
     bestRoute.remainingActiveCameras = 0
-    const success: boolean = true
-    logi('avoid plan [' + spec.value + '] done: success=' + success + ', active cameras '
-      + baseActiveCount + ' -> ' + bestActiveCount + ', clear=' + Math.round(deliveredClear)
-      + 'm, waypoints=' + bestWaypoints.length + ', +'
-      + Math.round(bestRoute.durationSeconds - baseDurationS) + 's, ' + (Date.now() - t0) + 'ms')
     return {
       route: bestRoute,
       evaluatedRoute: bestRoute,
-      success: success,
-      baseActiveCount: baseActiveCount,
-      routeActiveCount: bestRemaining,
+      success: true,
+      baseActiveCount: baseEval.hitCount,
+      routeActiveCount: 0,
       waypoints: bestWaypoints,
       failedClusters: [],
       mode: spec.value,
       minClearM: deliveredClear,
-      requiredClearM: spec.minClearM
+      requiredClearM: spec.minClearM,
+      validation: validator.validate(bestRoute.polyline)
     }
   }
 
   /**
-   * 候选优劣判定：在拍点位更少者胜；持平看时长（含超预算惩罚）。
-   * 只有"在拍点位严格更少"才可能压过一条超预算的慢路线——优先真避开，
-   * 其次才是快；超预算的候选不参与"持平看时长"的竞争。
+   * 失败归因：把"绕不开"的原因说清楚，而不是只报一个 remaining 数字。
+   *
+   * 【为什么需要】实测城区有一类点位几何上就绕不开：摄像头紧贴终点所在那
+   * 条路的边（offset 4 米级），而它距终点只剩不到 200 米。任何绕行方案最后
+   * 都得回到这条路进终点，于是必然经过它。此时继续加轮次、加预算都是空烧，
+   * 日志里应该明确写出"这是终点贴身点位，靠改路线解决不了"，而不是让后续
+   * 排查误以为算法没努力。
+   *
+   * 判定三条件同时成立才算不可绕：
+   *   ① 点位距终点直线距离 < UNROUTE_END_NEAR_M；
+   *   ② 点位横向偏移 < UNROUTE_OFFSET_M（贴在路上，不在侧后方）；
+   *   ③ 点位在路线上处于最后 UNROUTE_END_TAIL_RATIO 的比例内。
    */
-  private static isBetterCandidate(active: number, cand: RoutePlanItem,
-    fewerActive: boolean, tieActive: boolean, best: RoutePlanItem, slower: boolean): boolean {
-    if (fewerActive) {
-      return true
+  private static explainUnavoidable(route: RoutePlanItem,
+    pool: Array<CameraCandidate>, destination: mapCommon.LatLng): void {
+    const hits: Array<RouteHit> = RouteService.activeHitsOnRoute(route, pool)
+    if (hits.length === 0) {
+      return
     }
-    if (!tieActive || slower) {
-      return false
+    const totalM: number = RouteService.polylineLengthM(route.polyline)
+    let unavoidable: number = 0
+    for (let i = 0; i < hits.length; i++) {
+      const h: RouteHit = hits[i]
+      const toDestM: number = distanceBetweenM(h.camera, destination)
+      const inTail: boolean = totalM > 0 && h.arclenM >= totalM * (1 - UNROUTE_END_TAIL_RATIO)
+      if (toDestM < UNROUTE_END_NEAR_M && h.cameraOffsetM < UNROUTE_OFFSET_M && inTail) {
+        unavoidable++
+        logi('unavoidable hit ' + (i + 1) + ': 距终点 ' + Math.round(toDestM)
+          + 'm, 距路面 ' + Math.round(h.cameraOffsetM) + 'm, 位于末段 '
+          + Math.round(totalM - h.arclenM) + 'm — 终点贴身点位，绕行无法生效')
+      }
     }
-    const tieLimitS: number = best.durationSeconds * AVOID_TIE_DURATION_FACTOR + 120
-    return cand.durationSeconds <= tieLimitS && cand.durationSeconds < best.durationSeconds
+    if (unavoidable > 0) {
+      logi('FAILURE CAUSE: ' + unavoidable + '/' + hits.length
+        + ' 处命中是终点/起点贴身点位（距端点 < ' + Math.round(UNROUTE_END_NEAR_M)
+        + 'm 且距路面 < ' + Math.round(UNROUTE_OFFSET_M) + 'm），'
+        + '继续增加绕行轮次无效，需移动起终点或在端点侧放宽判定')
+    } else {
+      logi('FAILURE CAUSE: ' + hits.length + ' 处命中均非端点贴身点位，'
+        + '属于可绕但未找到通道——可加大 AVOID_LEGACY_MAX_PLANS 或补充路网')
+    }
   }
 
   /**
-   * 折线 radiusM 范围内、与行进方向相关的在拍点位数。
-   * 【为什么按方向过滤】与红圈、交付判据必须同一口径：只看距离不看拍向的话，
-   * 背对镜头（拍不到）的点位仍会把结果判成"没避开"，出现"红圈没画却报失败"的自相矛盾。
-   */
-  private static relevantActiveCount(polyline: Array<mapCommon.LatLng>,
-    pool: Array<CameraCandidate>, radiusM: number): number {
-    return RouteService.activeHitsOnPolyline(polyline, pool, radiusM).length
-  }
-
-  /** 折线 170 米范围内相关的在拍点位数（搜索用宽松口径：决定候选往哪找，不用于判成功） */
-  private static activeCountOnPolyline(polyline: Array<mapCommon.LatLng>,
-    pool: Array<CameraCandidate>): number {
-    return RouteService.relevantActiveCount(polyline, pool, AVOID_SCORE_THRESHOLD_M)
-  }
-
-  /**
-   * 路线自身上还剩几处相关的在拍点位（150 米口径）。
+   * 路线自身上还剩几处相关的在拍点位（交付判据口径）。
    * 这是唯一的交付判据：与界面"途经 N 点"徽标、失败红圈完全同口径。
    */
   static countRemainingActiveOnRoute(polyline: Array<mapCommon.LatLng>,
-    pool: Array<CameraCandidate>): number {
-    return RouteService.relevantActiveCount(polyline, pool, ROUTE_CAMERA_THRESHOLD_M)
+    pool: Array<CameraCandidate>, roadSegments?: Array<RouteSegment>): number {
+    return RouteService.evaluateAvoidMetrics(polyline, pool, roadSegments).remaining
+  }
+
+  /** 手动途经点是硬约束：只改变方向或仍吸附在主路上的折线都不算经过。 */
+  static polylinePassesWaypoints(polyline: Array<mapCommon.LatLng>,
+    waypoints: Array<mapCommon.LatLng>): boolean {
+    for (let w = 0; w < waypoints.length; w++) {
+      const near: RouteHit | null = RouteService.closestOnPolyline(
+        waypoints[w], polyline, waypoints[w], undefined, undefined)
+      const missM: number = near === null ? Number.MAX_VALUE : near.cameraOffsetM
+      if (missM > WAYPOINT_ACCEPT_M) {
+        return false
+      }
+    }
+    return true
+  }
+
+  /** 滤掉静默忽略手动途经点的候选，避免它们进入方案列表或参与最终交付。 */
+  static routesPassingWaypoints(routes: Array<RoutePlanItem>,
+    waypoints: Array<mapCommon.LatLng>): Array<RoutePlanItem> {
+    if (waypoints.length === 0) {
+      return routes
+    }
+    const out: Array<RoutePlanItem> = []
+    for (let i = 0; i < routes.length; i++) {
+      if (RouteService.polylinePassesWaypoints(routes[i].polyline, waypoints)) {
+        out.push(routes[i])
+      }
+    }
+    return out
   }
 
   /**
-   * 整条路线离最近一个"相关"在拍点位的最小距离（米）——即"路线净空"。
-   * 这是规划模式的度量口径：安全模式要求 ≥300 米、常规 ≥180、激进 ≥80。
-   * 用 AVOID_CLEAR_MAX_RADIUS_M（比任何模式的 minClearM 都大）当匹配半径，
-   * 保证"净空不够"能如实算出来；连这个半径内都没有相关点位时返回极大值。
-   * 拍向无关的点位不参与净空：它不会被拍到，不该逼着算法把路线推得更远。
+   * 折线几何指纹：抽样若干顶点，按约 1 米精度拼串。
+   * 用途是判断"两次规划是不是同一条路"——不同种子、不同偏移侧经常规划出
+   * 完全相同的路线，不去重的话束搜索的宽度会被重复项占满，等于没做。
+   * 抽样上限 24 个顶点：路线越长抽得越稀，只求区分不同路线，不求精确比对。
    */
-  static nearestCameraDistanceMOnPolyline(polyline: Array<mapCommon.LatLng>,
-    pool: Array<CameraCandidate>): number {
-    if (polyline.length < 2) {
-      return Number.MAX_VALUE
+  /** 折线总长（米）：沿顶点累加。用于算"某点之后还剩多少路" */
+  private static polylineLengthM(polyline: Array<mapCommon.LatLng>): number {
+    let total: number = 0
+    for (let i = 0; i + 1 < polyline.length; i++) {
+      total += distanceBetweenM(polyline[i], polyline[i + 1])
     }
-    let min: number = Number.MAX_VALUE
+    return total
+  }
+
+  /**
+   * 两条 navi 方案是否"其实是同一条路"。
+   *
+   * 判据：里程相对差 ≤ NEAR_SAME_LEN_RATIO **且** 时长差 ≤ NEAR_SAME_DURATION_S。
+   *
+   * 典型场景：同一个终点，navi 给出"最后一段走主路"和"最后一段进辅路"两条，
+   * 里程差几十米、时长差十几秒，全览视图下两条线基本重合。
+   * 这种方案并排展示只会让人以为重复，合并掉即可。
+   *
+   * 不误合并的保障：里程接近但走完全不同走廊时（一条高速、一条市区小路），
+   * 时长通常差几分钟，第二道条件会拦住。
+   */
+  static isNearSameRoute(a: RoutePlanItem, b: RoutePlanItem): boolean {
+    if (a.distanceMeters <= 0 || b.distanceMeters <= 0) {
+      return false
+    }
+    const longer: number = Math.max(a.distanceMeters, b.distanceMeters)
+    const lenDiffRatio: number = Math.abs(a.distanceMeters - b.distanceMeters) / longer
+    if (lenDiffRatio > NEAR_SAME_LEN_RATIO) {
+      return false
+    }
+    return Math.abs(a.durationSeconds - b.durationSeconds) <= NEAR_SAME_DURATION_S
+  }
+
+  static polylineSigOf(polyline: Array<mapCommon.LatLng>): string {
+    if (polyline.length === 0) {
+      return ''
+    }
+    const step: number = Math.max(1, Math.floor(polyline.length / 24))
+    let sig: string = polyline.length + ':'
+    for (let i = 0; i < polyline.length; i += step) {
+      sig += polyline[i].latitude.toFixed(5) + ',' + polyline[i].longitude.toFixed(5) + ';'
+    }
+    return sig
+  }
+
+  /**
+   * 一趟几何遍历同时算出路线的三项评估指标（原来交付口径剩余、宽松口径数、
+   * 净空三个口径各扫一遍池子，每个候选路线都要重复三遍全折线投影）：
+   * - remaining：会被拍到的在拍点位数（交付判据，同红圈/徽标口径：单向扇形 / 双向圆）；
+   * - activeWide：AVOID_SCORE_THRESHOLD_M 宽松口径相关在拍点位数（搜索时挑候选用，不判成败）；
+   * - nearestClearM：路线净空，封顶 AVOID_CLEAR_MAX_RADIUS_M。
+   *
+   * 【为什么按方向过滤】与红圈、交付判据必须同一口径：只看距离不看拍向的话，
+   * 背对镜头（拍不到）的点位仍会把结果判成"没避开"，出现"红圈没画却报失败"的自相矛盾。
+   *
+   * 【包围盒粗筛】折线包围盒按 AVOID_CLEAR_MAX_RADIUS_M 外扩后仍在外面的点位，
+   * 三个口径都不可能命中，整段跳过——粗筛只剔除绝不可能命中的点位，不筛临界点位。
+   */
+  private static evaluateAvoidMetrics(polyline: Array<mapCommon.LatLng>,
+    pool: Array<CameraCandidate>,
+    roadSegments?: Array<RouteSegment>): RouteAvoidMetrics {
+    const metrics: RouteAvoidMetrics = {
+      remaining: 0, activeWide: 0, nearestClearM: Number.MAX_VALUE, softCost: 0
+    }
+    if (polyline.length < 2) {
+      return metrics
+    }
+    // 同 matchCamerasOnRoute：先按池子反剪，再抽稀。长距离路线（外地→北京）
+    // 不裁的话，主线程同步投影被看门狗强杀（实测 5s+，触发 THREAD_BLOCK_6S）。
+    const clipped: Array<mapCommon.LatLng> = clipPolylineToPool(
+      polyline, pool, MATCH_POLYLINE_POOL_CLIP_RADIUS_M)
+    if (clipped.length < 2) {
+      // 整条路线都不在任何点位覆盖区附近：如实返回 0 命中
+      return metrics
+    }
+    // 长距离激进抽稀：>50km 压到 300 点，否则池子 × 1500 仍是百万级投影
+    const clippedLenM: number = RouteService.polylineLengthM(clipped)
+    const maxPts: number = clippedLenM > MATCH_LONG_HAUL_LENGTH_M
+      ? MATCH_POLYLINE_LONG_HAUL_POINTS : MATCH_POLYLINE_MAX_POINTS
+    const line: Array<mapCommon.LatLng> = decimatePolyline(clipped, maxPts)
+    const bbox: PolylineBBox | null = RouteService.bboxOf(line)
     for (let i = 0; i < pool.length; i++) {
       const aligned: mapCommon.LatLng | null = pool[i].aligned
       if (aligned === null) {
         continue
       }
       const status: CameraPointStatus | undefined = pool[i].data.pointStatus
-      if (status !== undefined && status === CameraPointStatus.INACTIVE) {
+      if (!shouldAvoidCamera(status)) {
         continue
       }
-      // 一次投影同时得到"距离"和"行进方向"，不用先算距离再算一遍
-      const hit: RouteHit | null = RouteService.closestOnPolyline(aligned, polyline)
-      if (hit === null || hit.cameraOffsetM >= min) {
+      if (bbox !== null && !RouteService.withinExpandedBBox(aligned, bbox, AVOID_CLEAR_MAX_RADIUS_M)) {
         continue
       }
-      // 距离更近，但要先确认这台设备拍不拍这个方向：
-      // 背对镜头的点位拍不到，不该逼着算法把路线推得更远
-      if (!RouteService.isDirectionRelevant(pool[i].data.captureDirection,
-        hit.dirEast, hit.dirNorth)) {
+      // 一次投影同时得到"距离 + 行进方向"：三个指标全从它派生，不再各扫一遍
+      const hit: RouteHit | null = RouteService.closestOnPolyline(aligned, line,
+        aligned, undefined, pool[i].data.captureDirection)
+      if (hit === null) {
         continue
       }
-      min = hit.cameraOffsetM
+      // 最近点不在视野时，仍需检查线段内部进入视野的候选点。
+      if (!RouteService.isDirectionRelevant(hit)) {
+        continue
+      }
+      // 主路/辅路：设备在另一条平行车道上时不算命中（详见 sameCarriageway）。
+      // 传摄像头本体坐标：几何判据要的是"设备横向偏移"，不是"投影点距设备多远"——
+      // hit.point 是投影点，两者在压线场景下恰好相反（投影点 4m、设备可能偏离 20m）。
+      // 只有调用方给了分段路名才生效路名判据——图搜索候选没有分段信息。
+      if (!RouteService.sameCarriageway(roadSegments, hit.point, pool[i].data.title,
+        hit.camera)) {
+        continue
+      }
+      if (hit.cameraOffsetM < metrics.nearestClearM) {
+        metrics.nearestClearM = Math.min(hit.cameraOffsetM, AVOID_CLEAR_MAX_RADIUS_M)
+      }
+      // 过了方向关就是"会被拍到"（位置关已含在 isDirectionRelevant 里：单向扇形 / 双向圆）
+      metrics.remaining++
+      if (hit.cameraOffsetM <= AVOID_SCORE_THRESHOLD_M) {
+        metrics.activeWide++
+        // 软代价只在宽松口径内累加：这个距离段才是"绕得开但还不够远"的可优化区，
+        // 远超 170 米的点位对当前搜索没有指引意义，累进来反而掩盖近处的进展
+        const penaltyM: number = AVOID_SCORE_THRESHOLD_M - Math.min(hit.cameraOffsetM,
+          AVOID_SCORE_THRESHOLD_M)
+        metrics.softCost += Math.min(penaltyM, AVOID_SOFT_PENALTY_CAP_M)
+      }
     }
-    return min
+    return metrics
   }
 
-  /** 折线 radiusM 范围内相关的在拍点位命中（弧长升序） */
-  private static activeHitsOnPolyline(polyline: Array<mapCommon.LatLng>,
-    pool: Array<CameraCandidate>, radiusM: number): Array<RouteHit> {
-    return RouteService.collectHits(RouteService.wrapPolyline(polyline), pool, radiusM)
+  /** 折线的经纬度包围盒（空折线为 null） */
+  private static bboxOf(polyline: Array<mapCommon.LatLng>): PolylineBBox | null {
+    if (polyline.length === 0) {
+      return null
+    }
+    let minLat: number = polyline[0].latitude
+    let maxLat: number = polyline[0].latitude
+    let minLon: number = polyline[0].longitude
+    let maxLon: number = polyline[0].longitude
+    for (let i = 1; i < polyline.length; i++) {
+      if (polyline[i].latitude < minLat) {
+        minLat = polyline[i].latitude
+      } else if (polyline[i].latitude > maxLat) {
+        maxLat = polyline[i].latitude
+      }
+      if (polyline[i].longitude < minLon) {
+        minLon = polyline[i].longitude
+      } else if (polyline[i].longitude > maxLon) {
+        maxLon = polyline[i].longitude
+      }
+    }
+    return { minLat: minLat, maxLat: maxLat, minLon: minLon, maxLon: maxLon }
+  }
+
+  /**
+   * 包围盒按 radiusM（米）外扩后是否仍包含 p。
+   * 经度方向余弦取盒沿 |纬度| 最小处（余弦最大 → 外扩最宽），宁可多算不漏算：
+   * 粗筛只允许把"绝不可能命中"的点位跳过，不允许把临界点位筛掉。
+   */
+  private static withinExpandedBBox(p: mapCommon.LatLng, bbox: PolylineBBox,
+    radiusM: number): boolean {
+    const dLat: number = radiusM / (DEG_TO_RAD * EARTH_RADIUS_M)
+    const minAbsLat: number = Math.min(Math.abs(bbox.minLat), Math.abs(bbox.maxLat))
+    const cosLat: number = Math.cos(minAbsLat * DEG_TO_RAD)
+    const dLon: number = radiusM / (cosLat * DEG_TO_RAD * EARTH_RADIUS_M)
+    return p.latitude >= bbox.minLat - dLat && p.latitude <= bbox.maxLat + dLat
+      && p.longitude >= bbox.minLon - dLon && p.longitude <= bbox.maxLon + dLon
   }
 
   /** 只关心折线、不关心路线属性的场景用：包一个占位 RoutePlanItem（字段不参与几何计算） */
@@ -932,130 +2767,173 @@ export class RouteService {
    * 或朝北走（背对镜头），这台设备根本不会拍到，把它圈进红圈属于误报——
    * 用户看到的"跟路线没关系的点位也画红圈"就是这么来的。
    *
-   * 判定口径（2026-11-04 用户确认）：
-   *   - 同向 + 斜角算相关：行进方向与拍向夹角 ≤ TURN_IRRELEVANT_DEG；
-   *   - 只排除反向：夹角大于该值（明显背对镜头）不算威胁；
-   *   - 拍向缺失（解析不出）一律算相关：宁可不漏；
+   * 判定口径（统一走 CameraDirectionEngine.isCaptured）：
+   *   - 位置：单向点位是扇形（镜头前方 ≤ 判定口径、偏离拍向 ≤ 35°）；双向 / 拍向缺失是同半径圆；
+   *   - 行进方向与拍向夹角 < 60° → 相关；
+   *   - 垂直横穿、从镜头背后驶离 → 无关（这两类占路口设备的绝大多数误报）；
+   *   - 拍向缺失（解析不出）在圆口径内算相关：宁可不漏；
    *   - "双向"不看方向，只看距离。
+   * radiusM 是双向 / 拍向缺失点位的圆半径；单向点位的前向距离由引擎自己定，不在这里传。
+   * 详见 isDirectionRelevant 的说明。
    */
   private static collectHits(route: RoutePlanItem, pool: Array<CameraCandidate>,
     radiusM: number): Array<RouteHit> {
     const hits: Array<RouteHit> = []
-    const matched: Array<MatchedCamera> = RouteService.matchCamerasOnRoute(
-      route.polyline, pool, radiusM)
-    for (let i = 0; i < matched.length; i++) {
-      const status: CameraPointStatus | undefined = matched[i].data.pointStatus
-      if (status !== undefined && status === CameraPointStatus.INACTIVE) {
+    if (route.polyline.length < 2) {
+      return hits
+    }
+    let carriagewaySkipped: number = 0
+    // 长距离路线（外地→北京）必须先把折线裁到"靠近池内点位的有效段"——
+    // 否则 844km 折线 + 6347 个点位 = 千万级同步投影，主线程冻结被看门狗强杀。
+    // 反剪后再抽稀（长距离压 300 点），双管齐下把单次比对压到亚秒级。
+    const clipped: Array<mapCommon.LatLng> = clipPolylineToPool(
+      route.polyline, pool, MATCH_POLYLINE_POOL_CLIP_RADIUS_M)
+    if (clipped.length < 2) {
+      return hits
+    }
+    const clippedLenM: number = RouteService.polylineLengthM(clipped)
+    const maxPts: number = clippedLenM > MATCH_LONG_HAUL_LENGTH_M
+      ? MATCH_POLYLINE_LONG_HAUL_POINTS : MATCH_POLYLINE_MAX_POINTS
+    const polyline: Array<mapCommon.LatLng> = decimatePolyline(clipped, maxPts)
+    // 一趟完成"包围盒粗筛 + 投影"：原来先 matchCamerasOnRoute 全池算一遍距离、
+    // 再对命中点逐个重新投影一遍，每个点位两趟全折线扫描，现在只扫一趟。
+    const bbox: PolylineBBox | null = RouteService.bboxOf(polyline)
+    for (let i = 0; i < pool.length; i++) {
+      const aligned: mapCommon.LatLng | null = pool[i].aligned
+      if (aligned === null) {
+        continue
+      }
+      const status: CameraPointStatus | undefined = pool[i].data.pointStatus
+      if (!shouldAvoidCamera(status)) {
+        continue
+      }
+      if (bbox !== null && !RouteService.withinExpandedBBox(aligned, bbox,
+        CameraDirectionEngine.captureReachM(pool[i].data.captureDirection, radiusM))) {
         continue
       }
       const hit: RouteHit | null = RouteService.closestOnPolyline(
-        matched[i].alignedPosition, route.polyline,
-        matched[i].alignedPosition, matched[i].distanceMeters,
-        matched[i].data.captureDirection)
-      if (hit === null) {
+        aligned, polyline, aligned, undefined, pool[i].data.captureDirection)
+      // 粗筛半径按各自的可拍区域取（引擎统一给同一个值），不在这里判成败
+      if (hit === null || hit.cameraOffsetM
+        > CameraDirectionEngine.captureReachM(pool[i].data.captureDirection, radiusM)) {
         continue
       }
-      if (!RouteService.isDirectionRelevant(hit.captureDirection, hit.dirEast, hit.dirNorth)) {
+      if (!RouteService.isDirectionRelevant(hit)) {
+        continue
+      }
+      // 主路/辅路：方向与距离都过了，但设备在另一条车道上（详见 sameCarriageway）
+      if (!RouteService.sameCarriageway(route.roadSegments, hit.point, pool[i].data.title,
+        hit.camera)) {
+        carriagewaySkipped++
         continue
       }
       hits.push(hit)
+    }
+    if (carriagewaySkipped > 0) {
+      logi('carriageway filtered ' + carriagewaySkipped + ' camera(s) on ' + route.polyline.length + 'pt route')
     }
     hits.sort((x: RouteHit, y: RouteHit): number => x.arclenM - y.arclenM)
     return hits
   }
 
   /**
-   * 单个点位相对某条路线是否"背向"（拍不到本行程方向）。
-   * 供界面清单标注使用：清单列全部范围内设备，但要让用户看出哪些其实不会被拍。
-   * 拍向缺失或"双向"（含南北双向/东西双向等写法）一律返回 false，按相关处理。
-   */
-  static isCameraFacingAway(polyline: Array<mapCommon.LatLng>,
-    camera: mapCommon.LatLng, direction: string | undefined): boolean {
-    if (direction === undefined || direction.length === 0
-      || direction.indexOf('双向') >= 0) {
-      return false
-    }
-    const hit: RouteHit | null = RouteService.closestOnPolyline(camera, polyline)
-    if (hit === null) {
-      return false
-    }
-    return !RouteService.isDirectionRelevant(direction, hit.dirEast, hit.dirNorth)
-  }
-
-  /**
-   * 拍向与行进方向是否冲突（true = 这台设备可能拍到，要计入；false = 无关，不计入）。
-   * 拍向缺失或"双向"时保守返回 true。
-   * 夹角用向量点积算：拍向单位向量 · 行进方向单位向量 < cos(TURN_IRRELEVANT_DEG) 即视为背对。
+   * 判断摄像头是否与路线行进方向相关。
    *
-   * 双向按"含双向"判，不认精确值：数据源里双向有四种写法
-   * （南北双向 277 / 东西双向 244 / 双向 83 / 西北双向 1），
-   * 只匹配 '双向' 会让前三种掉进下面的 split('向') 分支——南北双向 还能歪打正着
-   * 算成"南向北"，东西双向 却会因为前段两字是方位字而算出错误向量，
-   * 西北双向 更是直接得到非法向量。双向点位本来就该只看距离，一律短路返回 true。
+   * 统一委托 CameraDirectionEngine，避免新旧引擎出现不同的方向判定结果。
+   *
+   * 注意：这里不再使用 toCam 向量判断摄像头是否位于车辆前方。
+   * toCam 仍可用于日志诊断，但不参与是否命中的业务判定。
    */
-  static isDirectionRelevant(direction: string | undefined,
-    dirEast: number, dirNorth: number): boolean {
-    if (direction === undefined || direction.length === 0) {
-      return true
+  /**
+   * 取路线在指定坐标处的路名（按路段的起终点就近匹配）。
+   *
+   * 路名来源是 navi 返回的 roads 段（RouteSegment.name），图搜索产生的候选没有
+   * 分段信息，返回空串——调用方必须把空串当成"判不了"，不能当成"不同路"。
+   */
+  static routeRoadNameAt(segments: Array<RouteSegment> | undefined,
+    at: mapCommon.LatLng): string {
+    if (segments === undefined || segments.length === 0) {
+      return ''
     }
-    if (direction.indexOf('双向') >= 0 || direction.indexOf('均能拍到') >= 0) {
-      return true
+    let bestName: string = ''
+    let bestDist: number = Number.MAX_VALUE
+    for (let i = 0; i < segments.length; i++) {
+      const seg: RouteSegment = segments[i]
+      if (seg.name.length === 0) {
+        continue
+      }
+      const d: number = pointToSegmentDistanceM(at, seg.start, seg.end)
+      if (d < bestDist) {
+        bestDist = d
+        bestName = seg.name
+      }
     }
-    const seg: Array<string> = direction.split('向')
-    if (seg.length !== 2) {
-      return true
-    }
-    const vec: Array<number> = RouteService.bearingVector(seg[0], seg[1])
-    if (vec.length !== 2) {
-      return true
-    }
-    const dot: number = vec[0] * dirEast + vec[1] * dirNorth
-    return dot > TURN_IRRELEVANT_COS
+    return bestName
   }
 
   /**
-   * 方位词对 → 单位向量（东分量, 北分量）。
-   * 支持单字（北向南）与复合方位（东南向西北）：复合方位两字各占一半。
+   * 摄像头与路线是否在同一"车道层级"上（主路 vs 辅路）。
+   *
+   * 【为什么需要这一关】主路与辅路平行、同向，相距常常只有 5~40 米：
+   * 拍向夹角、镜头视野、判定口径距离三道关全都过得去，可车在辅路、设备在主路，
+   * 实际根本拍不到。这类误判会让整条"本来干净"的路线被判成规避失败
+   * （回龙观西大街 4757 走辅路、昆泰嘉禾 → 沙河唯实 走 G6 辅路，都是这个）。
+   *
+   * 【两条判据，路名靠不住时必须用几何】
+   *   ① 路名层级（原来的唯一判据）：点位名/段名里是否含"辅路"二字。
+   *      实测在城区大量失效——同一路口四向设备的名字是"育知东路与回南北路交口"
+   *      这种**不含"辅路"**的写法，于是"车在辅路、设备在主路"永远判不出来。
+   *   ② 几何层级：设备到路线的**横向偏移**超过 CARRIAGEWAY_SIDE_WIDTH_M，
+   *      就判定它立在另一条平行车道（辅路）上。
+   *      阈值必须小于判定口径派生出的横向上限（单向扇形 18×sin35°≈10.3 米），
+   *      否则这条判据永远进不去——详见该常量的说明。
+   *
+   * ② 的判定方向必须是"设备在另一侧"而不是"路线在另一侧"：
+   * 我们只能算出设备到路线的横向距离，算不出"这条路线是主路还是辅路"。
+   * 但偏移超过本侧车道时，二者必有一条不在这条车道上——对"会不会被拍"
+   * 这个结论而言，"不在同一车道上"就够了，无需分辨谁是主谁是辅。
+   *
+   * 【不放行的情况】偏移 ≤ CARRIAGEWAY_SIDE_WIDTH_M 一律按同一车道处理（宁可多算）。
+   * 这是保守方向：漏判（真被拍却说不拍）比误判（能走却说绕不开）代价大得多。
    */
-  private static bearingVector(from: string, to: string): Array<number> {
-    const a: Array<number> = RouteService.directionVector(from)
-    const b: Array<number> = RouteService.directionVector(to)
-    if (a.length !== 2 || b.length !== 2) {
-      return []
+  static sameCarriageway(segments: Array<RouteSegment> | undefined,
+    at: mapCommon.LatLng, camTitle: string,
+    cameraLatLng?: mapCommon.LatLng): boolean {
+    // ── 判据 ②：几何层级（先判，因为它不依赖路名，城区更可靠）──
+    if (cameraLatLng !== undefined) {
+      const camToAtM: number = Math.sqrt(
+        CameraSpatialEngine.planeDist2M(at, cameraLatLng))
+      if (camToAtM > CARRIAGEWAY_SIDE_WIDTH_M) {
+        return false
+      }
     }
-    let ex: number = b[0] - a[0]
-    let ny: number = b[1] - a[1]
-    const len: number = Math.sqrt(ex * ex + ny * ny)
-    if (len === 0) {
-      return []
+    // ── 判据 ①：路名层级 ──
+    const routeName: string = RouteService.routeRoadNameAt(segments, at)
+    if (routeName.length === 0 || camTitle.length === 0) {
+      return true
     }
-    return [ex / len, ny / len]
+    const routeAux: boolean = routeName.indexOf('辅路') >= 0
+    const camAux: boolean = camTitle.indexOf('辅路') >= 0
+    return routeAux === camAux
   }
 
-  /** 单个方位（1~2 字）→ 单位方向向量（未归一，复合方位两字取平均） */
-  private static directionVector(token: string): Array<number> {
-    let ex: number = 0
-    let ny: number = 0
-    let n: number = 0
-    for (let i = 0; i < token.length; i++) {
-      const c: string = token.charAt(i)
-      if (c === '东') {
-        ex += 1
-      } else if (c === '西') {
-        ex -= 1
-      } else if (c === '北') {
-        ny += 1
-      } else if (c === '南') {
-        ny -= 1
-      } else {
-        return []
-      }
-      n++
-    }
-    if (n === 0) {
-      return []
-    }
-    return [ex / n, ny / n]
+  /**
+   * 该命中点是否"真的会被拍到"（三条件里的"位置 + 朝向"两条）。
+   *
+   * 【不再在这里做距离兜底】位置关由 CameraDirectionEngine.inCaptureZone 把：
+   * 单向点位是 1 个扇形、双向是 2 个反向扇形（半角 35°），只有"双向"未指明轴向或拍向缺失
+   * 才是同半径圆（ROUTE_CAMERA_THRESHOLD_M）。投影层已保证 hit.point 是可拍区域内离镜头最近的点，
+   * 这里只验它确实在区域内 + 行进方向与拍向夹角 < 60°。
+   * 净空要能看见更远的点位，所以距离截断不在这里做，由收命中的调用方按需卡。
+   *
+   * 拍向缺失 / "双向"未指明轴向 / 解析失败时 facingAngleDeg 返回 0（按正对计），
+   * 这类点位靠"路过（判定口径内）+ 主辅路"另外两道关兜底。
+   */
+  static isDirectionRelevant(hit: RouteHit): boolean {
+    // hit.toCam 是"车→镜头"，取反得"镜头→车"传给方向引擎做位置关判定
+    return CameraDirectionEngine.isCaptured(
+      hit.captureDirection, hit.dirEast, hit.dirNorth,
+      -hit.toCamEast, -hit.toCamNorth, hit.cameraOffsetM, ROUTE_CAMERA_THRESHOLD_M)
   }
 
   /**
@@ -1071,7 +2949,7 @@ export class RouteService {
    */
   static collectFailedClusters(route: RoutePlanItem,
     pool: Array<CameraCandidate>): Array<AvoidFailedCluster> {
-    return RouteService.collectFailedClustersOnPolyline(route.polyline, pool)
+    return RouteService.collectFailedClustersOnPolyline(route.polyline, pool, route.roadSegments)
   }
 
   /**
@@ -1079,8 +2957,13 @@ export class RouteService {
    * 保证报失败时地图上一定有圈，不会出现"说失败了但什么都没标"。
    */
   static collectFailedClustersOnPolyline(polyline: Array<mapCommon.LatLng>,
-    pool: Array<CameraCandidate>): Array<AvoidFailedCluster> {
+    pool: Array<CameraCandidate>,
+    roadSegments?: Array<RouteSegment>): Array<AvoidFailedCluster> {
     const route: RoutePlanItem = RouteService.wrapPolyline(polyline)
+    // 把分段路名挂上：collectHits 靠它做主辅路判别（wrapPolyline 本身不带）
+    if (roadSegments !== undefined) {
+      route.roadSegments = roadSegments
+    }
     const hits: Array<RouteHit> = RouteService.activeHitsOnRoute(route, pool)
     const all: Array<AvoidFailedCluster> = []
     for (let i = 0; i < hits.length; i++) {
@@ -1091,6 +2974,21 @@ export class RouteService {
         cameraCount: 1,
         radiusM: radiusM
       })
+      // 逐点打印"为什么算它相关"：红圈画出来后用户第一句永远是
+      // "这跟我有什么关系"，没有这行就只能靠拍向夹角猜。
+      // 不用三目收窄：ArkTS 不认表达式级的 undefined 收窄，必须显式分支赋值。
+      let camDir: string = '(无拍向)'
+      const dirRaw: string | undefined = hits[i].captureDirection
+      if (dirRaw !== undefined) {
+        camDir = dirRaw
+      }
+      logi('failed hit ' + (i + 1) + ': ' + camDir
+        + ', offset=' + Math.round(hits[i].cameraOffsetM) + 'm'
+        + ', arclen=' + Math.round(hits[i].arclenM) + 'm'
+        + ', walk=(' + hits[i].dirEast.toFixed(2) + ',' + hits[i].dirNorth.toFixed(2) + ')'
+        + ', toCam=(' + hits[i].toCamEast.toFixed(2) + ',' + hits[i].toCamNorth.toFixed(2) + ')'
+        + ', cam=' + hits[i].camera.latitude.toFixed(6)
+        + ',' + hits[i].camera.longitude.toFixed(6))
     }
     let clusters: Array<AvoidFailedCluster> = all
     if (all.length > AVOID_FAIL_CLUSTER_LIMIT) {
@@ -1113,21 +3011,26 @@ export class RouteService {
    * 净空只是"选哪个点更好"的偏好，不再作为丢弃依据——
    * 途经点净空和"重规划后路线是否真避开"并不等价，最终由上层按实际路线的
    * 在拍点位数 + 模式 minClearM 决定交付与否。
-   * 距起终点 <AVOID_MIN_END_DIST_M 的途经点跳过（防 navi 起终点过近报错）；
+   * 近端保护半径由调用方传入 endGuardM（随行程长度收缩，见 endGuardRadiusM）；
    * 途经点之间只需 ≥AVOID_MIN_WAYPOINT_GAP_M（原来复用 800 米，城区会把同簇
    * 相邻途经点全过滤掉）。已有 + 新增途经点总数不超过 navi 上限（5 个）。
    *
-   * spread=false（"鼓包"）：每簇只在簇中心（弧长中位）放一个途经点。
-   * spread=true（"平行走廊"）：沿簇跨度按 ~AVOID_GROUP_SPACING_M 铺开多个
-   * 同侧途经点（每簇 ≤AVOID_MAX_WAYPOINTS_PER_GROUP 个，锚点取簇内距等分
-   * 弧长最近的命中），把路线整段压到平行走廊上，而不是单点绕出又绕回。
+   * 两种形态都按簇跨度铺点（间距自适应，见 AVOID_GROUP_SPACING_MIN_M）：
+   * spread=false（"鼓包"）：锚点沿簇等分，每个锚点按弧向偏出一个点。
+   * spread=true（"平行走廊"）：同样的锚点，但用更大的走廊偏移档，
+   * 把整段压到同侧平行走廊上，而不是单点绕出又绕回。
+   * 单点绕行的死穴：navi 只保证"经过这个途经点"，该点前后路段照旧沿原路线走，
+   * 短行程实测簇跨度 60~430 米却只布 1 个点，路线整体贴线（clear=1~4m），
+   * 永远达不到模式净空——这是"明明能绕开却绕不开"的直接原因。
    * angleDeg：偏移方向相对"正垂直"的倾角（度），正值朝行进方向倾斜、负值朝后方。
    * 垂直方向落不到路网（小区/公园/水面）时靠它换方向，由上层按角度档扫描。
    */
   private static buildDetourWaypoints(route: RoutePlanItem, pool: Array<CameraCandidate>,
     origin: mapCommon.LatLng, destination: mapCommon.LatLng, side: number,
     existingWaypoints: Array<mapCommon.LatLng>, spread: boolean,
-    angleDeg: number, spec: RouteModeSpec): AvoidStrategy {
+    angleDeg: number, spec: RouteModeSpec, endGuardM: number,
+    roads: Array<Array<mapCommon.LatLng>>, localRefine: boolean = false,
+    entryAnchorOnly: boolean = false): AvoidStrategy {
     const result: AvoidStrategy = {
       side: side, spread: spread, angleDeg: angleDeg,
       waypoints: [], clearM: 0, groupTotal: 0, groupCovered: 0
@@ -1163,36 +3066,184 @@ export class RouteService {
     let skipEnd: number = 0
     let skipExisting: number = 0
     let deferredNearEnd: Array<mapCommon.LatLng> = []
+    // 短行程偏移收缩系数：整条路线只算一次，循环内复用。
+    //
+    // 【为什么下限从 0.45 放宽到 0.7】0.45 会把 500 米档压到 225 米——短行程里这点偏移
+    // 常常够不到平行的另一条路（实测育知路 → 育知西路要跨 300 米以上），
+    // 于是途经点全落在两条路中间的胡同里，navi 到点后还得回到原路，绕一圈白跑。
+    // 城区平行道路的间距通常 250~400 米，压到 0.7 才能保证最近的档位"跨得过去"。
+    const odM: number = distanceBetweenM(origin, destination)
+    const offsetScale: number = Math.min(1, Math.max(0.7, odM / 3000))
     for (let g = 0; g < groups.length && waypoints.length < maxNew; g++) {
       const group: AvoidGroup = groups[g]
       const spanM: number = group.hits[group.hits.length - 1].arclenM - group.hits[0].arclenM
+      // 【双子点：单点位贴线场景的正解】
+      //
+      // 单点位簇（spanM=0）之前只布 1 个锚点，实测注定失败：
+      // 育知路末段摄像头在路正西 4m、紧贴路线，布出去的途经点在距终点 1300m 外，
+      // navi 到点后仍需自行找路回来，而回来的唯一通路就是育知路——必过摄像头。
+      // 绕 2850m / 3693m / 5801m 三种结果全部 clear=0m，正是这个原因。
+      //
+      // 病根不在"绕多远"，而在"单点只能规定经过某一点，规定不了从哪一侧通过"。
+      // 解法：沿路线在摄像头**前后各**布一个锚点，两点同侧偏移。
+      // navi 必须先到前置点、再到后置点，中间那段就只能走同一侧的平行路，
+      // 相当于用两个约束把"绕行通道"夹出来，而不是指望它自己回原路绕开。
+      const twinGapM: number = AVOID_TWIN_ANCHOR_GAP_M
+      const canTwin: boolean = spanM <= 0 && maxNew - waypoints.length >= 2
+        && group.hits.length === 1 && group.hits[0].cameraOffsetM <= AVOID_TWIN_NEAR_M
+      if (canTwin) {
+        logi('avoid build side ' + side + ': twin anchors for single close hit, offset='
+          + Math.round(group.hits[0].cameraOffsetM) + 'm, gap=' + twinGapM + 'm')
+      }
+      // 铺点间距自适应：跨度大时按 AVOID_GROUP_SPACING_M（公里级簇），
+      // 跨度小时按 AVOID_GROUP_SPACING_MIN_M（几百米的簇）切分。
+      // 单锚点只能把"经过点"拉出去，簇两端照样回原路线撞点——短行程实测
+      // 簇跨度 60~430 米却只布 1 个途经点，路线整体贴线（clear=1~4m），
+      // 永远达不到模式净空。这里保证短簇也能铺到 2 个以上锚点。
+      const spacingM: number = Math.min(AVOID_GROUP_SPACING_M,
+        Math.max(AVOID_GROUP_SPACING_MIN_M, spanM))
+      const remainSlots: number = maxNew - waypoints.length
       let count: number = 1
-      if (spread) {
-        count = Math.ceil(spanM / AVOID_GROUP_SPACING_M) + 1
-        if (count > AVOID_MAX_WAYPOINTS_PER_GROUP) {
-          count = AVOID_MAX_WAYPOINTS_PER_GROUP
-        }
-      } else if (spanM > AVOID_BUMP_GROUP_SPACING_M) {
-        // 鼓包也铺开：跨度超过该阈值的簇拆成多个锚点，否则中间那一段压不住
-        count = Math.ceil(spanM / AVOID_BUMP_GROUP_SPACING_M) + 1
-        if (count > AVOID_MAX_WAYPOINTS_PER_GROUP) {
-          count = AVOID_MAX_WAYPOINTS_PER_GROUP
-        }
+      if (spanM > 0) {
+        // spread 与 bump 统一口径：都把整簇按间距切分。
+        // 差别只在锚点取向（走廊是平行线，鼓包是弧），不再是"要不要铺开"。
+        count = Math.ceil(spanM / spacingM) + 1
+      } else if (canTwin) {
+        // 收尾第二轮只保留摄像头前的入口锚点，避免后置点把 navi 拉回风险道路。
+        count = entryAnchorOnly ? 1 : 2
+      }
+      // 锚点之间必须留够 AVOID_MIN_WAYPOINT_GAP_M，否则下游去重会把它们全滤掉，
+      // 白白消耗 count 名额却一个点都布不上（短簇 + 多点是最容易踩的坑）
+      //
+      // 【双子点必须豁免】这条限制是按 spanM 推的：spanM=0 时 floor(0/300)+1=1，
+      // 双子点刚置的 count=2 会被立刻压回 1——实测 20 次 twin anchors 全部只布出
+      // south 一个点（waypoints=1，日志里 north 从不出现），前后夹击直接退化成
+      // 单点绕行。双子点的两个锚点间距是 2×AVOID_TWIN_ANCHOR_GAP_M=640m，
+      // 与摄像头所在簇的 spanM 无关，不能拿 spanM 来限制它。
+      const maxByGap: number = canTwin ? 2 : Math.max(1,
+        Math.floor(spanM / AVOID_MIN_WAYPOINT_GAP_M) + 1)
+      if (count > maxByGap) {
+        count = maxByGap
+      }
+      if (count > AVOID_MAX_WAYPOINTS_PER_GROUP) {
+        count = AVOID_MAX_WAYPOINTS_PER_GROUP
+      }
+      if (count > remainSlots) {
+        count = remainSlots
+      }
+      if (count < 1) {
+        count = 1
       }
       let groupWaypoints: number = 0
       for (let k = 0; k < count && waypoints.length < maxNew; k++) {
-        // 锚点：鼓包模式默认取簇中心（弧长中位）；沿簇铺开时按等分弧长取最近命中。
-        // 【鼓包为什么会失败】一簇只放一个途经点，navi 只保证"经过这个点"，
-        // 集合点前后的路段依然从原路线走——簇跨度 2 公里、点位散在两头时，
-        // 单点绕出又绕回，两头照样撞点，永远不可能把整条线压到 0 处。
-        // 所以鼓包模式在簇跨度过长时也拆成多个锚点（AVOID_BUMP_GROUP_SPACING_M）。
+        // 锚点：count=1 时取簇中心；铺开时沿**参考折线**按弧长等分插值取点。
+        // 原来在命中点集合里取最近命中，但一簇往往只有 3 个点位、要布 3 个锚点，
+        // 取出来就是同样那 3 个点（甚至重复），生成的途经点几乎重合，
+        // 随后被 AVOID_MIN_WAYPOINT_GAP_M 全过滤，铺点等于没做。
+        // 按折线弧长插值才能得到真正沿路等距排布的锚点序列。
         let anchor: RouteHit = group.center
-        if (count > 1) {
+        if (canTwin) {
+          // 双子点：k=0 取摄像头**前**（南侧）twinGapM，k=1 取**后**（北侧）twinGapM。
+          // 两个锚点由 navi 顺序经过，中间段被夹在同一侧的平行路上。
+          // 弧长用摄像头自身的 arclenM（此时 spanM=0，hits[0] 就是它），
+          // 不能用 spanM 等分——spanM=0 会让两个锚点重合在同一个点。
+          const twinArclenM: number = group.hits[0].arclenM
+            + (k === 0 ? -twinGapM : twinGapM)
+          const clampArclen: number = Math.max(1,
+            Math.min(RouteService.polylineLengthM(route.polyline) - 1, twinArclenM))
+          const onTwin: PolylineArclenPoint | null = pointAtArclenOnPolyline(
+            route.polyline, clampArclen)
+          if (onTwin !== null) {
+            anchor = {
+              point: onTwin.point,
+              arclenM: clampArclen,
+              dirEast: onTwin.dirEast,
+              dirNorth: onTwin.dirNorth,
+              camera: onTwin.point,
+              cameraOffsetM: 0,
+              captureDirection: undefined,
+              toCamEast: 0,
+              toCamNorth: 0
+            }
+          }
+        } else if (count > 1) {
           const targetArclenM: number = group.hits[0].arclenM + spanM * k / (count - 1)
-          anchor = RouteService.nearestHitByArclen(group.hits, targetArclenM)
+          const onLine: PolylineArclenPoint | null = pointAtArclenOnPolyline(
+            route.polyline, targetArclenM)
+          if (onLine === null) {
+            anchor = RouteService.nearestHitByArclen(group.hits, targetArclenM)
+          } else {
+            anchor = {
+              point: onLine.point,
+              arclenM: targetArclenM,
+              dirEast: onLine.dirEast,
+              dirNorth: onLine.dirNorth,
+              camera: onLine.point,
+              cameraOffsetM: 0,
+              captureDirection: undefined,
+              // 纯几何锚点，不参与方向判定
+              toCamEast: 0,
+              toCamNorth: 0
+            }
+          }
         }
-        // 指定侧的偏移方向（局部平面米制）：垂直分量 = (north, east) 侧向单位向量，
+        // 【锚点纵向位置：前移还是后退，取决于"越过摄像头之后还有没有回程"】
+        //
+        // 原来无条件前移 `remain * 0.5`（上限 endGuardM），注释理由是"锚点必须越过摄像头，
+        // 否则 navi 到点后又沿原路继续北上撞摄像头"。这条经验只对**摄像头后面还有很长一段路**
+        // 的情形成立；摄像头已经贴近终点时，前移恰好把途经点推到摄像头**身后**。
+        //
+        // 【实测反例】育知路末段：摄像头 arclen=1674m、终点 arclen=1853m（remain=179m），
+        // forwardM=min(89,220)=90m，锚点被推到 1764m —— 已经在摄像头北侧 90m。
+        // 生成的途经点实测位于摄像头**正北 286m / 正西 494m**（方位角 300°），
+        // navi 收下后规划出 2663m / 3426m / 2412m 的大绕路，全部绕到北边再**掉头南下**，
+        // 回终点必经摄像头 —— 交付 clear=0m。绕了三圈，一次都没绕开。
+        //
+        // 【正确规则】设 aheadM = 摄像头到终点的剩余弧长：
+        //   aheadM >= 2 * endGuardM（后面路还长）：前移 remain*0.5，确保"在摄像头之前拐出去、
+        //       之后一路沿平行路走到底"——途经点落在摄像头之后，回程才可能走平行路。
+        //   aheadM  < 2 * endGuardM（摄像头贴终点）：**不能越过**。此时越过摄像头就等于
+        //       让 navi 掉头回来，必然穿过它。改为**后退**一个身位落在摄像头之前，
+        //       让车在到达摄像头之前就拐出去，绕行段覆盖掉最后这一小段。
+        const totalM: number = RouteService.polylineLengthM(route.polyline)
+        const remainM: number = Math.max(0, totalM - anchor.arclenM)
+        // 后退量按"到摄像头的剩余距离"给一点余量，确保锚点确实落在摄像头之前；
+        // 摄像头本身离终点很近时不留余量会退回原点位，等于没退。
+        const backM: number = Math.min(remainM * 0.5, AVOID_ANCHOR_BACK_MAX_M)
+        const forwardM: number = remainM >= endGuardM * 2
+          ? Math.min(remainM * 0.5, endGuardM) : -backM
+        const movedTargetM: number = anchor.arclenM + forwardM
+        // 双子点已按摄像头前后对称布好，再做纵向平移会把"前后夹住"的关系破坏掉
+        // （两个点可能被推向同一侧，甚至越过终点），必须原样保留。
+        const canMove: boolean = !canTwin && (forwardM > 0
+          ? forwardM > 40
+          : (backM > AVOID_ANCHOR_BACK_MIN_M && movedTargetM > 0))
+        if (canMove) {
+          const moved: PolylineArclenPoint | null = pointAtArclenOnPolyline(
+            route.polyline, movedTargetM)
+          if (moved !== null) {
+            anchor = {
+              point: moved.point,
+              arclenM: movedTargetM,
+              dirEast: moved.dirEast,
+              dirNorth: moved.dirNorth,
+              camera: moved.point,
+              cameraOffsetM: 0,
+              captureDirection: undefined,
+              toCamEast: 0,
+              toCamNorth: 0
+            }
+            logi('avoid build side ' + side + ': anchor ' + (forwardM > 0 ? 'forward+'
+              : 'back-') + Math.round(Math.abs(forwardM)) + 'm from arclen '
+              + Math.round(movedTargetM - forwardM) + 'm (remain=' + Math.round(remainM)
+              + 'm, endGuard=' + Math.round(endGuardM) + 'm)')
+          }
+        }
+        // 指定侧的偏移方向（局部平面米制）：垂直分量 = 侧向单位向量，
         // 沿路分量 = 行进方向单位向量；按 angleDeg 两者合成一个偏角。
+        // side>0 (L) = 真左侧 = 行进方向逆时针 90°：(east=-dirNorth, north=+dirEast)。
+        // 本公式与 CameraClusterGeometry 的 leftE/leftN 定义同源，
+        // 改任何一边都要同步核对另一边，否则"预判说左、布点去右"。
         const northSign: number = side > 0 ? anchor.dirEast : -anchor.dirEast
         const eastSign: number = side > 0 ? -anchor.dirNorth : anchor.dirNorth
         const angleRad: number = angleDeg * DEG_TO_RAD
@@ -1200,14 +3251,32 @@ export class RouteService {
         const alongRatio: number = Math.sin(angleRad)
         // 偏移档与净空门槛都来自当前模式：安全模式绕得更远、要求途经点更干净，
         // 激进模式贴得更近。鼓包用 spec.offsetCandidates，走廊用 spec.corridorOffsets。
-        const offsetCandidates: Array<number> = spread
-          ? spec.corridorOffsets : spec.offsetCandidates
-        // 【关键修正】不再"取净空最大的档"。原来无论哪个方向，都在 600/1000/1500/2200/3200/4500
-        // 里挑"离摄像头最远"的那一档——于是只要某个方向 4.5 公里外有个空点，就选 4.5 公里，
-        // 把一个本该 600 米的小绕行推到 4.5 公里外，navi 重规划出来是条绕城高速，
-        // 沿途撞更多点位，永远归零不了。这是"明明能绕开却怎么都绕不开"的头号原因。
-        // 现在按档位从小到大取"第一个净空够用（≥ spec.waypointClearM）"的档，
-        // 都不够理想时只兜底到 spec.offsetMaxTryM 以内最小净空达标档，绝不越推越远。
+        // 【短行程收缩】走廊档最小 600~1000 米，起终点只隔 500 米时，
+        // 偏移量比整段行程还长——navi 会规划出一条先出去再回来的大回环，
+        // 沿途撞的点只多不少。按行程长度把档位等比压缩，保证"绕出去"的距离
+        // 与行程规模相称；长行程不受影响。
+        const offsetCandidates: Array<number> = []
+        const rawOffsets: Array<number> = spread ? spec.corridorOffsets : spec.offsetCandidates
+        for (let d = 0; d < rawOffsets.length; d++) {
+          const scaled: number = Math.max(AVOID_MIN_WAYPOINT_GAP_M,
+            Math.round(rawOffsets[d] * offsetScale))
+          if (offsetCandidates.indexOf(scaled) < 0) {
+            offsetCandidates.push(scaled)
+          }
+        }
+        const offsetMaxTryM: number = Math.max(AVOID_MIN_WAYPOINT_GAP_M,
+          spec.offsetMaxTryM * offsetScale)
+        // 【为什么净空门槛不再用 spec.waypointClearM】
+        // 450 米是"途经点离摄像头多远"的门槛，但它和"路线要绕多远"绑死了：
+        // 实测育知路一带（直距 1377 米）为了把途经点推到 450 米净空，
+        // 只能外推到 643 米档，navi 于是规划出一条绕着"通达园"小区兜一圈的路线，
+        // 多开 272 秒——用户看到的就是"前面没摄像头，为什么绕小区一圈"。
+        // 途经点真正需要满足的只有一条：它自己别落在任何摄像头的判定圈里
+        // （否则 navi 会把你送回原位）。脱离 WPT_ESCAPE_M 就算"够用"，
+        // 剩下的"能不能真绕开"由重规划结果说话，不靠途经点净空猜。
+        // 更远的档位只在近档确实绕不开时才用：越远的途经点越容易把 navi 拖成大回环，
+        // 所以在近档够用时立刻采纳（循环里的 break），不去追更远的净空。
+        const escapeM: number = spread ? spec.corridorSoftClearM : WPT_ESCAPE_M
         let bestCand: mapCommon.LatLng | null = null
         let bestClear: number = -1
         for (let d = 0; d < offsetCandidates.length; d++) {
@@ -1215,20 +3284,30 @@ export class RouteService {
           // 垂直分量 + 沿行进方向的分量（斜向模式两者合成一个偏角）
           const northM: number = dist * northSign * perpRatio + dist * anchor.dirNorth * alongRatio
           const eastM: number = dist * eastSign * perpRatio + dist * anchor.dirEast * alongRatio
-          const cand: mapCommon.LatLng = RouteService.offsetLatLng(anchor.point, northM, eastM)
+          const raw: mapCommon.LatLng = RouteService.offsetLatLng(anchor.point, northM, eastM)
+          // 【落点校正】几何平移的落点不保证在可通行道路上：城区里垂直方向 200 米外
+          // 可能就是小区院子、绿地或河道。把裸坐标交给 navi，它会尽最大努力开进去，
+          // 路线就穿小区绕一圈（实测直距 1377 米、交付里程 2863 米）。
+          // 这里把落点吸附到 roads（navi 返回过的真实路线折线）上：
+          // 折线上的点必定在可通行道路上，吸附后途经点不会再进门。
+          // 【回退规则】吸附不到合格路点时仍用原始几何点——路网集合早期只有基准路线，
+          // 强行吸附会退回原路（等于没绕），全部丢弃则会一轮都布不出点。
+          // 落点是否真的可通行，最终由"重规划后路线里程是否异常"来兜底验证。
+          const snapped: mapCommon.LatLng | null = RouteService.snapToRoads(raw, roads, anchor.point)
+          const cand: mapCommon.LatLng = snapped === null ? raw : snapped
           const clear: number = RouteService.nearestCameraDistanceM(cand, pool)
           if (bestCand === null) {
             bestCand = cand
             bestClear = clear
           }
-          if (clear >= (spread ? spec.corridorSoftClearM : spec.waypointClearM)) {
-            // 该方向第一个"净空够用"的最近档即采用：越近越贴近原路线，越容易被 navi 落地
+          if (clear >= escapeM) {
+            // 第一个"够用"的最近档即采用：越近越贴近原路线，越不容易绕出大回环
             bestCand = cand
             bestClear = clear
             break
           }
-          // 没达标：只记下更"干净"的近距离档（上限 spec.offsetMaxTryM）
-          if (dist <= spec.offsetMaxTryM && clear > bestClear) {
+          // 没够用：只记下更"干净"的近距离档（上限 spec.offsetMaxTryM）
+          if (dist <= offsetMaxTryM && clear > bestClear) {
             bestCand = cand
             bestClear = clear
           }
@@ -1240,9 +3319,16 @@ export class RouteService {
         // 起终点附近的途经点：原来 800 米内一律跳过（防 navi 报"起终点过近"）。
         // 但城区里从家门口出来的头几百米恰好是最容易撞点位的一段，整段不给绕
         // 就等于主动放弃。改为"先攒着"：远处锚点优先布，末尾再按净空补足（见下）。
-        const nearEnd: boolean = distanceBetweenM(bestCand, origin) < AVOID_MIN_END_DIST_M ||
-          distanceBetweenM(bestCand, destination) < AVOID_MIN_END_DIST_M
-        if (nearEnd) {
+        // 半径用 endGuardM（随行程长度收缩），不再是固定的 800 米。
+        //
+        // 【双子点必须豁免】短行程（od=1376m → endGuardM=482m）里，摄像头前后 320m
+        // 的两个锚点**都**落在保护区里，会被双双 defer，末尾"只补 1 个"——
+        // 前后夹击的结构直接退化回单点，等于白改。这里让双子点直接入列：
+        // 它们离终点仍有 300m 以上（终点保护区外），navi 判定"起终点过近"的风险很小，
+        // 而"夹出一段平行通道"的价值远大于这点风险。
+        const nearEnd: boolean = distanceBetweenM(bestCand, origin) < endGuardM ||
+          distanceBetweenM(bestCand, destination) < endGuardM
+        if (nearEnd && !canTwin) {
           let dupNear: boolean = false
           for (let w = 0; w < deferredNearEnd.length; w++) {
             if (distanceBetweenM(bestCand, deferredNearEnd[w]) < AVOID_MIN_WAYPOINT_GAP_M) {
@@ -1274,10 +3360,19 @@ export class RouteService {
         }
         if (tooClose) {
           skipExisting++
+          logi('avoid build side ' + side + ': twin/candidate too close to existing waypoint, skip'
+            + ' (arclen=' + Math.round(anchor.arclenM) + 'm, clear='
+            + Math.round(bestClear) + 'm)')
           continue
         }
         waypoints.push(bestCand)
         groupWaypoints++
+        if (canTwin) {
+          // 双子点逐点打日志：下次判读能直接看出两个锚点是否真的落在摄像头前后两侧
+          logi('avoid twin side ' + side + ' [' + (k === 0 ? 'south' : 'north') + ']: arclen='
+            + Math.round(anchor.arclenM) + 'm, clear=' + Math.round(bestClear)
+            + 'm, pt=' + bestCand.latitude.toFixed(6) + ',' + bestCand.longitude.toFixed(6))
+        }
         if (bestClear < minClear) {
           minClear = bestClear
         }
@@ -1286,54 +3381,204 @@ export class RouteService {
         groupsWithWaypoint++
       }
     }
+    // ── 入口改道：让车"从西往东"抵达终点，绕开终点前的最后一段原路 ──────
+    //
+    // 【为什么需要这一层】实测育知路 → 回南北路：摄像头在育知路上（arclen=1674m），
+    // 终点在 178m 之后的回南北路上。基准路线是"沿育知路北上穿过摄像头，再右转东进"。
+    // 前面所有绕行（双子点、东西侧横移、走廊）都**以沿育知路北上开头**——
+    // 日志里每条候选都是 `首段朝北(N219,E-16)`，而摄像头就在这段路上，
+    // 于是绕 3253 / 4042 / 9280 米，开头那一下照样穿过它，clear 永远是 0~4m。
+    //
+    // 病根不在绕多远，在**从哪个方向接近终点**。摄像头朝南抓拍（南向北），
+    // 车北上时正对镜头；若改从终点西侧的东西向道路往东进入，整条育知路都不必走，
+    // 摄像头自然不被拍——用户的原话就是"从西往东走的话先到终点"。
+    //
+    // 【怎么逼出来】navi 的途经点按顺序经过，所以：
+    //   第 1 点放在起点**西侧**（不是正南）：车一出起点就被迫向西离开育知路；
+    //   第 2 点放在终点**西侧**：车必须沿东西向道路往东逼近终点，
+    //   两点串起来就是"先西、再东"，育知路北上那一段被整段跳过。
+    // 与旧"两点链"的区别：旧版先往南、只覆盖起点段，且第二个点仍在育知路上，
+    // 车到点后还得回育知路——等于绕回摄像头。新版两点都在**东西向**上。
+    if (hits.length > 0 && !localRefine) {
+      const camPt: mapCommon.LatLng = hits[0].camera
+      // 第 1 点：起点西侧，偏移量取"起点到终点直线距离"的 0.45（约 600 米），
+      // 必须跨过育知路西侧至少一条平行道路；下限 380 米防止短行程跨不过去。
+      const westShiftM: number = Math.max(380, distanceBetweenM(origin, destination) * 0.45)
+      const startPt: mapCommon.LatLng = RouteService.offsetLatLng(origin, 0, -westShiftM)
+      const startSnappedRaw: mapCommon.LatLng | null = RouteService.snapToRoads(
+        startPt, roads, origin)
+      // 第 2 点：终点西侧，让车从西往东进入终点。
+      // 偏移量取"终点到摄像头横向距离"再放大，确保落点越过摄像头所在经度之西。
+      const destShiftM: number = Math.max(380, westShiftM)
+      const destPt: mapCommon.LatLng = RouteService.offsetLatLng(destination, 0, -destShiftM)
+      const destSnappedRaw: mapCommon.LatLng | null = RouteService.snapToRoads(
+        destPt, roads, destination)
+      // 【吸附失败不能直接放弃】起点/终点西侧的路可能从未被 navi 走过，
+      // roads 里没有对应折线，snapToRoads 必然返回 null。这时退回原始几何点：
+      // 落点不保证在通车道路上，交给 navi 尽力规划（它会就近接入路网），
+      // 最终由"重规划后里程是否畸变"兜底验证。直接放弃等于这条策略永远不生效——
+      // 而它恰恰是唯一能改变"接近终点方向"的手段。
+      const startSnapped: mapCommon.LatLng = startSnappedRaw === null ? startPt : startSnappedRaw
+      const destSnapped: mapCommon.LatLng = destSnappedRaw === null ? destPt : destSnappedRaw
+      if (waypoints.length + 2 <= maxNew) {
+        const dStart: number = distanceBetweenM(startSnapped, origin)
+        const dDest: number = distanceBetweenM(destSnapped, destination)
+        const dPair: number = distanceBetweenM(startSnapped, destSnapped)
+        let dup: boolean = false
+        for (let w = 0; w < waypoints.length; w++) {
+          if (distanceBetweenM(startSnapped, waypoints[w]) < AVOID_MIN_WAYPOINT_GAP_M
+            || distanceBetweenM(destSnapped, waypoints[w]) < AVOID_MIN_WAYPOINT_GAP_M) {
+            dup = true
+            break
+          }
+        }
+        if (!dup && dStart >= AVOID_MIN_WAYPOINT_GAP_M * 0.5 && dPair >= AVOID_MIN_WAYPOINT_GAP_M) {
+          // navi 按数组顺序经过：西侧起点在前、西侧终点在后
+          waypoints.unshift(destSnapped)
+          waypoints.unshift(startSnapped)
+          logi('avoid west-entry side ' + side + ': start west='
+            + Math.round(dStart) + 'm (clear='
+            + Math.round(RouteService.nearestCameraDistanceM(startSnapped, pool))
+            + 'm, cam=' + (distanceBetweenM(startSnapped, camPt) > 0
+              ? Math.round(distanceBetweenM(startSnapped, camPt)) : 0) + 'm), dest west='
+            + Math.round(dDest) + 'm (clear='
+            + Math.round(RouteService.nearestCameraDistanceM(destSnapped, pool))
+            + 'm), pair=' + Math.round(dPair) + 'm')
+        } else {
+          logi('avoid west-entry side ' + side + ': rejected (dStart=' + Math.round(dStart)
+            + 'm, dPair=' + Math.round(dPair) + 'm, dup=' + dup + ')')
+        }
+      } else {
+        logi('avoid west-entry side ' + side + ': no waypoint budget')
+      }
+    }
     // 近端候选（距起终点 <AVOID_MIN_END_DIST_M，防 navi 报"起终点过近"）：
     //   1) 远处一个都没布上 → 直接用最干净的那个，总比整条不绕好；
     //   2) 远处布上了，但近端还有更干净的点 → 补 1 个，把"从家门口出来那几百米"
     //      这段也压下去。这段恰恰是城区撞点最密的地方，整段放弃会让侧线净空
     //      怎么都上不去，上层永远判不达标。
     // 只补 1 个：近端途经点越多，navi 越容易把路线往起点方向拽，绕出无意义的折返。
-    if (deferredNearEnd.length > 0) {
-      const nearClear: Array<number> = []
-      for (let n = 0; n < deferredNearEnd.length; n++) {
-        nearClear.push(RouteService.nearestCameraDistanceM(deferredNearEnd[n], pool))
+    //
+    // 【两点链式引导】起点南侧 + 西侧，强制 navi 走「南 → 西 → 北」。
+    //
+    // 【为什么单点不够】实测育知路一线：起点在育知路上，摄像头在起点正北 615 米。
+    // 只布一个南侧点时，navi 的路线是「先北上过摄像头、再掉头折回南侧点」，
+    // 多花 27 秒也算满足"经过途经点"——等于白布（实测 clear=1m）。
+    //
+    // 【为什么两点能逼出来】navi 的途经点是按顺序经过的。
+    //   第一个点放在起点正南：navi 必须先从起点往南走；
+    //   第二个点放在第一个点的正西：navi 到了南侧点后必须往西拐，
+    //   而西侧那条路就是育知西路——之后一路向北到终点，整条链就通了。
+    //
+    // 【为什么第二个点不再往南】如果第二个点还往南，navi 会理解成"继续南下"，
+    // 而不是"拐到西边那条路上"。只有往西才能触发"换路"。
+    //
+    // 【落点必须吸附到真实道路】几何推算的点可能落在小区院子里。
+    // 用 snapToRoads 吸到 navi 返回过的折线上；吸不到就放弃这组点，
+    // 不硬塞——硬塞一个不在路上的点，navi 会穿小区绕圈。
+    // 【已停用】旧的"起点南侧 + 西侧"两点链。
+    //
+    // 它试图让车"先南下再西拐"，但落在**起点段**、第二点仍贴着育知路，
+    // 车到点后照样回育知路北上撞摄像头。实测该分支从未生效（`add 2-point chain`
+    // 在历次日志中一次都没打印），说明条件本来就难满足。
+    // 现由上面的"入口改道（先西再东）"取代——那个是沿**终点侧东西向道路**布的，
+    // 直接改变接近终点的方向，才真正绕得开育知路上朝南抓拍的设备。
+    // 保留代码结构但不执行，避免与入口改道的 unshift 顺序打架。
+    const legacyChainEnabled: boolean = false
+    if (legacyChainEnabled && side === 1 && waypoints.length + 2 <= maxNew && hits.length > 0) {
+      const odLeadM: number = distanceBetweenM(origin, hits[0].camera)
+      // 引导距离：必须越过摄像头，让"先北上再折回"的代价明显高于"先南下"
+      const leadInM: number = Math.max(420, odLeadM * 1.4)
+      const startOnLine: PolylineArclenPoint | null = pointAtArclenOnPolyline(
+        route.polyline, Math.min(50, RouteService.polylineLengthM(route.polyline) * 0.1))
+      if (startOnLine !== null) {
+        // 第一个点：起点正南，逼 navi 先南下
+        const backN: number = -startOnLine.dirNorth * leadInM
+        const backE: number = -startOnLine.dirEast * leadInM
+        const southPt: mapCommon.LatLng = RouteService.offsetLatLng(origin, backN, backE)
+        const southSnapped: mapCommon.LatLng | null = RouteService.snapToRoads(
+          southPt, roads, origin)
+        // 第二个点：在第一个点的正西，逼 navi 拐到育知西路
+        // 偏移量取 起点到终点横向距离 的 1.2 倍（约 400 米），
+        // 保证落点越过育知路，落在育知西路上
+        const westM: number = Math.max(350, distanceBetweenM(origin, destination) * 0.35)
+        if (southSnapped !== null) {
+          const westPt: mapCommon.LatLng = RouteService.offsetLatLng(
+            southSnapped, 0, -westM)
+          const westSnapped: mapCommon.LatLng | null = RouteService.snapToRoads(
+            westPt, roads, southSnapped)
+          if (westSnapped !== null) {
+            const dSouth: number = distanceBetweenM(southSnapped, origin)
+            const dWest: number = distanceBetweenM(westSnapped, southSnapped)
+            // 两点之间、以及两点与已有途经点之间，都必须 ≥ AVOID_MIN_WAYPOINT_GAP_M
+            let dup: boolean = false
+            for (let w = 0; w < waypoints.length; w++) {
+              if (distanceBetweenM(southSnapped, waypoints[w]) < AVOID_MIN_WAYPOINT_GAP_M
+                || distanceBetweenM(westSnapped, waypoints[w]) < AVOID_MIN_WAYPOINT_GAP_M) {
+                dup = true
+                break
+              }
+            }
+            if (!dup && dSouth >= AVOID_MIN_WAYPOINT_GAP_M * 0.5
+              && dWest >= AVOID_MIN_WAYPOINT_GAP_M * 0.5) {
+              waypoints.unshift(westSnapped)   // 先经过的点放前面？不，navi 按数组顺序
+              waypoints.unshift(southSnapped)  // 所以南侧点是第一个
+              logi('avoid build side ' + side + ': add 2-point chain, south='
+                + Math.round(dSouth) + 'm, west=' + Math.round(dWest)
+                + 'm, south clear='
+                + Math.round(RouteService.nearestCameraDistanceM(southSnapped, pool))
+                + 'm, west clear='
+                + Math.round(RouteService.nearestCameraDistanceM(westSnapped, pool)) + 'm')
+            }
+          }
+        }
       }
-      const nearCands: Array<mapCommon.LatLng> = deferredNearEnd.slice()
-        .sort((x: mapCommon.LatLng, y: mapCommon.LatLng): number =>
-          RouteService.nearestCameraDistanceM(y, pool) - RouteService.nearestCameraDistanceM(x, pool))
+    }
+    if (deferredNearEnd.length > 0) {
+      // 近端候选的净空先算一遍再排序：原来在排序比较器里反复全池扫描，
+      // 且"要不要补近端点"误用了 nearClear[0]（第一个入队候选的净空），
+      // 和排序后的最优候选对不上——统一改成按"净空最好的近端候选"判断。
+      const nearScored: Array<NearEndCandidate> = []
+      for (let n = 0; n < deferredNearEnd.length; n++) {
+        nearScored.push({
+          point: deferredNearEnd[n],
+          clearM: RouteService.nearestCameraDistanceM(deferredNearEnd[n], pool)
+        })
+      }
+      nearScored.sort((x: NearEndCandidate, y: NearEndCandidate): number => y.clearM - x.clearM)
       if (waypoints.length === 0) {
-        const pick: mapCommon.LatLng = nearCands[0]
-        waypoints.push(pick)
-        minClear = RouteService.nearestCameraDistanceM(pick, pool)
+        const pick: NearEndCandidate = nearScored[0]
+        waypoints.push(pick.point)
+        minClear = pick.clearM
         groupsWithWaypoint = 1
         logi('avoid build side ' + side + ': only near-end candidate available, using it')
       } else if (waypoints.length < maxNew
-        && nearClear[0] > (minClear === Number.MAX_VALUE ? -1 : minClear)) {
-        for (let n = 0; n < nearCands.length; n++) {
+        && nearScored[0].clearM > (minClear === Number.MAX_VALUE ? -1 : minClear)) {
+        for (let n = 0; n < nearScored.length; n++) {
           let tooClose: boolean = false
           for (let w = 0; w < existingWaypoints.length; w++) {
-            if (distanceBetweenM(nearCands[n], existingWaypoints[w]) < AVOID_MIN_WAYPOINT_GAP_M) {
+            if (distanceBetweenM(nearScored[n].point, existingWaypoints[w]) < AVOID_MIN_WAYPOINT_GAP_M) {
               tooClose = true
               break
             }
           }
           for (let w = 0; w < waypoints.length && !tooClose; w++) {
-            if (distanceBetweenM(nearCands[n], waypoints[w]) < AVOID_MIN_WAYPOINT_GAP_M) {
+            if (distanceBetweenM(nearScored[n].point, waypoints[w]) < AVOID_MIN_WAYPOINT_GAP_M) {
               tooClose = true
             }
           }
           if (tooClose) {
             continue
           }
-          const clear: number = RouteService.nearestCameraDistanceM(nearCands[n], pool)
           const beforeClear: number = minClear
-          waypoints.push(nearCands[n])
-          if (clear < minClear) {
-            minClear = clear
+          waypoints.push(nearScored[n].point)
+          if (nearScored[n].clearM < minClear) {
+            minClear = nearScored[n].clearM
           }
           const shown: string = beforeClear >= Number.MAX_VALUE / 2
             ? 'none' : Math.round(beforeClear) + 'm'
           logi('avoid build side ' + side + ': added near-end waypoint, clear='
-            + Math.round(clear) + 'm (side min was ' + shown + ')')
+            + Math.round(nearScored[n].clearM) + 'm (side min was ' + shown + ')')
           break
         }
       }
@@ -1351,47 +3596,66 @@ export class RouteService {
 
   /**
    * 给单个锚点造一个偏离原路线的途经点（串联绕行用）。
-   * 与 buildDetourWaypoints 的区别：只处理一个点、不聚类、不管间距去重，
+   * 与 buildDetourWaypoints 的区别：只处理一个锚点、不聚类、不管间距去重，
    * 由调用方逐簇调用、每次只负责把当前这一簇推离路线。
    *
-   * 偏移档取 spec.offsetCandidates，在"距起终点 ≥800 米"的档里挑净空最大的；
-   * 所有档都落在 800 米内时，退回离起终点最远的那档（城区起点段本来就该绕，
-   * 整簇放弃反而绕不开）。返回 null 表示该侧一个坐标都造不出来。
+   * 偏移方向同样按 AVOID_SWEEP_ANGLES_BUMP 角度档扫描（原来只有正垂直一个方向，
+   * 垂直落点是小区/水面时这一簇就彻底没戏）；偏移档取 spec.offsetCandidates，
+   * 按"第一个净空达标（≥ spec.waypointClearM）的最近档即采用"——与鼓包模式
+   * 同一教训：取"净空最大"的档会把小绕行推到几公里外，navi 绕出更长的路线
+   * 反而撞更多点位。所有角度都不达标时才退回净空最大的近端安全候选。
+   * 距起终点 ≥AVOID_MIN_END_DIST_M 的档优先；全在近端保护区时退回离起终点
+   * 最远的档（城区起点段本来就该绕，整簇放弃反而绕不开）。
+   * 返回 null 表示该侧一个坐标都造不出来。
    */
   private static buildSingleDetour(anchor: RouteHit, side: number,
     pool: Array<CameraCandidate>, origin: mapCommon.LatLng,
-    destination: mapCommon.LatLng, spec: RouteModeSpec): mapCommon.LatLng | null {
-    const northSign: number = side > 0 ? anchor.dirEast : -anchor.dirEast
-    const eastSign: number = side > 0 ? -anchor.dirNorth : anchor.dirNorth
-    // 起终点 800 米内 navi 容易报"起终点过近"。这里不直接判死——城区起点段
-    // 恰恰是最该绕的一段（这簇本来就在起点附近，放弃等于整簇不管）。
-    // 改为：优先取 800 米外的档；各档都在 800 米内时，退回离起终点最远的那档。
-    let safeCand: mapCommon.LatLng | null = null
-    let safeClear: number = -1
+    destination: mapCommon.LatLng, spec: RouteModeSpec,
+    endGuardM: number): mapCommon.LatLng | null {
+    let bestSafeCand: mapCommon.LatLng | null = null
+    let bestSafeClear: number = -1
     let fallbackCand: mapCommon.LatLng | null = null
     let fallbackScore: number = -1
-    for (let d = 0; d < spec.offsetCandidates.length; d++) {
-      const dist: number = spec.offsetCandidates[d]
-      const cand: mapCommon.LatLng = RouteService.offsetLatLng(
-        anchor.point, dist * northSign, dist * eastSign)
-      const clear: number = RouteService.nearestCameraDistanceM(cand, pool)
-      const endM: number = Math.min(distanceBetweenM(cand, origin),
-        distanceBetweenM(cand, destination))
-      if (endM >= AVOID_MIN_END_DIST_M) {
-        if (safeCand === null || clear > safeClear) {
-          safeCand = cand
-          safeClear = clear
+    // 偏移档同样按行程长度收缩（与 buildDetourWaypoints 一致）：
+    // 500 米级行程上直接用 500~2000 米的偏移档，navi 会规划出先出去再回来的大回环。
+    const odM: number = distanceBetweenM(origin, destination)
+    const offsetScale: number = Math.min(1, Math.max(0.45, odM / 3000))
+    for (let a = 0; a < AVOID_SWEEP_ANGLES_BUMP.length; a++) {
+      const angleRad: number = AVOID_SWEEP_ANGLES_BUMP[a] * DEG_TO_RAD
+      const perpRatio: number = Math.cos(angleRad)
+      const alongRatio: number = Math.sin(angleRad)
+      // side>0 (L) = 真左侧：(east=-dirNorth, north=+dirEast)，
+      // 与 CameraClusterGeometry 修正后的左右侧定义保持一致
+      const northSign: number = side > 0 ? anchor.dirEast : -anchor.dirEast
+      const eastSign: number = side > 0 ? -anchor.dirNorth : anchor.dirNorth
+      for (let d = 0; d < spec.offsetCandidates.length; d++) {
+        const dist: number = Math.max(AVOID_MIN_WAYPOINT_GAP_M,
+          Math.round(spec.offsetCandidates[d] * offsetScale))
+        // 垂直分量 + 沿行进方向的分量（斜向模式两者合成一个偏角）
+        const northM: number = dist * northSign * perpRatio + dist * anchor.dirNorth * alongRatio
+        const eastM: number = dist * eastSign * perpRatio + dist * anchor.dirEast * alongRatio
+        const cand: mapCommon.LatLng = RouteService.offsetLatLng(anchor.point, northM, eastM)
+        const clear: number = RouteService.nearestCameraDistanceM(cand, pool)
+        const endM: number = Math.min(distanceBetweenM(cand, origin),
+          distanceBetweenM(cand, destination))
+        if (endM >= endGuardM) {
+          if (clear >= spec.waypointClearM) {
+            // 第一个净空达标的最近偏移档即采用：角度从小到大，越靠前越贴近原方向
+            return cand
+          }
+          if (clear > bestSafeClear) {
+            bestSafeCand = cand
+            bestSafeClear = clear
+          }
+        } else if (endM > fallbackScore) {
+          // 全在保护区里时，取"离起终点最远"的那档（最不容易触发 navi 报错）
+          fallbackScore = endM
+          fallbackCand = cand
         }
-        continue
-      }
-      // 全在保护区里时，取"离起终点最远"的那档（最不容易触发 navi 报错）
-      if (endM > fallbackScore) {
-        fallbackScore = endM
-        fallbackCand = cand
       }
     }
-    if (safeCand !== null) {
-      return safeCand
+    if (bestSafeCand !== null) {
+      return bestSafeCand
     }
     if (fallbackCand !== null) {
       logi('avoid chain: all offsets inside 800m of endpoints, using farthest one (side '
@@ -1418,6 +3682,10 @@ export class RouteService {
    * 折线上距 p 最近的点：命中位置、从起点起的近似弧长、命中段行进方向单位向量（局部平面米制投影）。
    * camera/offsetM/direction 由调用方带入（p 就是摄像头本体时），用于红圈半径与拍向判定；
    * 不传则视为"纯几何投影"（内部调用只关心点与弧长的场景）。
+   *
+   * 传 direction 时按"可拍区域"找点：折线进入过镜头可拍区域就返回区域内离镜头最近的点
+   * （单向扇形从侧方经过时，纯几何最近点在扇形外，拿它判会漏）；
+   * 整条折线都没进过区域才退回纯几何最近点。与 RouteEvaluationEngine.projectOntoPolyline 同口径。
    */
   private static closestOnPolyline(p: mapCommon.LatLng, polyline: Array<mapCommon.LatLng>,
     camera?: mapCommon.LatLng, offsetM?: number, direction?: string): RouteHit | null {
@@ -1428,9 +3696,14 @@ export class RouteService {
     const camOffset: number = offsetM === undefined ? -1 : offsetM
     const kLat: number = DEG_TO_RAD * EARTH_RADIUS_M
     const kLon: number = Math.cos(p.latitude * DEG_TO_RAD) * DEG_TO_RAD * EARTH_RADIUS_M
+    const reach: number = direction === undefined ? 0
+      : CameraDirectionEngine.captureReachM(direction, ROUTE_CAMERA_THRESHOLD_M)
+    const reach2: number = reach * reach
     let arclen: number = 0
     let best: RouteHit | null = null
     let bestDist2: number = Number.MAX_VALUE
+    let bestZone: RouteHit | null = null
+    let bestZoneDist2: number = Number.MAX_VALUE
     for (let i = 0; i + 1 < polyline.length; i++) {
       const ax: number = (polyline[i].longitude - p.longitude) * kLon
       const ay: number = (polyline[i].latitude - p.latitude) * kLat
@@ -1449,25 +3722,74 @@ export class RouteService {
       const cx: number = ax + t * dx
       const cy: number = ay + t * dy
       const dist2: number = cx * cx + cy * cy
+      const len: number = Math.sqrt(len2)
       if (dist2 < bestDist2) {
         bestDist2 = dist2
-        best = {
-          point: {
-            latitude: p.latitude + cy / kLat,
-            longitude: p.longitude + cx / kLon
-          },
-          arclenM: arclen + t * Math.sqrt(len2),
-          dirEast: dx / Math.sqrt(len2),
-          dirNorth: dy / Math.sqrt(len2),
-          camera: camLatLng,
-          // 调用方没给偏移量时用本次投影距离（p 就是摄像头本体的情况）
-          cameraOffsetM: camOffset >= 0 ? camOffset : Math.sqrt(dist2),
-          captureDirection: direction
+        best = RouteService.buildRouteHit(p, camLatLng, camOffset, direction, kLat, kLon,
+          arclen + t * len, len, cx, cy, dist2, dx, dy)
+      }
+      // 可拍区域找点：只有离镜头够近的段才做（绝大多数段很远，不付这份代价）
+      if (direction !== undefined && dist2 <= reach2) {
+        const off: number = Math.sqrt(dist2)
+        const inv: number = off > 0 ? 1 / off : 0
+        let zx: number = cx
+        let zy: number = cy
+        let zt: number = t
+        if (!CameraDirectionEngine.inCaptureZone(direction, cx * inv, cy * inv, off,
+          ROUTE_CAMERA_THRESHOLD_M)) {
+          zt = RouteEvaluationEngine.nearestZoneTOnSegment(ax, ay, dx, dy, direction,
+            ROUTE_CAMERA_THRESHOLD_M)
+          if (zt < 0) {
+            arclen += len
+            continue
+          }
+          zx = ax + zt * dx
+          zy = ay + zt * dy
+        }
+        const zd2: number = zx * zx + zy * zy
+        if (zd2 < bestZoneDist2) {
+          bestZoneDist2 = zd2
+          bestZone = RouteService.buildRouteHit(p, camLatLng, camOffset, direction, kLat, kLon,
+            arclen + zt * len, len, zx, zy, zd2, dx, dy)
         }
       }
-      arclen += Math.sqrt(len2)
+      arclen += len
+    }
+    if (bestZone !== null) {
+      return bestZone
     }
     return best
+  }
+
+  /** RouteHit 组装：局部米制坐标 → 命中点经纬度 + 镜头方位 + 行进方向 */
+  private static buildRouteHit(p: mapCommon.LatLng, camLatLng: mapCommon.LatLng, camOffset: number,
+    direction: string | undefined, kLat: number, kLon: number,
+    arclenM: number, len: number, cx: number, cy: number, dist2: number,
+    dx: number, dy: number): RouteHit {
+    const hitLat: number = p.latitude + cy / kLat
+    const hitLon: number = p.longitude + cx / kLon
+    // 命中点 → 摄像头本体的单位向量（镜头的方位）。
+    // 这里必须用 camLatLng 而不是 p：参数化时 p 可能只是投影基准，
+    // 真正的镜头坐标在 camLatLng，混用会让"镜头在车的哪一侧"整体偏掉。
+    const tcE: number = (camLatLng.longitude - hitLon) * kLon
+    const tcN: number = (camLatLng.latitude - hitLat) * kLat
+    const tcLen: number = Math.sqrt(tcE * tcE + tcN * tcN)
+    return {
+      point: {
+        latitude: hitLat,
+        longitude: hitLon
+      },
+      arclenM: arclenM,
+      dirEast: dx / len,
+      dirNorth: dy / len,
+      camera: camLatLng,
+      // 调用方没给偏移量时用本次投影距离（p 就是摄像头本体的情况）
+      cameraOffsetM: camOffset >= 0 ? camOffset : Math.sqrt(dist2),
+      captureDirection: direction,
+      // 镜头正好压在路线上（tcLen=0）时给零向量，判定层按"无方位信息"保守处理
+      toCamEast: tcLen > 0 ? tcE / tcLen : 0,
+      toCamNorth: tcLen > 0 ? tcN / tcLen : 0
+    }
   }
 
   /** 基准点向北/东偏移指定米数后的坐标（局部平面近似，小范围有效） */
@@ -1479,6 +3801,103 @@ export class RouteService {
     }
   }
 
+  /**
+   * 把一次规划返回的所有路线折线收进"真实路网"集合（供途经点吸附使用）。
+   * 折线去重：长度小于 2 的丢弃，已经收过的同一条不再重复压入。
+   */
+  private static collectRoads(knownRoads: Array<Array<mapCommon.LatLng>>,
+    routes: Array<RoutePlanItem>): void {
+    for (let i = 0; i < routes.length; i++) {
+      const line: Array<mapCommon.LatLng> = routes[i].polyline
+      if (line.length < 2) {
+        continue
+      }
+      // 粗判重：点位数 + 首尾点一致即视为同一条（不必算全量签名，这个集合会越来越长）
+      let dup: boolean = false
+      const first: mapCommon.LatLng = line[0]
+      const last: mapCommon.LatLng = line[line.length - 1]
+      for (let j = 0; j < knownRoads.length; j++) {
+        const old: Array<mapCommon.LatLng> = knownRoads[j]
+        if (old.length !== line.length) {
+          continue
+        }
+        if (old[0].latitude === first.latitude && old[0].longitude === first.longitude
+          && old[old.length - 1].latitude === last.latitude
+          && old[old.length - 1].longitude === last.longitude) {
+          dup = true
+          break
+        }
+      }
+      if (!dup) {
+        knownRoads.push(line)
+      }
+    }
+  }
+
+  /**
+   * 把几何平移得到的候选途经点吸附到真实路网上（roads = navi 返回过的路线折线集合）。
+   *
+   * 【为什么必须做这一步】途经点原本是"从原路线垂直平移 N 米"的裸坐标，
+   * 平移量在 200~500 米之间——城区里这段距离常常正好跨进小区院子、绿地或河道。
+   * navi 把途经点当"必须经过"，于是会规划一条穿小区、掉头、再绕出来的路线：
+   * 实测育知路一带直距 1377 米，交付里程 2863 米（2.08 倍），
+   * 用户的原话是"为什么会走到小区里？"——不是绕远，是落点根本不在路上。
+   *
+   * 吸附规则：
+   *  1) 在 roads 的所有折线上找距 raw 最近的点；
+   *  2) 该点必须比"离锚点的距离"更远离锚点一点（否则吸附回原路等于没绕），
+   *     且吸附位移不超过平移量的 1.5 倍（防止把途经点拽到八竿子外）；
+   *  3) 找不到满足条件的路点则返回 null，让调用方换档/换角度，不硬塞。
+   */
+  private static snapToRoads(raw: mapCommon.LatLng, roads: Array<Array<mapCommon.LatLng>>,
+    anchor: mapCommon.LatLng): mapCommon.LatLng | null {
+    const rawToAnchorM: number = distanceBetweenM(raw, anchor)
+    let best: mapCommon.LatLng | null = null
+    let bestDist: number = Number.MAX_VALUE
+    for (let i = 0; i < roads.length; i++) {
+      const line: Array<mapCommon.LatLng> = roads[i]
+      if (line.length < 2) {
+        continue
+      }
+      const p: mapCommon.LatLng | null = snapToPolyline(raw, line)
+      if (p === null) {
+        continue
+      }
+      const d: number = distanceBetweenM(raw, p)
+      if (d >= bestDist) {
+        continue
+      }
+      // 吸附后仍需"离开原路线足够远"，否则等于把途经点又拉回原路（起不到绕行作用）
+      const toAnchorM: number = distanceBetweenM(p, anchor)
+      if (toAnchorM < rawToAnchorM * 0.5) {
+        continue
+      }
+      // 吸附位移不能过大：否则等于凭空搬家，方向意图失真
+      if (d > rawToAnchorM * 1.5) {
+        continue
+      }
+      bestDist = d
+      best = p
+    }
+    return best
+  }
+
+  /**
+   * 自动规避本次实际使用的"近端保护区"半径（米）。
+   * 原先所有布点都硬用 AVOID_MIN_END_DIST_M=800：这个值来自 navi"起终点过近"的
+   * 经验门槛，是按长行程总结的。起终点只隔 400~600 米时，整条路线上任何一点
+   * 都落在 800 米内，布点集被压空，日志里成片的 "only near-end candidate
+   * available" 就是结果——不是没算出来，是所有候选都被判"离起终点太近"。
+   * 改为跟随行程长度收缩，并以 AVOID_END_GUARD_MIN_M 兜底。
+   */
+  private static endGuardRadiusM(origin: mapCommon.LatLng,
+    destination: mapCommon.LatLng): number {
+    const odM: number = distanceBetweenM(origin, destination)
+    const scaled: number = odM * AVOID_END_GUARD_RATIO
+    const guard: number = Math.min(AVOID_MIN_END_DIST_M, scaled)
+    return Math.max(AVOID_END_GUARD_MIN_M, guard)
+  }
+
   /** 候选点距全部在拍点位（已对齐，停拍不计）的最近距离（米） */
   private static nearestCameraDistanceM(cand: mapCommon.LatLng, pool: Array<CameraCandidate>): number {
     let min: number = Number.MAX_VALUE
@@ -1488,7 +3907,7 @@ export class RouteService {
         continue
       }
       const status: CameraPointStatus | undefined = pool[i].data.pointStatus
-      if (status !== undefined && status === CameraPointStatus.INACTIVE) {
+      if (!shouldAvoidCamera(status)) {
         continue
       }
       const d: number = distanceBetweenM(cand, aligned)

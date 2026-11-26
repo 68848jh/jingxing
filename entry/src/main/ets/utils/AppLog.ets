@@ -6,14 +6,12 @@
  * 的逻辑凭空消失"。
  *
  * 约定：单参数拼好字符串再输出，永不多传参。
+ *
+ * 输出分两路：hilog（连 hdc 调试时看）+ 诊断缓冲/文件（用户能导出）。
+ * 落地逻辑在 utils/DiagnosticLog，这里只保留按模块取 logger 的便利。
  */
-import { hilog } from '@kit.PerformanceAnalysisKit'
 
-const DOMAIN: number = 0x0300
-
-function fmt(tag: string, msg: string): string {
-  return '[' + tag + '] ' + msg
-}
+import { diagD, diagE, diagEvent, diagI, diagW } from './DiagnosticLog'
 
 /** 按模块取日志器，tag 用文件名即可。 */
 export class AppLogger {
@@ -23,16 +21,28 @@ export class AppLogger {
     this.tag = tag
   }
 
+  d(msg: string): void {
+    diagD(this.tag, msg)
+  }
+
   i(msg: string): void {
-    hilog.info(DOMAIN, this.tag, '%{public}s', fmt(this.tag, msg))
+    diagI(this.tag, msg)
   }
 
   w(msg: string): void {
-    hilog.warn(DOMAIN, this.tag, '%{public}s', fmt(this.tag, msg))
+    diagW(this.tag, msg)
   }
 
   e(msg: string): void {
-    hilog.error(DOMAIN, this.tag, '%{public}s', fmt(this.tag, msg))
+    diagE(this.tag, msg)
+  }
+
+  /**
+   * 关键事件：不受详细日志开关影响，release 也记录。
+   * detail 只放计数、距离、耗时这类数字，不放地址与坐标。
+   */
+  evt(name: string, detail: string): void {
+    diagEvent(this.tag, name, detail)
   }
 }
 

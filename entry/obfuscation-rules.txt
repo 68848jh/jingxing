@@ -30,7 +30,8 @@
 # 【必须保留的属性名】以下属性名来自固定 JSON 数据源或本地持久化数据，
 # 属性名混淆后 JSON.parse/stringify 的字段会对不上，导致数据读取失败：
 #   - resources/rawfile/cameras.json 的字段（CameraJsonService）
-#   - Preferences 持久化的收藏/搜索历史字段（FavoriteService/SearchHistoryService）
+#   - Preferences 持久化的收藏/搜索历史/状态覆写字段
+#     （FavoriteService/SearchHistoryService/CameraStatusOverrideService）
 -keep-property-name
 id
 roadName
@@ -47,3 +48,24 @@ createdAt
 key
 text
 searchedAt
+status
+position
+latitude
+longitude
+coord
+firstSeenAt
+captureDirectionText
+updatedAt
+description
+sourceLabel
+kind
+verifyStatus
+pointStatus
+enforcementTypes
+# 北京尾号限行联网 JSON（TrafficRuleService）
+code
+msg
+data
+limitedTime
+limitedWeek
+limitedNumber

@@ -1,38 +1,14 @@
 /**
- * 京行地图 - 道路与监控点位数据模型
+ * 京行 - 摄像头点位数据模型
  *
- * 定义道路分类、筛选条件与查询结果的结构。
- * 当前无真实数据源，RoadService 只返回空结果。
+ * 历史上这个文件还装过"道路查询"业务的类型（RoadCategory/RoadItem/RoadQuery 等），
+ * 那条业务线因为一直没接真实数据源已于 v1.0.0(5) 整体下线。
+ * 当前只保留摄像头业务在用的两个类型：VerifyStatus 与 CameraPoint。
+ *
+ * 【文件名仍为 RoadModel】是历史遗留——VerifyStatus/CameraPoint 早期与道路业务
+ * 同文件，删道路业务时改名会触发十几个 import 一起改，与"清理"动作相比性价比低。
+ * 后续如果做整体重构，可考虑改名为 CameraModel.ets。
  */
-
-/** 道路分类。选项值需与后续真实数据源对齐后再扩充。 */
-export enum RoadCategory {
-  /** 全部（不筛选） */
-  ALL = 'all',
-  /** 城市主干路 */
-  ARTERIAL = 'arterial',
-  /** 快速路 */
-  EXPRESSWAY = 'expressway',
-  /** 环路 */
-  RING = 'ring',
-  /** 支路与胡同 */
-  LOCAL = 'local'
-}
-
-/** 分类展示信息 */
-export interface RoadCategoryOption {
-  value: RoadCategory
-  label: string
-}
-
-/** 筛选面板可选的分类列表（顺序即展示顺序） */
-export const ROAD_CATEGORY_OPTIONS: RoadCategoryOption[] = [
-  { value: RoadCategory.ALL, label: '全部' },
-  { value: RoadCategory.ARTERIAL, label: '城市主干路' },
-  { value: RoadCategory.EXPRESSWAY, label: '快速路' },
-  { value: RoadCategory.RING, label: '环路' },
-  { value: RoadCategory.LOCAL, label: '支路胡同' }
-]
 
 /** 信息核实状态 */
 export enum VerifyStatus {
@@ -40,22 +16,6 @@ export enum VerifyStatus {
   VERIFIED = 'verified',
   /** 待核实 */
   PENDING = 'pending'
-}
-
-/** 道路记录 */
-export interface RoadItem {
-  /** 道路唯一标识 */
-  id: string
-  /** 道路名称 */
-  name: string
-  /** 分类 */
-  category: RoadCategory
-  /** 所属区域，例如"朝阳区" */
-  district: string
-  /** 信息核实状态 */
-  verifyStatus: VerifyStatus
-  /** 数据来源说明 */
-  source: string
 }
 
 /**
@@ -78,26 +38,30 @@ export interface CameraPoint {
   iconType: string
   /**
    * 抓拍方向（数据文件原始值，如 "南向北" / "南北双向" / ""）。
-   * 空串表示数据源未确认拍向——保留原值不在加载时改写，异常项见 docs/captureDirection_异常清单.csv。
+   * 空串表示数据源未确认拍向——保留原值不在加载时改写，异常项见 docs/points/captureDirection_异常清单.csv。
    * 归一与合法性判定统一在 CameraJsonService.resolveCaptureDirection 做。
    */
   captureDirection: string
+  /**
+   * 抓拍方向原文（源站写法，如 "（方向待确认）" / "北向北" / "南北双向（下图为南向北）"）。
+   * 只在 captureDirection 无法规范化时有值，供界面按原文展示；
+   * 算法侧一律不看这个字段，避免把不能解析的写法当成方向去算。
+   */
+  captureDirectionText: string
   /** 数据时间（如 "2026-10-29"）；来源未提供为空串，界面如实省略 */
   time: string
   /** 编辑时间；来源未提供为空串 */
   edittime: string
-}
-
-/** 查询条件 */
-export interface RoadQuery {
-  /** 关键词，空串表示不限 */
-  keyword: string
-  /** 分类筛选 */
-  category: RoadCategory
-}
-
-/** 查询结果。total 为真实结果数，用于区分"无数据"与"无匹配"。 */
-export interface RoadQueryResult {
-  items: RoadItem[]
-  total: number
+  /**
+   * 首次抓到该点位的日期（如 "2026-11-11"）。
+   * 由 tools/fetch-cameras.py 在第一次见到该坐标时写入，之后每次抓取原样保留，
+   * 是「最近新增」标识的唯一依据。老数据（脚本引入该字段之前）为空串。
+   */
+  firstSeenAt: string
+  /**
+   * 后台订正后的执法状态：ACTIVE / INACTIVE / UNCERTAIN。
+   * 空串表示后台没订正过（老数据、内置基线），此时按 iconType 推导默认态。
+   * 这个字段是后台改「已停拍」能生效的唯一通路，别在解析时丢掉。
+   */
+  status: string
 }

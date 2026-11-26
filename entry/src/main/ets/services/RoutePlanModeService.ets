@@ -1,15 +1,20 @@
 /**
- * 京行地图 - 路线规划模式（安全 / 常规 / 激进）
+ * 京行 - 路线规划模式（安全 / 常规 / 激进）
  *
- * 三种模式控制"规避路线离摄像头点位有多远"：
- *   - 安全模式：绕得更远，离点位 ≥ SAFE 米，最安全但路线最绕
- *   - 常规模式：离点位 ≥ NORMAL 米，平衡
- *   - 激进模式：离点位 ≥ AGGRESSIVE 米，路线最近，但不低于 AGGRESSIVE 米
+ * 三种模式控制"规避路线愿意为绕开摄像头多走多远"：
+ *   - 安全模式：更愿意绕远，路线离点位通常 ≥ 300 米
+ *   - 常规模式：平衡，通常 ≥ 180 米
+ *   - 激进模式：尽量少绕，只要不经过即可（通常 ≥ 80 米）
  *
- * 【硬约束】三种模式都建立在"路线安全"的前提下：任意模式都必须满足
- *   "整条路线离每个在拍点位都不小于该模式的 minClearM"，
- *   且"路线自身上一处也不剩"（150 米口径）。做不到就如实报规避失败，
- *   绝不拿一条不达标的路线冒充成功——这是之前几轮反复纠正过的口径。
+ * 【成败判据只有一个】路线自身上"经过"（150 米内、且拍向与行进方向相关）
+ *   的在拍点位必须为 0。做到了就算规划成功，做不到才报失败并用红圈标出
+ *   那几个导致失败的摄像头。
+ *
+ * 【minClearM 的角色】它是"偏好"不是"门槛"：距离越大越理想，算法会在这个
+ *   方向上继续找；但找不到更远的路线时，只要不经过就照样交付成功。
+ *   曾经把它当硬约束（"离点位不足 180 米就算失败"），结果是用户手加途经点后
+ *   路线明明已经不经过任何摄像头，只因最近处差几十米就被判失败并画红圈——
+ *   红圈从"失败原因"变成了"附近有摄像头"的地图标注，属于误用。
  *
  * 模式经 AppStorage('routePlanMode') 广播，页面用 @StorageProp 响应，
  * 并持久化到本地存储，重启后保持。
@@ -57,7 +62,7 @@ export interface RouteModeSpec {
   summary: string
   /** 详细说明（选中后展示，讲清"会得到什么样的路线"） */
   detail: string
-  /** 路线离在拍点位的最小距离下限（米）。0 表示只要求"不经过"（150 米判定口径） */
+  /** 路线离在拍点位的最小距离下限（米）。等于判定口径时表示"只要求不经过" */
   minClearM: number
   /** 绕行途经点的净空目标（米）：途经点本身离点位至少这么远，比 minClearM 更宽 */
   waypointClearM: number
@@ -73,52 +78,60 @@ export interface RouteModeSpec {
   extraDurationS: number
 }
 
-/** 安全模式：距点 ≥300 米，绕行幅度最大 */
+/** 安全模式：尽量远离点位（目标 ≈300 米），绕行幅度最大 */
 const SAFE_SPEC: RouteModeSpec = {
   value: MODE_SAFE,
   label: '安全模式',
-  summary: '路线离点位很远，路线绕，更安全',
-  detail: '整条路线离任何在拍点位都不少于 300 米。绕行幅度最大、耗时最长，但被拍到的风险最低。',
-  minClearM: 300,
-  waypointClearM: 600,
+  summary: '路线尽量远离点位，绕得远，更安全',
+  detail: '离在拍点位约 120 米以上，绕得最远、最稳。',
+  minClearM: 120,
+  waypointClearM: 300,
   offsetCandidates: [600, 1000, 1500, 2200],
   offsetMaxTryM: 2200,
   corridorOffsets: [1000, 1600, 2200, 2800],
-  corridorSoftClearM: 350,
+  corridorSoftClearM: 180,
   extraDurationS: 1200
 }
 
-/** 常规模式：距点 ≥180 米（默认档） */
+/** 常规模式：尽量远离点位（目标 ≈180 米，默认档） */
 const NORMAL_SPEC: RouteModeSpec = {
   value: MODE_NORMAL,
   label: '常规模式',
-  summary: '路线离点位较远',
-  detail: '整条路线离任何在拍点位都不少于 180 米。在"绕得开"和"不太绕"之间取平衡，适合日常通勤。',
-  minClearM: 180,
-  waypointClearM: 450,
+  summary: '路线尽量离点位远一些',
+  detail: '离在拍点位约 70 米以上，绕行与耗时取平衡，适合日常通勤。',
+  minClearM: 70,
+  waypointClearM: 180,
   offsetCandidates: [500, 900, 1400, 2000],
   offsetMaxTryM: 2000,
   corridorOffsets: [800, 1200, 1800, 2600],
-  corridorSoftClearM: 250,
+  corridorSoftClearM: 110,
   extraDurationS: 900
 }
 
 /**
- * 激进模式：距点 ≥80 米。
- * 这里仍要求"整条路线一处在拍点位都不剩"（150 米判定口径），
- * 只是途经点贴得更近、绕行幅度更小、允许更快到达——路线更贴近原路线，但依然安全。
+ * 激进模式：几乎不额外绕路，只要路线不经过点位即可（= 判定口径）。
+ * 成败判据与其他两档完全一样：路线自身经过的在拍点位必须为 0（判定口径内）。
+ *
+ * 【三档净空与判定口径的关系】判定口径（CameraDirectionEngine.CAPTURE_REACH_M）
+ * 是"真会被拍"的横向半径，现为 12 米；minClearM 是"希望离多远"的偏好，
+ * 必须 ≥ 口径才有意义：激进 40 / 常规 70 / 安全 120。
+ * 这三档是刻意保留的冗余量，不随口径一起缩——口径缩了只是"不算命中"，
+ * 不代表"离得够远"，安全档的价值正在于此。
+ * 途经点净空 waypointClearM 与走廊软净空 corridorSoftClearM 按同样比例保持。
+ * offsetCandidates / corridorOffsets 是"绕出多远"的档位，与判定口径无关，保持不变——
+ * 缩它们会让 navi 换不到隔壁路，反而绕不开。
  */
 const AGGRESSIVE_SPEC: RouteModeSpec = {
   value: MODE_AGGRESSIVE,
   label: '激进模式',
-  summary: '路线离点位稍近，路线近',
-  detail: '整条路线离任何在拍点位都不少于 80 米，途经点贴着点位边缘走。绕行幅度最小、最接近原路线，耗时最短。',
-  minClearM: 80,
-  waypointClearM: 260,
+  summary: '路线贴近原路，只求不经过点位',
+  detail: '几乎不绕路，只保证不经过在拍点位。',
+  minClearM: 40,
+  waypointClearM: 100,
   offsetCandidates: [350, 600, 1000, 1500],
   offsetMaxTryM: 1500,
   corridorOffsets: [600, 900, 1400, 2000],
-  corridorSoftClearM: 150,
+  corridorSoftClearM: 60,
   extraDurationS: 600
 }
 

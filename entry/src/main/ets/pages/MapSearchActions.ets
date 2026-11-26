@@ -6,6 +6,7 @@ import { BEIJING_LANDMARKS, LandmarkEntry, landmarkPoint } from '../models/Viola
 import { SearchHistoryItem, searchHistoryService } from '../services/SearchHistoryService'
 import { makeLogger } from '../utils/AppLog'
 import { SearchUiState, updateSearchHistoryBoard, hideSearchHistory, resetSearchHistory } from './MapSearchState'
+import { dismissSelectedMarkerState } from './MapSelectionState'
 import {
   MapPlaceActionHost,
   buildLandmarkSearchResult,
@@ -25,6 +26,8 @@ export interface SearchActionHost extends SearchUiState, MapPlaceActionHost {
   searchText: string
   selectMarker(data: MapMarkerData, compact: boolean, placeOnly?: boolean): void
   refreshSearchHistory(): void
+  /** 收起搜索框 + 历史面板：搜索命中目标后由系统调用，把屏幕还给地图与信息卡 */
+  collapseSearch(): void
 }
 
 /** 刷新搜索历史候选：输入为空 → 全部历史；有输入 → 匹配项（前缀优先） */
@@ -35,12 +38,14 @@ export function refreshHistory(host: SearchActionHost): void {
 /**
  * 输入变化：历史候选跟着变（空输入回落到全部历史，而不是清空面板）。
  *
- * 面板可见性由 updateSearchHistoryBoard 按"有没有历史"决定，
- * 这里不再额外关面板——清空输入框应当看到全部历史，而不是看到一片空白。
+ * 【可见性由本函数显式控制】用户敲字 = 明确想看到候选：有匹配项就显示，
+ * 没匹配项就收起（不能给用户看着一个空面板）。updateSearchHistoryBoard
+ * 只更新数据，不再越权改 visible（避免异步 record 回调覆盖 collapseSearch）。
  */
 export function changeSearchText(host: SearchActionHost, value: string): void {
   const items: SearchHistoryItem[] = searchHistoryService.suggest(value)
   updateSearchHistoryBoard(host, items)
+  host.searchHistoryVisible = items.length > 0
 }
 
 /** 点选一条历史：立即按该词搜索 */
@@ -51,19 +56,29 @@ export function pickSearchHistory(host: SearchActionHost, item: SearchHistoryIte
 
 /** 删除单条历史 */
 export function removeSearchHistory(host: SearchActionHost, key: string): void {
-  searchHistoryService.remove(key).then((): void => {
-    host.refreshSearchHistory()
+  searchHistoryService.remove(key).then((ok: boolean): void => {
+    if (ok) {
+      host.refreshSearchHistory()
+    } else {
+      host.showToast('搜索历史删除失败，请重试', true)
+    }
   }).catch((err: Object): void => {
     log.e('remove search history failed: ' + String(err))
+    host.showToast('搜索历史删除失败，请重试', true)
   })
 }
 
 /** 清空全部历史 */
 export function clearSearchHistory(host: SearchActionHost): void {
-  searchHistoryService.clear().then((): void => {
-    resetSearchHistory(host)
+  searchHistoryService.clear().then((ok: boolean): void => {
+    if (ok) {
+      resetSearchHistory(host)
+    } else {
+      host.showToast('搜索历史清空失败，请重试', true)
+    }
   }).catch((err: Object): void => {
     log.e('clear search history failed: ' + String(err))
+    host.showToast('搜索历史清空失败，请重试', true)
   })
 }
 
@@ -78,15 +93,24 @@ export function clearSearchHistory(host: SearchActionHost): void {
 export function submitSearch(host: SearchActionHost, keyword: string): void {
   const kw: string = keyword.trim()
   if (kw.length === 0) {
-    host.selectedMarker = null
+    dismissSelectedMarkerState(host)
     return
   }
+  // 用户按下搜索就已经表达完意图：地图视野与信息卡是主角，搜索框与历史面板
+  // 没必要再压屏。系统替用户收起（用户也可在搜索框 ✕ 手动清空内容）。
+  // 注意：搜索词不清空——用户可能只是想看看结果，再点回搜索还想继续编辑。
+  host.collapseSearch()
+
   // 有实际搜索动作才记历史：空词、纯空格不算（清空搜索框不该污染历史）
-  host.searchHistoryVisible = false
-  searchHistoryService.record(kw).then((): void => {
-    host.refreshSearchHistory()
+  searchHistoryService.record(kw).then((ok: boolean): void => {
+    if (ok) {
+      host.refreshSearchHistory()
+    } else {
+      host.showToast('搜索历史保存失败', true)
+    }
   }).catch((err: Object): void => {
     log.e('record search history failed: ' + String(err))
+    host.showToast('搜索历史保存失败', true)
   })
   if (!host.engine.isReady()) {
     host.showToast('地图尚未就绪，暂时无法搜索', true)

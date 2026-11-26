@@ -16,17 +16,9 @@
     "plugin:@typescript-eslint/recommended"
   ],
   "rules": {
-    "@security/no-unsafe-aes": "error",
-    "@security/no-unsafe-hash": "error",
-    "@security/no-unsafe-mac": "warn",
-    "@security/no-unsafe-dh": "error",
-    "@security/no-unsafe-dsa": "error",
-    "@security/no-unsafe-ecdsa": "error",
-    "@security/no-unsafe-rsa-encrypt": "error",
-    "@security/no-unsafe-rsa-sign": "error",
-    "@security/no-unsafe-rsa-key": "error",
-    "@security/no-unsafe-dsa-key": "error",
-    "@security/no-unsafe-dh-key": "error",
-    "@security/no-unsafe-3des": "error"
+    // 2026-11-12 移除 12 条 @security/* 规则：当前 DevEco 安装的 code-linter
+    // 引擎未注册这些规则名（日志输出 Invalid rule name，且进程仍退出码 0），
+    // 留着只会把"扫描完成"误读成"安全检查已执行"。本工程不使用加解密 API，
+    // 安全扫描由 DevEco 上架检查与人工复审兜底。
   }
 }

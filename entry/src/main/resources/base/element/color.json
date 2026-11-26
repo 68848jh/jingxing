@@ -2,7 +2,131 @@
   "color": [
     {
       "name": "start_window_background",
-      "value": "#101923"
+      "value": "#FEFFFF"
+    },
+    {
+      "name": "page_background",
+      "value": "#F4F6F9"
+    },
+    {
+      "name": "card_background",
+      "value": "#FFFFFF"
+    },
+    {
+      "name": "map_background",
+      "value": "#E9EEF3"
+    },
+    {
+      "name": "button_background",
+      "value": "#EFF4F9"
+    },
+    {
+      "name": "nav_background",
+      "value": "#FFFFFF"
+    },
+    {
+      "name": "user_avatar",
+      "value": "#C7D7E7"
+    },
+    {
+      "name": "panel_background",
+      "value": "#FFFFFF"
+    },
+    {
+      "name": "toast_background",
+      "value": "#F0FFFFFF"
+    },
+    {
+      "name": "scrim_nav",
+      "value": "#F2FFFFFF"
+    },
+    {
+      "name": "divider",
+      "value": "#E5EAF0"
+    },
+    {
+      "name": "text_primary",
+      "value": "#182430"
+    },
+    {
+      "name": "text_secondary",
+      "value": "#55677A"
+    },
+    {
+      "name": "text_muted",
+      "value": "#7B8A9A"
+    },
+    {
+      "name": "text_light",
+      "value": "#33475C"
+    },
+    {
+      "name": "text_brand_button",
+      "value": "#31455A"
+    },
+    {
+      "name": "text_search_icon",
+      "value": "#8A9BAC"
+    },
+    {
+      "name": "text_map_subtitle",
+      "value": "#5D7183"
+    },
+    {
+      "name": "text_map_label",
+      "value": "#8A9BAC"
+    },
+    {
+      "name": "text_disabled",
+      "value": "#AEBCC9"
+    },
+    {
+      "name": "text_nav_inactive",
+      "value": "#8E9CAB"
+    },
+    {
+      "name": "icon_muted",
+      "value": "#B3C1CE"
+    },
+    {
+      "name": "border_text",
+      "value": "#3B4E61"
+    },
+    {
+      "name": "accent",
+      "value": "#0E7FD6"
+    },
+    {
+      "name": "accent_light",
+      "value": "#3D9BE8"
+    },
+    {
+      "name": "accent_fill",
+      "value": "#D9EAFB"
+    },
+    {
+      "name": "status_success",
+      "value": "#128A5F"
+    },
+    {
+      "name": "status_warning",
+      "value": "#B57B14"
+    },
+    {
+      "name": "status_error",
+      "value": "#D6362B"
+    },
+    {
+      "name": "text_on_color",
+      "value": "#FFFFFF"
+    },
+    {
+      "name": "press_overlay",
+      "value": "#0F000000"
+    },
+    {
+      "name": "text_halo",
+      "value": "#B3FFFFFF"
     }
   ]
 }

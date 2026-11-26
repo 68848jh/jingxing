@@ -1,5 +1,5 @@
 /**
- * 京行地图 - 摄像头坐标数据文件服务
+ * 京行 - 摄像头坐标数据文件服务
  *
  * 加载 resources/rawfile/cameras.json（摄像头坐标数据文件），
  * 逐条校验后转成 CameraPoint 模型，并提供：
@@ -14,7 +14,7 @@
  *   2026-11 格式调整：原 name 更名为 roadName，拍向独立为 captureDirection 字段，
  *   不再从名称里正则解析方向（旧的 normalizeDirection / isInsidePlaceName 等已删除）。
  * - captureDirection 异常项（空值 220 / 东西向 等 11 条）不在加载时补救，
- *   清单见 docs/captureDirection_异常清单.csv，由数据源后期修正。
+ *   清单见 docs/points/captureDirection_异常清单.csv，由数据源后期修正。
  * - 坐标系（CAMERA_JSON_COORD）：已上机验证为 GCJ02（与底图一致，
  *   直接绘制，无需对齐）。
  * - iconType 取值含义已与数据源核实：
@@ -31,6 +31,7 @@
 
 import { common } from '@kit.AbilityKit'
 import { util } from '@kit.ArkTS'
+import { fileIo } from '@kit.CoreFileKit'
 import { hilog } from '@kit.PerformanceAnalysisKit'
 import { CameraPoint, VerifyStatus } from '../models/RoadModel'
 import {
@@ -43,12 +44,17 @@ import {
   MapMarkerProvider,
   MarkerFetchResult,
   MarkerKind,
+  pointKeyOf,
   PUBLIC_CAMERA_MARKERS
 } from '../models/MapDataSource'
 
 const DOMAIN: number = 0x0100
 const TAG: string = 'CameraJsonService'
 const RAWFILE_NAME: string = 'cameras.json'
+
+/** 每日更新下载下来的数据存放位置：<沙箱>/files/camera_data/cameras.json */
+const DATA_DIR: string = 'camera_data'
+const CACHE_NAME: string = 'cameras.json'
 
 function logi(msg: string): void {
   hilog.info(DOMAIN, TAG, '%{public}s', msg)
@@ -76,8 +82,14 @@ interface CameraPointRaw {
   lat: number
   iconType: string
   captureDirection: string
+  /** 方向原文（源站写法）；仅当 captureDirection 无法规范化时有值 */
+  captureDirectionText?: string
   time: string
   edittime: string
+  /** 首次抓到该点位的日期（YYYY-MM-DD，抓取脚本写入；老数据没有） */
+  firstSeenAt?: string
+  /** 后台订正后的执法状态（ACTIVE/INACTIVE/UNCERTAIN）；内置基线没有这个字段 */
+  status?: string
 }
 
 /**
@@ -99,6 +111,8 @@ export class CameraJsonService {
   private cached: CameraPoint[] = []
   private loaded: boolean = false
   private loading: Promise<boolean> | null = null
+  /** 当前数据的来源：'cache'（沙箱更新版）/ 'rawfile'（内置基线），仅用于日志与排查 */
+  private source: string = ''
 
   /** 注入应用上下文（读 rawfile 需要），页面 aboutToAppear 时调用 */
   setContext(ctx: common.Context): void {
@@ -113,6 +127,36 @@ export class CameraJsonService {
   /** 已加载的数据文件点位（未加载返回空数组，不抛异常） */
   getPoints(): CameraPoint[] {
     return this.loaded ? this.cached : []
+  }
+
+  /** 当前数据来源：'cache' / 'rawfile'，未加载返回空串 */
+  getSource(): string {
+    return this.source
+  }
+
+  /**
+   * 丢弃内存数据重新加载。每日更新把新文件落盘后调用。
+   *
+   * 【为什么不清空再加载】先置 loaded=false 会让解析期间 getPoints() 返回空数组，
+   * 正在进行的路线规划会拿到空点位池，算出一条"路上没有摄像头"的路线。
+   * 这里直接重新解析磁盘文件，成功后由 accept 一次性替换 cached——
+   * 内存里要么是完整的旧数据，要么是完整的新数据，不存在空窗。
+   * 解析失败时旧数据原样保留。
+   */
+  async reload(): Promise<boolean> {
+    const pending: Promise<boolean> | null = this.loading
+    if (pending !== null) {
+      await pending
+    }
+    const task: Promise<boolean> = this.doLoad()
+    this.loading = task
+    try {
+      return await task
+    } finally {
+      if (this.loading === task) {
+        this.loading = null
+      }
+    }
   }
 
   /**
@@ -134,57 +178,146 @@ export class CameraJsonService {
     return ok
   }
 
+  /**
+   * 加载数据。数据源优先级：
+   *   1. 沙箱缓存（每日更新下载下来的版本）
+   *   2. rawfile 内置基线（首次安装 / 更新失败 / 缓存损坏时兜底）
+   *
+   * 缓存损坏（解析失败或零有效点位）时静默回退基线，不向上抛错——
+   * 用户该看到的是能用的旧数据，而不是一片空白。
+   */
   private async doLoad(): Promise<boolean> {
     const ctx: common.Context | null = this.ctx
     if (ctx === null) {
       logw('load called before setContext, skip')
       return false
     }
-    try {
-      const t0: number = Date.now()
-      const bytes: Uint8Array = await ctx.resourceManager.getRawFileContent(RAWFILE_NAME)
+    const t0: number = Date.now()
+
+    // 1) 沙箱缓存
+    const cacheText: string | null = this.readCacheText()
+    if (cacheText !== null) {
       const tRead: number = Date.now()
+      const parsedCache: CameraPoint[] | null = CameraJsonService.parsePoints(cacheText)
+      if (parsedCache !== null) {
+        this.accept(parsedCache, 'cache')
+        logi('[perf] json load(cache): read=' + (tRead - t0) + 'ms total='
+          + (Date.now() - t0) + 'ms')
+        return true
+      }
+      loge('sandbox cache invalid, fallback to rawfile baseline')
+    }
+
+    // 2) rawfile 基线
+    try {
+      const tRead: number = Date.now()
+      const bytes: Uint8Array = await ctx.resourceManager.getRawFileContent(RAWFILE_NAME)
       const text: string = util.TextDecoder.create('utf-8').decodeToString(bytes)
       const tDecode: number = Date.now()
-      const parsed: object = JSON.parse(text)
-      const tParse: number = Date.now()
-      if (!Array.isArray(parsed)) {
-        logw(RAWFILE_NAME + ' top-level is not an array, skip')
+      const parsed: CameraPoint[] | null = CameraJsonService.parsePoints(text)
+      if (parsed === null) {
         return false
       }
-      // 顶层数组元素可能是点位对象，也可能是"批次数组"（当前文件为 [[...]]），
-      // 两种形态都遍历，逐条校验后展平进结果
-      const top: Object[] = parsed as Object[]
-      const points: CameraPoint[] = []
-      let skipped: number = 0
-      for (let i = 0; i < top.length; i++) {
-        const element: Object = top[i]
-        if (Array.isArray(element)) {
-          const batch: Object[] = element as Object[]
-          for (let j = 0; j < batch.length; j++) {
-            if (!CameraJsonService.pushValidPoint(batch[j], points)) {
-              skipped += 1
-            }
-          }
-        } else if (!CameraJsonService.pushValidPoint(element, points)) {
-          skipped += 1
-        }
-      }
-      const tValidate: number = Date.now()
-      this.cached = points
-      this.loaded = true
-      logi(RAWFILE_NAME + ' loaded: ' + points.length + ' points, skipped=' + skipped
-        + ', coord=' + CAMERA_JSON_COORD + ', noDirection='
-        + points.filter((p: CameraPoint): boolean =>
-          CameraJsonService.resolveCaptureDirection(p.captureDirection) === undefined).length)
-      logi('[perf] json load: read=' + (tRead - t0) + 'ms decode=' + (tDecode - tRead)
-        + 'ms parse=' + (tParse - tDecode) + 'ms validate=' + (tValidate - tParse)
-        + 'ms total=' + (tValidate - t0) + 'ms')
+      this.accept(parsed, 'rawfile')
+      logi('[perf] json load(rawfile): read=' + (tRead - t0) + 'ms decode='
+        + (tDecode - tRead) + 'ms total=' + (Date.now() - t0) + 'ms')
       return true
     } catch (err) {
       loge('load ' + RAWFILE_NAME + ' failed: ' + String(err))
       return false
     }
+  }
+
+  /** 读沙箱里的更新数据；不存在或读取失败返回 null（由调用方回退基线） */
+  private readCacheText(): string | null {
+    const ctx: common.Context | null = this.ctx
+    if (ctx === null) {
+      return null
+    }
+    const path: string = ctx.filesDir + '/' + DATA_DIR + '/' + CACHE_NAME
+    try {
+      if (!fileIo.accessSync(path)) {
+        return null
+      }
+      const stat: fileIo.Stat = fileIo.statSync(path)
+      if (stat.size <= 0) {
+        return null
+      }
+      const file: fileIo.File = fileIo.openSync(path, fileIo.OpenMode.READ_ONLY)
+      try {
+        const buf: ArrayBuffer = new ArrayBuffer(stat.size)
+        const readLen: number = fileIo.readSync(file.fd, buf)
+        if (readLen <= 0) {
+          return null
+        }
+        const bytes: Uint8Array = new Uint8Array(buf, 0, readLen)
+        return util.TextDecoder.create('utf-8').decodeToString(bytes)
+      } finally {
+        fileIo.closeSync(file)
+      }
+    } catch (err) {
+      loge('read sandbox cache failed: ' + String(err))
+      return null
+    }
+  }
+
+  /** 接受一份解析好的点位，更新内存状态与来源标记 */
+  private accept(points: CameraPoint[], source: string): void {
+    this.cached = points
+    this.loaded = true
+    this.source = source
+    // 「后台改了状态但界面没变」时，先看这条：为 0 说明数据文件里没带订正，
+    // 问题在发布链路；大于 0 说明订正已经进到客户端模型里了。
+    const withStatus: number = points.filter((p: CameraPoint): boolean =>
+      p.status !== '').length
+    logi('loaded from ' + source + ': ' + points.length + ' points, coord='
+      + CAMERA_JSON_COORD + ', statusOverrides=' + withStatus + ', noDirection='
+      + points.filter((p: CameraPoint): boolean =>
+        CameraJsonService.resolveCaptureDirection(p.captureDirection) === undefined).length)
+  }
+
+  /**
+   * 文本 → 点位数组。解析失败或零有效点位返回 null，交调用方决定是否回退。
+   * 顶层元素既可能是点位对象，也可能是"批次数组"（[[...]]），两种都展平。
+   */
+  private static parsePoints(text: string): CameraPoint[] | null {
+    let parsed: object
+    try {
+      parsed = JSON.parse(text) as object
+    } catch (err) {
+      loge('json parse failed: ' + String(err))
+      return null
+    }
+    if (!Array.isArray(parsed)) {
+      logw('top-level is not an array, skip')
+      return null
+    }
+    const top: Object[] = parsed as Object[]
+    const points: CameraPoint[] = []
+    let skipped: number = 0
+    for (let i = 0; i < top.length; i++) {
+      const element: Object = top[i]
+      if (Array.isArray(element)) {
+        const batch: Object[] = element as Object[]
+        for (let j = 0; j < batch.length; j++) {
+          if (!CameraJsonService.pushValidPoint(batch[j], points)) {
+            skipped += 1
+          }
+        }
+      } else if (!CameraJsonService.pushValidPoint(element, points)) {
+        skipped += 1
+      }
+    }
+    // 全部非法不能当成"加载成功"：否则空数据会阻止后续重试，
+    // 且被上层当成"已加载但附近无摄像头"的数据源。
+    if (points.length === 0) {
+      loge('parsed but no valid points (skipped=' + skipped + ')')
+      return null
+    }
+    if (skipped > 0) {
+      logw('skipped ' + skipped + ' invalid records')
+    }
+    return points
   }
 
   /**
@@ -207,8 +340,11 @@ export class CameraJsonService {
       lat: p.lat,
       iconType: typeof p.iconType === 'string' ? p.iconType : '',
       captureDirection: typeof p.captureDirection === 'string' ? p.captureDirection : '',
+      captureDirectionText: typeof p.captureDirectionText === 'string' ? p.captureDirectionText : '',
       time: typeof p.time === 'string' ? p.time : '',
-      edittime: typeof p.edittime === 'string' ? p.edittime : ''
+      edittime: typeof p.edittime === 'string' ? p.edittime : '',
+      firstSeenAt: typeof p.firstSeenAt === 'string' ? p.firstSeenAt : '',
+      status: typeof p.status === 'string' ? p.status : ''
     })
     return true
   }
@@ -222,6 +358,26 @@ export class CameraJsonService {
   }
 
   /**
+   * 后台订正状态优先于 iconType 推导。
+   *
+   * 数据文件里的 status 由后台管理页面写入（ACTIVE / INACTIVE / UNCERTAIN），
+   * 是「后台改已停拍」能落到界面与避让算法的唯一通路；为空或不认识的取值
+   * （内置基线、老数据）退回 iconType 推导的默认态。
+   */
+  private static resolvePointStatus(raw: string, fallback: CameraPointStatus): CameraPointStatus {
+    switch (raw) {
+      case 'ACTIVE':
+        return CameraPointStatus.ACTIVE
+      case 'INACTIVE':
+        return CameraPointStatus.INACTIVE
+      case 'UNCERTAIN':
+        return CameraPointStatus.UNCERTAIN
+      default:
+        return fallback
+    }
+  }
+
+  /**
    * 数据文件点位 → 渲染模型。
    * iconType 语义已与数据源核实（见文件头声明），据此映射执法标签与状态，
    * 决定图标主色（1 橙 / 2 红 / 4、5 灰 / 6 蓝）；未约定的取值如实标注，不猜测归类。
@@ -232,9 +388,17 @@ export class CameraJsonService {
     const sem: CameraIconSemantics = CameraJsonService.resolveIconSemantics(p)
     const editTs: number = CameraJsonService.parseTimestamp(p.edittime)
     const dataTs: number = CameraJsonService.parseTimestamp(p.time)
+    const firstTs: number = CameraJsonService.parseTimestamp(p.firstSeenAt)
     const dir: string | undefined = CameraJsonService.resolveCaptureDirection(p.captureDirection)
+    // 展示文案：能规范化就用规范值；规范不出来就退回源站原文
+    // （用户要看到"方向待确认"这类说明，而不是一片空白）
+    const dirText: string | undefined = dir !== undefined
+      ? dir
+      : (p.captureDirectionText.length > 0 ? p.captureDirectionText : undefined)
     return {
       id: 'json-cam-' + p.id,
+      // 稳定键：实景图缓存与评论都按它定位（id 每次重抓会变，不能用）
+      pointKey: pointKeyOf(p.lat, p.lng),
       title: parts[0],
       subtitle: parts[1],
       position: { latitude: p.lat, longitude: p.lng, coord: CAMERA_JSON_COORD },
@@ -242,10 +406,12 @@ export class CameraJsonService {
       verifyStatus: VerifyStatus.PENDING,
       description: sem.description,
       enforcementTypes: sem.types,
-      pointStatus: sem.status,
+      pointStatus: CameraJsonService.resolvePointStatus(p.status, sem.status),
       captureDirection: dir,
+      captureDirectionText: dirText,
       sourceLabel: '摄像头坐标数据文件',
-      updatedAt: editTs > 0 ? editTs : dataTs
+      updatedAt: editTs > 0 ? editTs : dataTs,
+      firstSeenAt: firstTs
     }
   }
 
@@ -260,7 +426,7 @@ export class CameraJsonService {
    *   - 空串 220 条：数据源未确认拍向，返回 undefined，调用方按"相关"保守处理；
    *   - 异常 11 条：东西向 / 南北向 / 北向北，返回 undefined。
    *
-   * 异常项清单见 docs/captureDirection_异常清单.csv，待数据源后期修正。
+   * 异常项清单见 docs/points/captureDirection_异常清单.csv，待数据源后期修正。
    * 这里不做"猜一个方向"的补救——宁可少算一个相关点位，也不伪造数据。
    */
   static resolveCaptureDirection(raw: string): string | undefined {
@@ -411,9 +577,19 @@ export class MergedCameraProvider implements MapMarkerProvider {
     return true
   }
 
+  /**
+   * 作废合并缓存。点位数据换了一版后必须调用，否则上图读到的还是旧数据。
+   */
+  invalidate(): void {
+    this.mergedCache = null
+  }
+
   async fetchMarkers(bounds: GeoBounds | null, zoom: number): Promise<MarkerFetchResult> {
     if (!cameraJsonService.isLoaded()) {
-      return { markers: MergedCameraProvider.filterByBounds(PUBLIC_CAMERA_MARKERS, bounds), available: true }
+      return {
+        markers: MergedCameraProvider.filterByBounds(PUBLIC_CAMERA_MARKERS, bounds),
+        available: true
+      }
     }
     const cached: MapMarkerData[] | null = this.mergedCache
     if (cached === null) {
@@ -422,6 +598,7 @@ export class MergedCameraProvider implements MapMarkerProvider {
       const jsonMarkers: MapMarkerData[] = points.map((p: CameraPoint): MapMarkerData => {
         return CameraJsonService.toMarkerData(p)
       })
+      // 地图上图、搜索、路线途经比对共用这份数据，构建一次即全局一致
       const merged: MapMarkerData[] = PUBLIC_CAMERA_MARKERS.concat(jsonMarkers)
       this.mergedCache = merged
       logi('[perf] merged provider build: ' + points.length + ' points, map=' + (Date.now() - t0) + 'ms')

@@ -16,6 +16,8 @@ export interface MapLifecycleHost {
   mapReady: MapReadyState
   mapFailDetail: string
   commandSeq: number
+  /** 重载 timer 句柄：页面销毁前必须取消，否则 150ms 后会把已销毁页面重新武装看门狗 */
+  mapReloadTimer: number
   showToast(message: string, isError?: boolean): void
   getUIContext(): UIContext
 }
@@ -43,6 +45,12 @@ export function prepareMapLifecycle(page: MapLifecycleHost, appContext: common.C
 }
 
 export function teardownMapLifecycle(page: MapLifecycleHost): void {
+  // 取消未落地的重载：页面销毁后 timer 触发会把 mapAlive 重新置 true
+  // 并武装看门狗，已销毁页面被旧 timer 改写
+  if (page.mapReloadTimer !== -1) {
+    clearTimeout(page.mapReloadTimer)
+    page.mapReloadTimer = -1
+  }
   page.engine.dispose()
 }
 
@@ -62,11 +70,17 @@ export function reloadMapLifecycle(page: MapLifecycleHost): void {
   if (!page.mapAlive) {
     return
   }
+  // 上一次重载的 timer 还没落地又点了一次：先取消，避免两个 timer 交错
+  if (page.mapReloadTimer !== -1) {
+    clearTimeout(page.mapReloadTimer)
+    page.mapReloadTimer = -1
+  }
   page.mapReady = MapReadyState.INITIALIZING
   page.mapFailDetail = ''
   page.mapAlive = false
   page.engine.resetForReload()
-  setTimeout(() => {
+  page.mapReloadTimer = setTimeout(() => {
+    page.mapReloadTimer = -1
     page.mapAlive = true
     page.engine.armWatchdog()
     log.i('map reloaded')

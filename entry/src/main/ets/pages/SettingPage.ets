@@ -1,13 +1,23 @@
 /**
- * 京行地图 - 设置详情页（通用容器）
+ * 京行 - 说明页（通用容器）
  *
- * 四个设置项共用一个路由页，通过参数区分内容，避免四份重复模板。
- * 返回按钮同时支持标题栏点击与系统返回手势。
+ * 「关于我们」与「用户协议」共用这一页：两者都是"标题 + 若干区块"的只读文字，
+ * 分两套模板只会让排版越改越不一致。
+ *
+ * 关于我们额外有两块东西：应用信息卡（版本 / 备案号）和底部的诊断日志入口。
+ * 这两个都只对 about 生效，用户协议不显示——协议页不该混进工具入口。
  */
 
-import { SettingSection } from '../config/Settings'
+import { bundleManager, common } from '@kit.AbilityKit'
+import { BusinessError, pasteboard } from '@kit.BasicServicesKit'
+import { SettingBlock, SettingSection } from '../config/LegalBlocks'
+import { ICP_LICENSE, ICP_LICENSE_URL } from '../config/AppInfoConfig'
+import { PageTopBar } from '../components/PageTopBar'
+import { makeLogger } from '../utils/AppLog'
 import {
+  COLOR_ACCENT,
   COLOR_CARD_BACKGROUND,
+  COLOR_DIVIDER,
   COLOR_PAGE_BACKGROUND,
   COLOR_TEXT_MUTED,
   COLOR_TEXT_PRIMARY,
@@ -15,10 +25,10 @@ import {
   SIZE_CARD_RADIUS,
   SPACE_PAGE_PADDING,
   TEXT_BODY,
-  TEXT_CAPTION,
-  TEXT_CAPTION_SMALL,
-  TEXT_SECTION_TITLE
+  TEXT_CAPTION_SMALL
 } from '../utils/AppTheme'
+
+const log = makeLogger('SettingPage')
 
 /** 设置页路由参数 */
 export interface SettingPageParams {
@@ -26,12 +36,40 @@ export interface SettingPageParams {
   key: string
   /** 页面标题 */
   title: string
-  /** 页面说明 */
-  description: string
   /** 内容区块 */
   sections: SettingSection[]
   /** 底部备注 */
   footer: string
+}
+
+/**
+ * 把路由参数合并到默认值上，逐字段校验类型。
+ *
+ * 【为什么不能直接 as】路由参数在运行时是无类型的：缺字段时 as 出来的对象
+ * 对应属性就是 undefined，ForEach(this.params.sections) 拿到 undefined 会直接崩。
+ * 同类问题在反馈页真实发生过一次（lng 缺失 → toFixed 抛错）。
+ */
+function resolveParams(raw: object | undefined): SettingPageParams {
+  const fallback: SettingPageParams = {
+    key: '',
+    title: '',
+    sections: [],
+    footer: ''
+  }
+  if (raw === undefined || raw === null) {
+    return fallback
+  }
+  const bag: Record<string, Object> = raw as Record<string, Object>
+  const key: Object = bag.key
+  const title: Object = bag.title
+  const sections: Object = bag.sections
+  const footer: Object = bag.footer
+  return {
+    key: typeof key === 'string' ? key as string : '',
+    title: typeof title === 'string' ? title as string : '',
+    sections: Array.isArray(sections) ? sections as SettingSection[] : [],
+    footer: typeof footer === 'string' ? footer as string : ''
+  }
 }
 
 @Entry
@@ -40,86 +78,217 @@ struct SettingPage {
   @State params: SettingPageParams = {
     key: '',
     title: '',
-    description: '',
     sections: [],
     footer: ''
   }
 
+  /**
+   * 版本行文案（只显示 versionName，不含构建号）。
+   * 构建号对用户没有意义，反而暴露"同一个 1.0.0 改了好几版"。
+   * 构建号保留在 versionFull 里，长按可复制，反馈时能精确定位。
+   */
+  @State versionText: string = ''
+
+  /** 完整版本信息（含构建号），仅用于长按复制 */
+  private versionFull: string = ''
+
+  /** 复制后的提示文案，空串表示不显示 */
+  @State private copyHint: string = ''
+
   aboutToAppear(): void {
-    const raw: object | undefined = this.getUIContext().getRouter().getParams()
-    if (raw !== undefined && raw !== null) {
-      this.params = raw as SettingPageParams
+    this.params = resolveParams(this.getUIContext().getRouter().getParams())
+    if (this.params.key === 'about') {
+      this.loadVersion()
     }
+  }
+
+  /** 读取本应用版本信息；失败时留空，页面不显示版本行（宁缺勿错） */
+  private loadVersion(): void {
+    try {
+      const info: bundleManager.BundleInfo = bundleManager.getBundleInfoForSelfSync(
+        bundleManager.BundleFlag.GET_BUNDLE_INFO_DEFAULT)
+      this.versionText = info.versionName
+      this.versionFull = info.versionName + '（' + info.versionCode + '）'
+    } catch (err) {
+      const e = err as BusinessError
+      log.e('read bundle version failed: ' + e.code + ' ' + e.message)
+    }
+  }
+
+  /**
+   * 长按版本行：把完整版本信息（含构建号）复制到剪贴板。
+   * 用户平时不需要构建号，只有反馈"我的包是不是最新"时才需要，藏起来但不删。
+   */
+  private copyVersion(): void {
+    if (this.versionFull.length === 0) {
+      return
+    }
+    try {
+      const data: pasteboard.PasteData =
+        pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, this.versionFull)
+      pasteboard.getSystemPasteboard().setDataSync(data)
+      this.copyHint = '版本信息已复制'
+    } catch (err) {
+      const e = err as BusinessError
+      log.e('copy version failed: ' + e.code + ' ' + e.message)
+      this.copyHint = '复制失败'
+    }
+    setTimeout(() => {
+      this.copyHint = ''
+    }, 2000)
+  }
+
+  /** 点备案号跳工信部备案查询 */
+  private openIcp(): void {
+    const context: common.UIAbilityContext | undefined =
+      this.getUIContext().getHostContext() as common.UIAbilityContext
+    if (context === undefined) {
+      return
+    }
+    context.openLink(ICP_LICENSE_URL).catch((err: BusinessError) => {
+      log.e('open icp link failed: ' + JSON.stringify(err))
+    })
+  }
+
+  private openDiagnostic(): void {
+    this.getUIContext().getRouter().pushUrl({ url: 'pages/DiagnosticPage' })
+      .catch((err: BusinessError) => {
+        log.e('open diagnostic failed: ' + JSON.stringify(err))
+      })
+  }
+
+  /** 信息卡里的一行：左侧标签，右侧值 */
+  @Builder
+  InfoRow(label: string, value: string) {
+    Row() {
+      Text(label)
+        .fontSize(TEXT_CAPTION_SMALL + 1)
+        .fontColor(COLOR_TEXT_SECONDARY)
+
+      Blank()
+
+      Text(value)
+        .fontSize(TEXT_CAPTION_SMALL + 1)
+        .fontColor(COLOR_TEXT_PRIMARY)
+        .fontWeight(FontWeight.Medium)
+    }
+    .width('100%')
+  }
+
+  /** 区块标题：左侧强调色竖条 + 粗体，替代原来纯加粗的裸标题 */
+  @Builder
+  SectionHeading(text: string) {
+    Row() {
+      Rect()
+        .width(3)
+        .height(13)
+        .fill(COLOR_ACCENT)
+        .radius(2)
+        .margin({ right: 8 })
+
+      Text(text)
+        .fontSize(TEXT_BODY)
+        .fontWeight(FontWeight.Bold)
+        .fontColor(COLOR_TEXT_PRIMARY)
+    }
+    .width('100%')
+    .alignItems(VerticalAlign.Center)
+    .margin({ bottom: 10 })
   }
 
   build() {
     Column() {
-      // 标题栏
-      Row() {
-        Text('‹')
-          .fontSize(26)
-          .fontColor(COLOR_TEXT_PRIMARY)
-          .width(36)
-          .height(36)
-          .textAlign(TextAlign.Center)
-          .onClick(() => {
-            this.getUIContext().getRouter().back()
-          })
-
-        Text(this.params.title)
-          .fontSize(TEXT_SECTION_TITLE - 3)
-          .fontWeight(FontWeight.Bold)
-          .fontColor(COLOR_TEXT_PRIMARY)
-          .margin({ left: 4 })
-
-        Blank()
-      }
-      .width('100%')
-      .padding({ left: 8, right: SPACE_PAGE_PADDING, top: 8, bottom: 8 })
+      PageTopBar({ title: this.params.title })
 
       Scroll() {
         Column() {
-          Text(this.params.description)
-            .fontSize(TEXT_CAPTION)
-            .fontColor(COLOR_TEXT_SECONDARY)
-            .width('100%')
-            .margin({ bottom: 18 })
-
-          ForEach(this.params.sections, (section: SettingSection) => {
+          // ==================== 应用信息卡（仅关于我们） ====================
+          // 版本号是最常被问的信息，单独一张卡比埋在正文里更好找；
+          // 备案号有就显示，没有就不占位。
+          if (this.params.key === 'about'
+            && (this.versionText.length > 0 || ICP_LICENSE.length > 0)) {
             Column() {
-              Text(section.heading)
-                .fontSize(TEXT_BODY)
-                .fontWeight(FontWeight.Bold)
-                .fontColor(COLOR_TEXT_PRIMARY)
-                .width('100%')
-                .margin({ bottom: 8 })
+              if (this.versionText.length > 0) {
+                this.InfoRow('版本', this.versionText)
+              }
 
-              ForEach(section.paragraphs, (line: string) => {
-                Text(line)
-                  .fontSize(TEXT_CAPTION_SMALL + 1)
-                  .fontColor(COLOR_TEXT_SECONDARY)
-                  .lineHeight(21)
-                  .width('100%')
-                  .margin({ bottom: 8 })
-              }, (line: string) => line)
+              if (ICP_LICENSE.length > 0) {
+                Divider()
+                  .strokeWidth(1)
+                  .color(COLOR_DIVIDER)
+                  .margin({ top: 12, bottom: 12 })
 
-              ForEach(section.items, (entry: string) => {
                 Row() {
-                  Text('·')
-                    .fontSize(TEXT_CAPTION_SMALL + 1)
-                    .fontColor(COLOR_TEXT_MUTED)
-                    .margin({ right: 6 })
-
-                  Text(entry)
+                  Text('备案号')
                     .fontSize(TEXT_CAPTION_SMALL + 1)
                     .fontColor(COLOR_TEXT_SECONDARY)
-                    .lineHeight(21)
-                    .layoutWeight(1)
+
+                  Blank()
+
+                  Text(ICP_LICENSE)
+                    .fontSize(TEXT_CAPTION_SMALL + 1)
+                    .fontColor(COLOR_TEXT_PRIMARY)
+                    .fontWeight(FontWeight.Medium)
                 }
                 .width('100%')
-                .alignItems(VerticalAlign.Top)
-                .margin({ bottom: 6 })
-              }, (entry: string) => entry)
+                .onClick(() => {
+                  this.openIcp()
+                })
+              }
+
+              if (this.copyHint.length > 0) {
+                Text(this.copyHint)
+                  .fontSize(TEXT_CAPTION_SMALL)
+                  .fontColor(COLOR_TEXT_MUTED)
+                  .width('100%')
+                  .margin({ top: 8 })
+              }
+            }
+            .alignItems(HorizontalAlign.Start)
+            .width('100%')
+            .padding(SPACE_PAGE_PADDING)
+            .backgroundColor(COLOR_CARD_BACKGROUND)
+            .borderRadius(SIZE_CARD_RADIUS)
+            .margin({ bottom: 14 })
+            .gesture(LongPressGesture({ duration: 600 }).onAction(() => {
+              this.copyVersion()
+            }))
+          }
+
+          // ==================== 正文区块 ====================
+          ForEach(this.params.sections, (section: SettingSection) => {
+            Column() {
+              this.SectionHeading(section.heading)
+
+              // 一条有序的块列表：p 普通段落 / b 加粗条款 / i 列表项。
+              // 顺序即原文顺序，不再拆成两个数组各自 ForEach（协议里加粗与普通段落是交错的）。
+              ForEach(section.blocks, (block: SettingBlock, index: number) => {
+                if (block.kind === 'i') {
+                  Row() {
+                    Text('·')
+                      .fontSize(TEXT_CAPTION_SMALL + 1)
+                      .fontColor(COLOR_TEXT_MUTED)
+                      .margin({ right: 6 })
+
+                    Text(block.text)
+                      .fontSize(TEXT_CAPTION_SMALL + 1)
+                      .fontColor(COLOR_TEXT_SECONDARY)
+                      .lineHeight(21)
+                      .layoutWeight(1)
+                  }
+                  .width('100%')
+                  .alignItems(VerticalAlign.Top)
+                  .margin({ bottom: 6 })
+                } else {
+                  Text(block.text)
+                    .fontSize(TEXT_CAPTION_SMALL + 1)
+                    .fontColor(block.kind === 'b' ? COLOR_TEXT_PRIMARY : COLOR_TEXT_SECONDARY)
+                    .fontWeight(block.kind === 'b' ? FontWeight.Bold : FontWeight.Normal)
+                    .lineHeight(22)
+                    .width('100%')
+                    .margin({ bottom: 8 })
+                }
+              }, (block: SettingBlock, index: number) => section.heading + '-' + String(index))
             }
             .alignItems(HorizontalAlign.Start)
             .width('100%')
@@ -133,9 +302,25 @@ struct SettingPage {
             Text(this.params.footer)
               .fontSize(TEXT_CAPTION_SMALL)
               .fontColor(COLOR_TEXT_MUTED)
+              .lineHeight(19)
               .width('100%')
               .textAlign(TextAlign.Center)
-              .margin({ top: 4, bottom: 24 })
+              .padding({ left: 8, right: 8 })
+              .margin({ top: 2, bottom: 12 })
+          }
+
+          // ==================== 诊断日志入口（仅关于我们） ====================
+          // 普通用户不需要它，但排障时又必须找得到，所以从设置一级入口降级到这里：
+          // 一个不起眼的文字链接，不占版面，也不会让人误点。
+          if (this.params.key === 'about') {
+            Text('诊断日志')
+              .fontSize(TEXT_CAPTION_SMALL - 1)
+              .fontColor(COLOR_TEXT_MUTED)
+              .padding({ top: 8, bottom: 8, left: 12, right: 12 })
+              .margin({ bottom: 24 })
+              .onClick(() => {
+                this.openDiagnostic()
+              })
           }
         }
         .width('100%')

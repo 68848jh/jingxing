@@ -1,7 +1,8 @@
 /**
- * 京行地图 - 底部导航
+ * 京行 - 底部导航
  *
- * 四个 Tab：地图 / 道路 / 收藏 / 我的。
+ * 三个 Tab：地图 / 收藏 / 我的。
+ * （v1.0.0(5) 起"道路"页下线，详见 Index.ets 顶部说明）
  * 选中态由父页面的 selectedTab 驱动，点击后通过 onTabChange 回传。
  */
 
@@ -21,7 +22,6 @@ interface NavTab {
 
 const NAV_TABS: NavTab[] = [
   { icon: '⌖', label: '地图' },
-  { icon: '↗', label: '道路' },
   { icon: '☆', label: '收藏' },
   { icon: '●', label: '我的' }
 ]

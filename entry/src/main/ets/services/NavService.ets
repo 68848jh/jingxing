@@ -1,5 +1,5 @@
 /**
- * 京行地图 - 应用内导航状态机
+ * 京行 - 应用内导航状态机
  *
  * 【能力边界，如实声明】
  * - 本服务不提供 turn-by-turn 行车引导（没有语音播报、没有路口放大图、
@@ -24,7 +24,17 @@ export const NAV_OFF_ROUTE_M: number = 60
 /** 到达判定半径（米）：距终点小于该值即视为到达 */
 export const NAV_ARRIVE_M: number = 50
 /** 进度回退容忍（米）：定位抖动会让投影点时而前时而后，只往前进方向更新 */
-const NAV_PROGRESS_BACKTRACK_M: number = 30
+const NAV_PROGRESS_BACKTRACK_M: number = 10
+/**
+ * 导航进度的投影搜索窗口（米）：只在上次进度 [后退 80, 前进 600] 这一段里找最近点。
+ *
+ * 【为什么是这两个数】后退给 80 米，足够吸收定位噪声（城市道路 GPS 沿路线方向的
+ * 误差量级）和一次缓慢的减速停车；前进给 600 米，按 120km/h 算够 18 秒，
+ * 即使一次 tick 因主线程繁忙被拖长也不会把车"甩出"窗口。窗口内找不到候选
+ * （例如刚从后台回来、定位中断很久）才退回全量投影。
+ */
+const NAV_SEARCH_BACK_M: number = 80
+const NAV_SEARCH_AHEAD_M: number = 600
 
 /** 折线弧长投影结果 */
 export interface RouteProjection {
@@ -92,6 +102,20 @@ export class NavService {
    */
   static projectAfter(p: mapCommon.LatLng, polyline: Array<mapCommon.LatLng>,
     minArclenM: number): RouteProjection | null {
+    return NavService.projectRange(p, polyline, minArclenM, Number.MAX_VALUE)
+  }
+
+  /**
+   * 投影，只在线段弧长落在 [minArclenM, maxArclenM] 窗口内时参与最近点比较。
+   *
+   * 【为什么需要窗口】全局最近点投影在"路线自己靠近自己"的地方会跳段：
+   * 立交、环路、往返同一条路，甚至只是平行辅路，最近点都可能突然跳到几公里外的
+   * 另一段上，导航进度随之瞬间前跳或回退。导航是有历史状态的——上一秒还在
+   * 第 3 公里，这一秒不可能在第 8 公里。把搜索范围锁在上一位置附近，
+   * 跳段就不可能发生。
+   */
+  private static projectRange(p: mapCommon.LatLng, polyline: Array<mapCommon.LatLng>,
+    minArclenM: number, maxArclenM: number): RouteProjection | null {
     if (polyline.length < 2) {
       return null
     }
@@ -110,10 +134,10 @@ export class NavService {
         continue
       }
       const segLen: number = Math.sqrt(len2)
-      const skip: boolean = arclen + segLen < minArclenM
+      // 整段在窗口之前 / 整段在窗口之后：只累加弧长，不参与比较
+      const skip: boolean = arclen + segLen < minArclenM || arclen > maxArclenM
       let t: number = -(ax * dx + ay * dy) / len2
       if (skip) {
-        // 整段都在允许范围之前：只累加弧长，不参与最近点比较
         arclen += segLen
         continue
       }
@@ -144,13 +168,20 @@ export class NavService {
   }
 
   /**
-   * 计算导航进度。previousTraveledM 用于吸收定位抖动导致的进度回退：
+   * 计算导航进度。previousTraveledM 既用于限制搜索窗口，也用于吸收残余回退：
    * 新投影弧长比上次退超过 NAV_PROGRESS_BACKTRACK_M 才认（例如真的掉头），
    * 否则保持不变。
    */
   static progress(current: mapCommon.LatLng, polyline: Array<mapCommon.LatLng>,
     routeDurationS: number, previousTraveledM: number): NavProgress | null {
-    const proj: RouteProjection | null = NavService.project(current, polyline)
+    // 先在"上次进度附近"找：避免路线自我靠近时最近点跳段，进度就不会瞬移
+    let proj: RouteProjection | null = NavService.projectRange(current, polyline,
+      Math.max(0, previousTraveledM - NAV_SEARCH_BACK_M),
+      previousTraveledM + NAV_SEARCH_AHEAD_M)
+    if (proj === null) {
+      // 窗口内一个候选都没有（首次定位、长时间断连后恢复）：退回全量投影
+      proj = NavService.project(current, polyline)
+    }
     if (proj === null) {
       return null
     }

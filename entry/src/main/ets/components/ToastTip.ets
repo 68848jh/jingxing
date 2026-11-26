@@ -1,5 +1,5 @@
 /**
- * 京行地图 - 轻提示
+ * 京行 - 轻提示
  *
  * 用于定位失败等一次性反馈，不走系统 Toast，保持视觉一致。
  * 由父页面控制 visible，3 秒后自动消失。
@@ -9,6 +9,7 @@ import {
   COLOR_ACCENT_LIGHT,
   COLOR_STATUS_ERROR,
   COLOR_TEXT_PRIMARY,
+  COLOR_TOAST_BACKGROUND,
   SIZE_INPUT_RADIUS,
   TEXT_CAPTION
 } from '../utils/AppTheme'
@@ -38,7 +39,7 @@ export struct ToastTip {
     }
     .width('calc(100% - 48vp)')
     .padding({ left: 14, right: 14, top: 11, bottom: 11 })
-    .backgroundColor('#E61F2C39')
+    .backgroundColor(COLOR_TOAST_BACKGROUND)
     .borderRadius(SIZE_INPUT_RADIUS)
     .margin({ left: 24, right: 24 })
     .opacity(this.visible ? 1 : 0)

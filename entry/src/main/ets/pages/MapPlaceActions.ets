@@ -8,20 +8,23 @@ import { CoordSystem, GeoPoint, MapMarkerData, MarkerKind } from '../models/MapD
 import { VerifyStatus } from '../models/RoadModel'
 import { LandmarkEntry } from '../models/ViolationSmsParser'
 import { favoriteService } from '../services/FavoriteService'
+import { LOGIN_TIP_FAVORITE, requireLoginForFavorite } from '../services/HuaweiAccountService'
 import { placeSearchService, PlaceHit, PlaceSearchResult, PoiDetailName, ReverseAddressInfo } from '../services/PlaceSearchService'
 import { haversineMeters } from '../components/MarkerInfoCard'
 import { makeLogger } from '../utils/AppLog'
-import { resetPlaceInfoState, MarkerInfoState } from './MapSelectionState'
+import { resetPlaceInfoState, MarkerSelectionState } from './MapSelectionState'
 
 const log = makeLogger('MapPlaceActions')
 
-export interface MapPlaceActionHost extends MarkerInfoState {
+export interface MapPlaceActionHost extends MarkerSelectionState {
   getUIContext(): UIContext
   currentCenter: GeoPoint
-  selectedMarker: MapMarkerData | null
+  selectMarker(data: MapMarkerData, compact: boolean, placeOnly?: boolean): void
   lastKnownPosition: GeoPoint | null
   showToast(message: string, isError: boolean): void
   engine: MapEngine
+  /** 地点检索命中后收起搜索框 + 历史面板，把屏幕还给信息卡 */
+  collapseSearch(): void
 }
 
 export function placeDisplayTitle(marker: MapMarkerData): string {
@@ -104,10 +107,17 @@ export async function togglePlaceFavorite(page: MapPlaceActionHost): Promise<voi
     return
   }
   const title: string = placeDisplayTitle(marker)
+  // 收藏与账号绑定：未登录只拦"新增"，取消收藏上面已经放行
+  if (!requireLoginForFavorite(false)) {
+    page.showToast(LOGIN_TIP_FAVORITE, true)
+    return
+  }
   const subtitle: string = page.selectedMarkerAddress !== ''
     ? page.selectedMarkerAddress
     : marker.position.latitude.toFixed(5) + ', ' + marker.position.longitude.toFixed(5)
-  const ok: boolean = await favoriteService.add(type, marker.id, title, subtitle)
+  // 把 marker.position 一并写入：收藏页要靠它提供"跳回地图定位 / 路线 / 导航"入口。
+  // 不带位置的收藏项只能看名字，无法定位，价值大打折扣。
+  const ok: boolean = await favoriteService.add(type, marker.id, title, subtitle, marker.position)
   if (ok) {
     page.selectedMarkerFavorited = true
     page.showToast('已收藏「' + title + '」', false)
@@ -133,7 +143,9 @@ export async function searchPlaceFallback(page: MapPlaceActionHost, kw: string):
     return
   }
   const result: MapMarkerData = buildPlaceSearchResult(hit)
-  page.selectedMarker = result
+  page.selectMarker(result, true)
+  // 命中地点 = 搜索完成：收起搜索框与历史面板，信息卡取而代之占据屏幕
+  page.collapseSearch()
   page.showToast('已定位地点：' + hit.name, false)
   focusSearchResult(page, { latitude: hit.latitude, longitude: hit.longitude, coord: CoordSystem.GCJ02 }, 14)
 }

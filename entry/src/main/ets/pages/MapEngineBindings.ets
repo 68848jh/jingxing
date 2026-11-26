@@ -6,6 +6,15 @@ import { dismissSelectedMarkerState, MarkerSelectionState } from './MapSelection
 
 const log = makeLogger('MapEngineBindings')
 
+/**
+ * 长按地图造出来的虚拟标记 id。
+ *
+ * 【为什么要抽成常量】这个 id 是"这个点没有真名"的唯一判据——起终点行靠它
+ * 决定是显示标记标题（「长按位置」）还是换成逆地理地址（见 MapPage.routeLabelFor）。
+ * 写死两处字符串，哪天改一处就会静默退回占位名。
+ */
+export const LONG_PRESS_MARKER_ID: string = 'map-long-press'
+
 export interface MapPageBindingHost extends MarkerSelectionState {
   engine: MapEngine
   mapReady: MapReadyState
@@ -14,13 +23,17 @@ export interface MapPageBindingHost extends MarkerSelectionState {
   currentCenter: GeoPoint
   markerCount: number
   routePanelVisible: boolean
+  /** 图层面板（Map Kit 自带底图类型切换）是否展开，点地图空白处时收起 */
+  layerPanelVisible: boolean
   showToast(message: string, isError?: boolean): void
-  autoLocate(): Promise<void>
-  selectMarker(data: MapMarkerData, compact: boolean, placeOnly?: boolean): void
+  autoLocate(silent?: boolean): Promise<void>
+  selectMarker(data: MapMarkerData, compact: boolean, placeOnly?: boolean, keepRouteMode?: boolean): void
   resetPlaceInfo(): void
   fillPlaceInfo(markerId: string, point: GeoPoint, name: string): void
   upgradePoiTitle(markerId: string, poiId: string, defaultName: string): void
   closeRouteMode(): void
+  /** 刷新 lastKnownPosition：原生定位按钮点击后由引擎回调，需要页面拿一次当前位置 */
+  refreshLastKnownPosition(): Promise<void>
 }
 
 export function bindEngineCallbacks(page: MapPageBindingHost): void {
@@ -32,7 +45,10 @@ export function bindEngineCallbacks(page: MapPageBindingHost): void {
       page.showToast(detail, true)
     }
     if (state === MapReadyState.READY) {
-      page.autoLocate().catch((err: Object): void => {
+      // 静默定位：权限未授予时直接跳过，不弹申请框。
+      // 应用市场审核 7.20：禁止首次启动时批量申请权限，
+      // 权限申请只允许由用户主动触发（路线规划 / 导航等场景）。
+      page.autoLocate(true).catch((err: Object): void => {
         log.e('autoLocate threw: ' + String(err))
       })
     }
@@ -66,8 +82,13 @@ export function bindEngineCallbacks(page: MapPageBindingHost): void {
   }
 
   page.engine.onMapLongClick = (point: GeoPoint): void => {
+    // 长按统一弹"长按位置"选点卡。路线面板打开时卡片由 routePickMode
+    // 带出「设为起点/终点/途经点/避让点」四个动作（keepRouteMode 保住路线模式
+    // 不被 selectMarker 关掉）；普通浏览时仍是"路线/收藏"。
+    // 不再直接长按加途经点：先让用户看清选中的是哪、再决定它扮演什么角色。
+    const keepRouteMode: boolean = page.routePanelVisible
     const data: MapMarkerData = {
-      id: 'map-long-press',
+      id: LONG_PRESS_MARKER_ID,
       title: '长按位置',
       subtitle: '',
       position: point,
@@ -78,17 +99,30 @@ export function bindEngineCallbacks(page: MapPageBindingHost): void {
       updatedAt: 0
     }
     page.resetPlaceInfo()
-    page.selectMarker(data, true, true)
-    page.fillPlaceInfo('map-long-press', point, '')
+    page.selectMarker(data, true, true, keepRouteMode)
+    page.fillPlaceInfo(LONG_PRESS_MARKER_ID, point, '')
   }
 
   page.engine.onMapClick = (point: GeoPoint): void => {
     if (page.selectedMarker !== null) {
       dismissSelectedMarkerState(page)
     }
+    // 图层面板浮在地图上，点地图（拖动/点击空白）即视为看完，顺手收起
+    page.layerPanelVisible = false
   }
 
   page.engine.onMarkerCountChange = (count: number): void => {
     page.markerCount = count
+  }
+
+  // 原生「回到当前位置」按钮点击。
+  // 【权限必须由应用申请】SDK 跑在独立 mapservice 进程里，拿不到应用的
+  // UIAbility 上下文，无法替应用拉起权限弹窗——未授权时点击只会静默失败。
+  // 所以这里必须走非静默 autoLocate(false)：未授权时弹权限申请框（单权限、
+  // 用户主动触发场景，符合审核 7.20），授权后取位置 → 开定位图层 → 移相机。
+  page.engine.onNativeMyLocationClick = (): void => {
+    page.autoLocate(false).catch((err: Object): void => {
+      log.e('autoLocate from native button threw: ' + String(err))
+    })
   }
 }

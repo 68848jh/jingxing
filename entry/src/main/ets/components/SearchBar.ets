@@ -1,5 +1,5 @@
 /**
- * 京行地图 - 搜索框
+ * 京行 - 搜索框
  *
  * 交互约定：
  *   - 输入过程中通过 onTextChange 实时回传（父页面持有受控值）
@@ -87,6 +87,19 @@ export struct SearchBar {
 
   onExpandedChange: (expanded: boolean) => void = () => {}
 
+  /**
+   * 历史面板是否作为浮层挂载（不参与布局）。
+   *
+   * 【为什么需要这个开关】本组件在父页面是要参与 fit 布局的：父页面里搜索区是
+   * Row 的一个 layoutWeight(1) 子项，而 layoutWeight 的分配基准是交叉轴尺寸——
+   * 也就是高度。面板若作为根 Column 的普通子节点，会把根 Column 撑高，搜索区
+   * 分到的宽度就按比例缩水；面板再 width('100%') 铺开时只能拿到缩水后的宽度，
+   * 左右各露一截父级背景，看起来像面板镶了黑边。
+   * 挂成 overlay 后不参与布局，面板宽度锚定在搜索区已有的宽度上，
+   * 与输入框严丝合缝，也不再顶动下方的地图。
+   */
+  @Prop panelAsOverlay: boolean = false
+
   /** 展开后自动抢焦点，避免"点了图标还得再点一次输入框" */
   private inputKey: string = 'jingxing_search_input'
 
@@ -111,6 +124,21 @@ export struct SearchBar {
    */
   private focusKeepExpanded(): void {
     focusControl.requestFocus(this.inputKey)
+    // 点空白区也要把面板带出来：焦点已经在框里时 requestFocus 不会触发 onFocus，
+    // 面板就永远不弹了（用户点了一下白框却什么也没发生）
+    this.openHistoryIfAny()
+  }
+
+  /**
+   * 有历史就把面板打开。
+   * 【为什么要单独抽出来】刚展开搜索框时输入框是空的、历史数据也没变化，
+   * 既不会触发 onFocus 之外的任何回调，也不会触发 historyItems 的 @Watch，
+   * 所以必须在这两处入口各显式调一次，否则"点开搜索框看不到历史"。
+   */
+  private openHistoryIfAny(): void {
+    if (this.historyItems.length > 0 && !this.showHistory) {
+      this.onHistoryVisibleChange(true)
+    }
   }
 
   /**
@@ -139,13 +167,24 @@ export struct SearchBar {
     this.onTextChange(this.text)
   }
 
-  /** 历史列表刷新时保持面板展开：用户边打字边看到候选变少，是预期行为 */
+  /**
+   * 历史列表刷新时**不再**自动弹面板。
+   *
+   * 【为什么去掉自动弹】原来这里会在 historyItems 变化时无条件
+   * onHistoryVisibleChange(true)，本意是"刚展开搜索框也能看到历史"。
+   * 但那个场景已经被三个主动入口覆盖：
+   *   - 点胶囊展开 → onClick 里显式 openHistoryIfAny()
+   *   - 点输入框   → TextInput.onFocus 里显式展开
+   *   - 点白框     → focusKeepExpanded() 里显式 openHistoryIfAny()
+   * 而"数据变化"这个副作用会在完全无关的场景误触发：确认路线起终点时
+   * 会把地名写进搜索历史（MapEndpointActions.confirmEndpoint）→ 刷新数组
+   * → 这里自动弹面板 → 顶部搜索历史凭空出现，且弹出后没人关，
+   * 下次点起终点输入框就变成"面板内建议 + 顶部搜索历史"两个列表叠在一起。
+   *
+   * 保留空实现（而不是删掉 @Watch）是为了让"历史数据变了"这件事仍然
+   * 有一个明确的落点，将来若要加"高亮新条目"之类的逻辑有地方放。
+   */
   onHistoryChanged(): void {
-    // 只看有没有候选：候选为空时展开一个空面板没有意义。
-    // 不再判 text —— 刚展开搜索框时输入框本来就是空的，那正是要看历史的时候。
-    if (this.historyItems.length > 0 && !this.showHistory) {
-      this.onHistoryVisibleChange(true)
-    }
   }
 
   private pick(item: SearchHistoryItem): void {
@@ -194,6 +233,54 @@ export struct SearchBar {
 
   build() {
     Column() {
+      // 搜索框本体（折叠胶囊 / 展开输入框）。
+      // 历史面板可能挂成它的 overlay，所以这里单独抽出来，两路共用同一份节点。
+      this.SearchFieldRow()
+
+      // 【留在流里的兜底挂载】父页面没接管 overlay 时，面板照旧紧贴框下方。
+      // 接管时面板改由 overlay 渲染，这里不重复渲染第二份。
+      if (this.panelVisible() && !this.panelAsOverlay) {
+        this.HistoryPanel()
+      }
+    }
+    // 折叠态不写 width('100%')：胶囊按钮会被 Column 拉满整行、撑到顶栏左侧，
+    // 变成"右边空一大片"的怪样子。只有展开态才需要占满整行。
+    .width(this.iconOnly && !this.expanded ? undefined : '100%')
+    .alignItems(this.iconOnly && !this.expanded ? HorizontalAlign.End : HorizontalAlign.Start)
+    // 【面板走 overlay】overlay 不是布局子节点，不会撑高本组件，
+    // 父页面按 layoutWeight 分宽度时就不会被面板的高度带着缩水。
+    // 位置由 offset 顶到搜索框下方（SIZE_SEARCH_HEIGHT + 6）。
+    // 父页面不接管时退回"普通子节点 + margin-top"的老路子。
+    .overlay(this.OverlayPanel(), {
+      // 【方向必须写 TopStart】默认是 Center，面板会以本组件中心点上下居中，
+      // 压住搜索框本身。
+      align: Alignment.TopStart,
+      offset: { x: 0, y: SIZE_SEARCH_HEIGHT + 6 }
+    })
+  }
+
+  /**
+   * overlay 挂载用的面板包装。
+   * 【必须包一层再约束尺寸】overlay 的子组件按"最大约束（整屏）"测量，
+   * 面板里的 Column 会把剩余空间全分给收尾的 Blank()，高度从 276px 一路
+   * 撑到底变成 2377px。直接给 HistoryPanel 写 .height('auto') 也没用，
+   * 因为那条约束落在 Builder 内的节点上、不改变测量约束本身；
+   * 换成"外层用 auto 包住、内层再按内容排"，高度才真正只由条目数决定。
+   */
+  @Builder
+  OverlayPanel() {
+    if (this.panelVisible() && this.panelAsOverlay) {
+      Column() {
+        this.HistoryPanel()
+      }
+      .alignItems(HorizontalAlign.Start)
+      .constraintSize({ maxWidth: '100%' })
+    }
+  }
+
+  @Builder
+  SearchFieldRow() {
+    Column() {
       // 折叠态：图标 + "搜索"文字胶囊，点它原地展开成完整输入框。
       //
       // 【不再用 40vp 独立圆钮】圆钮样式在一块 8vp 高的深色渐变顶沿上，
@@ -218,6 +305,9 @@ export struct SearchBar {
         .onClick(() => {
           this.onExpandedChange(true)
           this.focusInput()
+          // 【展开即给历史】不能只靠 onFocus：焦点没变时它不触发，
+          // 用户点了胶囊却看不到已经存下来的历史。
+          this.openHistoryIfAny()
         })
       } else {
         Row() {
@@ -261,138 +351,60 @@ export struct SearchBar {
               this.onHistoryVisibleChange(false)
               this.submit()
             })
-            // 【不再失焦自动收起】
-            // 原逻辑：iconOnly 且输入为空时失焦 → 收起。实际表现是
-            // 刚从图标展开、还没点输入框就退回图标态，用户根本没机会输入。
-            // 原因：展开瞬间焦点仍在原位置甚至无处聚焦，键盘/布局重算引发的
-            // 一次 blur 就把整条搜索框撤掉了。收起改由「取消」显式触发，
-            // 语义更明确，也不会和"点搜索框想输入"这个动作打架。
+          // 【不再失焦自动收起】
+          // 原逻辑：iconOnly 且输入为空时失焦 → 收起。实际表现是
+          // 刚从图标展开、还没点输入框就退回图标态，用户根本没机会输入。
+          // 原因：展开瞬间焦点仍在原位置甚至无处聚焦，键盘/布局重算引发的
+          // 一次 blur 就把整条搜索框撤掉了。收起改由「取消」显式触发，
+          // 语义更明确，也不会和"点搜索框想输入"这个动作打架。
 
-        // 清空按钮：仅在有内容时出现
-        if (this.text.length > 0) {
-          Text('✕')
-            .fontSize(13)
-            .fontColor(COLOR_TEXT_MUTED)
-            .width(22)
-            .height(22)
-            .textAlign(TextAlign.Center)
-            .margin({ left: 6 })
-            .borderRadius(11)
-            .onClick(() => {
-              this.text = ''
-              this.onHistoryVisibleChange(false)
-              this.onClearText()
-            })
-        }
-
-        // 收起入口：仅折叠模式下出现。清空按钮清的是文字，
-        // 这里清的是整个「展开态」，两者语义不同，不能合并成一个 ✕。
-        if (this.iconOnly) {
-          Text('取消')
-            .fontSize(TEXT_CAPTION_SMALL)
-            .fontColor(COLOR_TEXT_SECONDARY)
-            .padding({ left: 8, right: 2, top: 4, bottom: 4 })
-            .margin({ left: 2 })
-            .onClick(() => {
-              this.collapse()
-            })
-        }
-      }
-      .width('100%')
-      .height(SIZE_SEARCH_HEIGHT)
-      .padding({ left: 14, right: 14 })
-      .backgroundColor(COLOR_CARD_BACKGROUND)
-      .borderRadius(SIZE_INPUT_RADIUS)
-      // 整行垂直居中：放大镜方框与输入框同高，容器居中即可对齐
-      .alignItems(VerticalAlign.Center)
-      // 点在框内空白处（图标外的内边距、行尾空白）也算"点搜索框"：
-      // 抢回焦点而不是让这次点击落空。输入框自己有 onClick 时会被它先吃掉，
-      // 这里只兜住"点到了框但没点到输入框"的情况。
-      .onClick(() => {
-        this.focusKeepExpanded()
-      })
-      // 【双击不再这里拦】地图 SDK 自带双击放大且无关闭开关，而 TextInput
-      // 内部消费触摸序列，挂在它或它父容器上的 TapGesture(count:2) 都拿不到
-      // 完整的第二次点击（实测双击后地图照样放大）。改由父页面在搜索展开时
-      // 叠一层全屏透明屏蔽层把触摸挡在地图之外，见 MapPage.SearchTouchMask。
-      }
-
-      // 历史下拉面板：紧贴搜索框下方
-      if (this.panelVisible()) {
-        Column() {
-          Row() {
-            Text('搜索历史')
-              .fontSize(TEXT_CAPTION_SMALL)
+          // 清空按钮：仅在有内容时出现
+          if (this.text.length > 0) {
+            Text('✕')
+              .fontSize(13)
               .fontColor(COLOR_TEXT_MUTED)
-
-            Blank()
-
-            Text('清空')
-              .fontSize(TEXT_CAPTION_SMALL)
-              .fontColor(COLOR_TEXT_SECONDARY)
-              .padding({ left: 8, right: 8, top: 4, bottom: 4 })
+              .width(22)
+              .height(22)
+              .textAlign(TextAlign.Center)
+              .margin({ left: 6 })
+              .borderRadius(11)
               .onClick(() => {
+                this.text = ''
                 this.onHistoryVisibleChange(false)
-                this.onClearHistory()
+                this.onClearText()
               })
           }
-          .width('100%')
-          .padding({ left: 14, right: 10, top: 10, bottom: 6 })
 
-          Divider()
-            .strokeWidth(0.5)
-            .color(COLOR_DIVIDER)
-
-          ForEach(this.visibleItems(), (item: SearchHistoryItem) => {
-            Row() {
-              // "⌕" 作为历史条目前缀，和上方输入框视觉统一（同一个 Builder 保证对齐一致）
-              this.SearchGlyph(13)
-
-              Text(item.text)
-                .fontSize(TEXT_INPUT)
-                .fontColor(COLOR_TEXT_PRIMARY)
-                .maxLines(1)
-                .textOverflow({ overflow: TextOverflow.Ellipsis })
-                .layoutWeight(1)
-                .margin({ left: 8 })
-
-              Text('✕')
-                .fontSize(12)
-                .fontColor(COLOR_TEXT_MUTED)
-                .width(24)
-                .height(24)
-                .textAlign(TextAlign.Center)
-                .borderRadius(12)
-                .onClick(() => {
-                  this.onRemoveHistory(item.key)
-                })
-            }
-            .width('100%')
-            .height(38)
-            .padding({ left: 14, right: 8 })
-            .alignItems(VerticalAlign.Center)
-            .onClick(() => {
-              this.pick(item)
-            })
-          }, (item: SearchHistoryItem) => item.key)
-
-          // 超出上限时提示还有几条，避免用户以为历史丢了
-          if (this.historyItems.length > HISTORY_VISIBLE_MAX) {
-            Text('还有 ' + (this.historyItems.length - HISTORY_VISIBLE_MAX) + ' 条历史，继续输入可筛选')
+          // 收起入口：仅折叠模式下出现。清空按钮清的是文字，
+          // 这里清的是整个「展开态」，两者语义不同，不能合并成一个 ✕。
+          if (this.iconOnly) {
+            Text('取消')
               .fontSize(TEXT_CAPTION_SMALL)
-              .fontColor(COLOR_TEXT_MUTED)
-              .width('100%')
-              .padding({ left: 14, top: 6, bottom: 10 })
-          } else {
-            Blank().height(6)
+              .fontColor(COLOR_TEXT_SECONDARY)
+              .padding({ left: 8, right: 2, top: 4, bottom: 4 })
+              .margin({ left: 2 })
+              .onClick(() => {
+                this.collapse()
+              })
           }
         }
         .width('100%')
-        .margin({ top: 6 })
+        .height(SIZE_SEARCH_HEIGHT)
+        .padding({ left: 14, right: 14 })
         .backgroundColor(COLOR_CARD_BACKGROUND)
         .borderRadius(SIZE_INPUT_RADIUS)
-        .alignItems(HorizontalAlign.Start)
-        // 面板本身滚动不了（Column），条目数已限制在 8 条内，高度可控
+        // 整行垂直居中：放大镜方框与输入框同高，容器居中即可对齐
+        .alignItems(VerticalAlign.Center)
+        // 点在框内空白处（图标外的内边距、行尾空白）也算"点搜索框"：
+        // 抢回焦点而不是让这次点击落空。输入框自己有 onClick 时会被它先吃掉，
+        // 这里只兜住"点到了框但没点到输入框"的情况。
+        .onClick(() => {
+          this.focusKeepExpanded()
+        })
+        // 【双击不用在这里拦】地图 SDK 自带双击放大且无关闭开关，早先靠父页面叠一层
+        // 全屏透明屏蔽层把触摸挡在地图之外，但遮罩同时吃掉了那一片的地图拖动。
+        // 现在地图已从顶部栏下方开始铺（两者不再重叠），双击输入框的第二下
+        // 落到的是页面背景而不是地图，遮罩连同这段逻辑一起删掉了。
       }
     }
     // 折叠态不写 width('100%')：胶囊按钮会被 Column 拉满整行、撑到顶栏左侧，
@@ -400,10 +412,94 @@ export struct SearchBar {
     .width(this.iconOnly && !this.expanded ? undefined : '100%')
     .alignItems(this.iconOnly && !this.expanded ? HorizontalAlign.End : HorizontalAlign.Start)
   }
+
+  /** 历史下拉面板本体：普通流式挂载与 overlay 挂载共用这一份 */
+  @Builder
+  HistoryPanel() {
+    Column() {
+      Row() {
+        Text('搜索历史')
+          .fontSize(TEXT_CAPTION_SMALL)
+          .fontColor(COLOR_TEXT_MUTED)
+
+        Blank()
+
+        Text('清空')
+          .fontSize(TEXT_CAPTION_SMALL)
+          .fontColor(COLOR_TEXT_SECONDARY)
+          .padding({ left: 8, right: 8, top: 4, bottom: 4 })
+          .onClick(() => {
+            this.onHistoryVisibleChange(false)
+            this.onClearHistory()
+          })
+      }
+      .width('100%')
+      .padding({ left: 14, right: 10, top: 10, bottom: 6 })
+
+      Divider()
+        .strokeWidth(0.5)
+        .color(COLOR_DIVIDER)
+
+      ForEach(this.visibleItems(), (item: SearchHistoryItem) => {
+        Row() {
+          // "⌕" 作为历史条目前缀，和上方输入框视觉统一（同一个 Builder 保证对齐一致）
+          this.SearchGlyph(13)
+
+          Text(item.text)
+            .fontSize(TEXT_INPUT)
+            .fontColor(COLOR_TEXT_PRIMARY)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .layoutWeight(1)
+            .margin({ left: 8 })
+
+          Text('✕')
+            .fontSize(12)
+            .fontColor(COLOR_TEXT_MUTED)
+            .width(24)
+            .height(24)
+            .textAlign(TextAlign.Center)
+            .borderRadius(12)
+            .onClick(() => {
+              this.onRemoveHistory(item.key)
+            })
+        }
+        .width('100%')
+        .height(38)
+        .padding({ left: 14, right: 8 })
+        .alignItems(VerticalAlign.Center)
+        .onClick(() => {
+          this.pick(item)
+        })
+      }, (item: SearchHistoryItem) => item.key)
+
+      // 超出上限时提示还有几条，避免用户以为历史丢了
+      if (this.historyItems.length > HISTORY_VISIBLE_MAX) {
+        Text('还有 ' + (this.historyItems.length - HISTORY_VISIBLE_MAX) + ' 条历史，继续输入可筛选')
+          .fontSize(TEXT_CAPTION_SMALL)
+          .fontColor(COLOR_TEXT_MUTED)
+          .width('100%')
+          .padding({ left: 14, top: 6, bottom: 10 })
+      } else {
+        Blank().height(6)
+      }
+    }
+    // 【宽度只在流里写 100%】overlay 里的子组件按"最大约束"测量，
+    // width('100%') 会铺满整屏而不是对齐输入框，所以 overlay 挂载时交给内容撑开。
+    .width(this.panelAsOverlay ? undefined : '100%')
+    .backgroundColor(COLOR_CARD_BACKGROUND)
+    .borderRadius(SIZE_INPUT_RADIUS)
+    .alignItems(HorizontalAlign.Start)
+    // 【高度必须按内容收缩】overlay 的测量约束是整屏高，面板里的 Blank/Row
+    // 默认会一起被拉伸，实测面板从 276px 一路撑到底变成 2377px，
+    // 看起来像一块盖住半张地图的白板。fit 后高度只由条目数决定。
+    .height(this.panelAsOverlay ? 'auto' : undefined)
+    // 面板本身滚动不了（Column），条目数已限制在 8 条内，高度可控
+  }
 }
 
 /** 供父页面在搜索框外部点击时收起面板时复用 */
 export const SEARCH_BAR_MARGIN: number = SPACE_PAGE_PADDING
 
 /** 历史条目的强调色（搜索词高亮预留） */
-export const SEARCH_HISTORY_ACCENT: string = COLOR_ACCENT
+export const SEARCH_HISTORY_ACCENT: Resource = COLOR_ACCENT

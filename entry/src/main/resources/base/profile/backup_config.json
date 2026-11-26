@@ -1,3 +1,47 @@
 {
-  "allowToBackupRestore": true
+  "allowToBackupRestore": true,
+  "exclude": [
+    {
+      "path": "data/storage/el2/base/preferences/hw_account_store"
+    },
+    {
+      "path": "data/storage/el1/base/preferences/hw_account_store"
+    },
+    {
+      "path": "data/storage/el2/base/preferences/role_store"
+    },
+    {
+      "path": "data/storage/el1/base/preferences/role_store"
+    },
+    {
+      "path": "data/storage/el2/base/preferences/camera_status_override"
+    },
+    {
+      "path": "data/storage/el1/base/preferences/camera_status_override"
+    },
+    {
+      "path": "data/storage/el2/base/files/camera_shots"
+    },
+    {
+      "path": "data/storage/el1/base/files/camera_shots"
+    },
+    {
+      "path": "data/storage/el2/base/preferences/jingxing_favorites"
+    },
+    {
+      "path": "data/storage/el1/base/preferences/jingxing_favorites"
+    },
+    {
+      "path": "data/storage/el2/base/preferences/jingxing_search_history"
+    },
+    {
+      "path": "data/storage/el1/base/preferences/jingxing_search_history"
+    },
+    {
+      "path": "data/storage/el2/base/preferences/route_mode_store"
+    },
+    {
+      "path": "data/storage/el1/base/preferences/route_mode_store"
+    }
+  ]
 }

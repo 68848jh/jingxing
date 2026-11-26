@@ -1,5 +1,5 @@
 /**
- * 京行地图 - 定位服务
+ * 京行 - 定位服务
  *
  * 封装 Location Kit：权限申请 + 取当前位置。
  *
@@ -70,18 +70,131 @@ export interface LocateResult {
   message: string
 }
 
-/** 需要申请的定位权限：精确定位 + 模糊定位，系统要求成对申请 */
-const LOCATION_PERMISSIONS: Permissions[] = [
+/**
+ * 定位权限申请策略：按目标等级申请，精确位置"两个权限一次申请"。
+ *
+ * 【审核合规，改这里前先读完】应用市场审核 7.20 两条红线：
+ * 1) 首次启动禁止申请权限（启动阶段只允许静默检查）；
+ * 2) 权限申请必须由用户在对应功能场景内主动触发。
+ *
+ * 【精确定位为什么不能只申请 LOCATION】官方规则（FAQ/安全
+ * faqs-access-control-3）：ohos.permission.LOCATION 不可单独申请，必须与
+ * ohos.permission.APPROXIMATELY_LOCATION 在同一次 requestPermissionsFromUser
+ * 中同时携带。实测（2026-11-06 模拟器）单独申请 LOCATION 系统直接返回
+ * authResults=[2]（请求无效），不弹任何框。
+ *
+ * 【同时携带 = 一次弹框，不是两次】一次带两个权限系统只弹一个"位置权限"框，
+ * 默认选中"精确位置"，用户可在框内改选"大致位置"再允许；若模糊权限已授予，
+ * 系统自动只弹"从大致位置改为精确位置"的升级框（同样一次申请，不会重复弹
+ * 模糊框）。之前"先单独申请模糊、再单独申请精确"的逐级写法会导致两次弹框，
+ * 已废弃。
+ *
+ *   场景                        申请动作
+ *   ── 首次启动静默定位           不申请，只查已授权状态，不够直接跳过
+ *   ── 点击"定位到我的位置"按钮   APPROXIMATELY_LOCATION + LOCATION 一次申请
+ *                               （单框，默认精确位置，可改选大致）
+ *   ── 路线规划 / 开始导航        同上，一次携带两个权限
+ *   ── 导航过程中的持续定位       不申请，静默检查精确位置，不够则暂停进度
+ */
+export enum LocationPermLevel {
+  /** 未授予任何定位权限 */
+  NONE = 0,
+  /** 已授予模糊位置（APPROXIMATELY_LOCATION） */
+  APPROX = 1,
+  /** 已授予精确位置（LOCATION + APPROXIMATELY_LOCATION） */
+  PRECISE = 2
+}
+
+/** 模糊位置：单权限，仅需大致位置的场景申请 */
+const APPROX_PERMISSIONS: Permissions[] = [
+  'ohos.permission.APPROXIMATELY_LOCATION'
+]
+
+/** 精确位置：LOCATION 不可单独申请，必须与 APPROXIMATELY_LOCATION 在同一次
+ *  申请中同时携带；一次弹框，系统默认"精确位置"选项，用户可改选"大致位置" */
+const PRECISE_GROUP_PERMISSIONS: Permissions[] = [
   'ohos.permission.APPROXIMATELY_LOCATION',
   'ohos.permission.LOCATION'
 ]
 
+/** 加速度计：地图蓝点方向指针（TRACK_ROTATE）需要 */
+const SENSOR_PERMISSIONS: Permissions[] = ['ohos.permission.ACCELEROMETER']
+
 export class LocationService {
   /**
-   * 申请定位权限并使能定位开关。
-   * @returns true 表示权限已授予且定位开关已打开
+   * 静默检查定位权限等级（不弹任何弹窗）。
+   * 应用市场审核 7.20：启动阶段只允许用本方法检查权限，
+   * 弹申请框只允许发生在用户主动触发的功能场景内。
    */
-  static async ensurePermission(context: common.Context): Promise<LocateResult | null> {
+  static async getPermLevel(context: common.Context): Promise<LocationPermLevel> {
+    try {
+      const atManager = abilityAccessCtrl.createAtManager()
+      const appContext: common.Context = context.getApplicationContext()
+      const tokenId: number = appContext.applicationInfo.accessTokenId
+      const coarse = await atManager.checkAccessToken(tokenId, 'ohos.permission.APPROXIMATELY_LOCATION')
+      if (coarse !== abilityAccessCtrl.GrantStatus.PERMISSION_GRANTED) {
+        return LocationPermLevel.NONE
+      }
+      const precise = await atManager.checkAccessToken(tokenId, 'ohos.permission.LOCATION')
+      return precise === abilityAccessCtrl.GrantStatus.PERMISSION_GRANTED
+        ? LocationPermLevel.PRECISE
+        : LocationPermLevel.APPROX
+    } catch (err) {
+      loge('checkAccessToken failed: ' + sv(err))
+      return LocationPermLevel.NONE
+    }
+  }
+
+  /** 是否已获得任一定位权限（模糊或精确）。 */
+  static async hasLocationPermission(context: common.Context): Promise<boolean> {
+    return (await LocationService.getPermLevel(context)) !== LocationPermLevel.NONE
+  }
+
+  /**
+   * 申请加速度计权限（只用于地图蓝点的方向指针）。
+   *
+   * 【为什么要单独申请】Map Kit 的 TRACK_ROTATE 显示类型要求
+   * ohos.permission.ACCELEROMETER，SDK 不会替应用申请（mapservice 进程
+   * 没有应用上下文），必须由宿主在合适的时机发起。
+   *
+   * 【什么时候调】只在用户主动触发"规划路线"时调一次——审核 7.20 红线是
+   * 启动阶段只允许静默检查，申请必须发生在用户明确使用某个功能的过程中。
+   * 已授予时直接返回 true，不弹框。
+   *
+   * 拒绝也不影响主流程：蓝点退化成"只跟位置不跟方向"。
+   */
+  static async ensureSensorPermission(context: common.Context): Promise<boolean> {
+    try {
+      const atManager = abilityAccessCtrl.createAtManager()
+      const appContext: common.Context = context.getApplicationContext()
+      const tokenId: number = appContext.applicationInfo.accessTokenId
+      const granted = await atManager.checkAccessToken(tokenId, SENSOR_PERMISSIONS[0])
+      if (granted === abilityAccessCtrl.GrantStatus.PERMISSION_GRANTED) {
+        logi('accelerometer permission already granted')
+        return true
+      }
+      const result = await atManager.requestPermissionsFromUser(context, SENSOR_PERMISSIONS)
+      const ok: boolean = result.authResults.length > 0 && result.authResults[0] === 0
+      logi('accelerometer permission ' + (ok ? 'granted' : 'denied'))
+      return ok
+    } catch (err) {
+      loge('ensureSensorPermission failed: ' + sv(err))
+      return false
+    }
+  }
+
+  /**
+   * 把定位权限补齐到 target。
+   *
+   * @param silent true 时静默检查，等级不够直接返回 DENIED，不弹申请框；
+   *               false 时为用户主动触发场景，未授予时按目标等级申请。
+   * @param target 需要达到的权限等级，默认模糊位置（够用即可，不主动升精确）；
+   *               PRECISE 时一次携带 APPROXIMATELY_LOCATION + LOCATION 两个权限
+   *               申请（LOCATION 不可单独申请），只弹一个框。
+   * @returns null 表示权限已达标；否则为阻断原因。
+   */
+  static async ensurePermission(context: common.Context, silent: boolean = false,
+    target: LocationPermLevel = LocationPermLevel.APPROX): Promise<LocateResult | null> {
     // 1. 先看定位总开关
     let enabled: boolean = false
     try {
@@ -100,16 +213,57 @@ export class LocationService {
       }
     }
 
-    // 2. 检查并申请权限
-    const atManager = abilityAccessCtrl.createAtManager()
-    try {
-      const result = await atManager.requestPermissionsFromUser(context, LOCATION_PERMISSIONS)
-      const granted: boolean = result.authResults.every((code: number) => code === 0)
-      if (!granted) {
-        logi('location permission denied: ' + sv(result.authResults))
+    // 2. 当前已授权等级
+    const level: LocationPermLevel = await LocationService.getPermLevel(context)
+
+    // 3. 静默模式：只查不申请，等级不够直接跳过
+    if (silent) {
+      if (level < target) {
         return {
           state: LocateState.DENIED,
-          message: '未获得定位权限，无法获取当前位置'
+          message: '未获得定位权限'
+        }
+      }
+      return null
+    }
+
+    // 4. 用户主动触发：按目标等级申请（审核 7.20：申请只发生在用户主动触发的
+    //    功能场景内；LOCATION 必须与 APPROXIMATELY_LOCATION 在同一次申请中
+    //    同时携带，不能单独申请，也不是拆成两次弹框）。
+    const atManager = abilityAccessCtrl.createAtManager()
+    try {
+      if (target === LocationPermLevel.PRECISE && level !== LocationPermLevel.PRECISE) {
+        // 一次携带两个权限：未授权过时系统弹单个"位置权限"框（默认精确位置，
+        // 用户可改选"大致位置"再允许）；模糊权限已授予时系统只弹
+        // "从大致位置改为精确位置"的升级框，不会重复弹模糊框。
+        const precise = await atManager.requestPermissionsFromUser(context, PRECISE_GROUP_PERMISSIONS)
+        const approxGranted: boolean = precise.authResults.length > 0 && precise.authResults[0] === 0
+        const locationGranted: boolean = precise.authResults.length > 1 && precise.authResults[1] === 0
+        if (!approxGranted) {
+          logi('location permission denied: ' + sv(precise.authResults))
+          return {
+            state: LocateState.DENIED,
+            message: '未获得定位权限，无法获取当前位置'
+          }
+        }
+        if (!locationGranted) {
+          // 用户在弹框里改选了"大致位置"，或拒绝了升级框
+          logi('precise location not granted: ' + sv(precise.authResults))
+          return {
+            state: LocateState.DENIED,
+            message: '未获得精确定位权限，无法用于路线规划'
+          }
+        }
+      } else if (level === LocationPermLevel.NONE && target === LocationPermLevel.APPROX) {
+        // 只需要大致位置：单独申请模糊权限，系统弹"大致位置"框
+        const coarse = await atManager.requestPermissionsFromUser(context, APPROX_PERMISSIONS)
+        const coarseGranted: boolean = coarse.authResults.every((code: number) => code === 0)
+        if (!coarseGranted) {
+          logi('approximate location denied: ' + sv(coarse.authResults))
+          return {
+            state: LocateState.DENIED,
+            message: '未获得定位权限，无法获取当前位置'
+          }
         }
       }
     } catch (err) {
@@ -124,11 +278,17 @@ export class LocationService {
   }
 
   /**
-   * 获取当前位置。内部会先确保权限。
-   * 返回的坐标是 WGS84。
+   * 获取当前位置。内部会先把权限补齐到 target。
+   *
+   * @param silent true 时不弹权限申请框（权限不够则直接失败返回）
+   * @param target 需要达到的权限等级：APPROX 单独申请模糊权限；
+   *   PRECISE 一次携带 APPROXIMATELY_LOCATION + LOCATION 两个权限申请
+   *   （LOCATION 不可单独申请），只弹一个框，默认"精确位置"。
+   *   返回的坐标是 WGS84。
    */
-  static async getCurrentLocation(context: common.Context): Promise<LocateResult> {
-    const blocked: LocateResult | null = await LocationService.ensurePermission(context)
+  static async getCurrentLocation(context: common.Context, silent: boolean = false,
+    target: LocationPermLevel = LocationPermLevel.APPROX): Promise<LocateResult> {
+    const blocked: LocateResult | null = await LocationService.ensurePermission(context, silent, target)
     if (blocked !== null) {
       return blocked
     }

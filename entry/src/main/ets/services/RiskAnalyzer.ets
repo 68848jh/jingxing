@@ -1,5 +1,5 @@
 /**
- * 京行地图 - 风险聚类分析器
+ * 京行 - 风险聚类分析器
  *
  * 输入"路线上的在拍点位命中序列"（按弧长升序），输出风险簇划分。
  * 取代原来的固定间距聚类 AVOID_CLUSTER_GAP_M = 2500 米。
@@ -38,6 +38,10 @@ export interface RiskHit {
   cameraOffsetM: number
   /** 摄像头抓拍方向；无法解析为 undefined */
   captureDirection: string | undefined
+  /** 命中点 → 摄像头本体 的单位向量（东分量）：判"是否正对镜头"用 */
+  toCamEast: number
+  /** 命中点 → 摄像头本体 的单位向量（北分量） */
+  toCamNorth: number
 }
 
 /** 风险等级 */

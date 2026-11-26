@@ -1,95 +1,369 @@
 /**
- * 京行地图 - 设置菜单页
+ * 京行 - 设置页
  *
- * 「我的」页只留一个「设置」入口，四个设置项收进这一页逐级展开，
- * 再点进去才是具体内容（SettingPage 通用容器）。
+ * 结构：应用卡（是谁 + 版本）→ 地图组（默认地图二选一）→ 三组设置行 → 页脚（备案号 + 版权）。
+ *
+ * 【地图组为什么排最前】它是唯一会改变"算出来的路线"的设置，
+ * 其余三组全是说明与反馈。放在关于/协议后面等于藏起来。
+ *
+ * 【为什么收成三组】原来「关于 / 数据 / 反馈 / 支持作者」四组七个入口，
+ * 每行还带一句描述，一屏塞不下，用户要先读七句话才知道自己在找什么。
+ * 现在按"要动数据 / 想说话 / 想了解"三件事分组，每行只有标题。
+ *
+ * 【动作项只有一个】「检查点位数据更新」没有内容页，点击直接跑一次检查并弹结果；
+ * 其余四行都是只读页面，不做任何本地写入。
+ *
+ * 【隐私政策也是本地正文】与用户协议共用 SettingPage，不再依赖 AGC 协议服务，
+ * 也不再走 WebView——离线可看，改条款改代码即可。
  */
 
+import { bundleManager, common } from '@kit.AbilityKit'
 import { BusinessError } from '@kit.BasicServicesKit'
 import { hilog } from '@kit.PerformanceAnalysisKit'
+import {
+  APP_DISPLAY_NAME,
+  APP_TAGLINE,
+  COPYRIGHT_YEAR,
+  ICP_LICENSE,
+  ICP_LICENSE_URL
+} from '../config/AppInfoConfig'
 import { SETTING_ENTRIES, SettingEntry } from '../config/Settings'
+import { cameraDataUpdater, CameraUpdateResult } from '../services/CameraDataUpdater'
+import { PageTopBar } from '../components/PageTopBar'
 import { SettingItem } from '../components/SettingItem'
 import {
+  COLOR_ACCENT,
+  COLOR_ACCENT_FILL,
+  COLOR_BUTTON_BACKGROUND,
   COLOR_CARD_BACKGROUND,
   COLOR_DIVIDER,
   COLOR_PAGE_BACKGROUND,
+  COLOR_TEXT_MUTED,
   COLOR_TEXT_PRIMARY,
+  COLOR_TEXT_SECONDARY,
+  SIZE_BUTTON_RADIUS,
   SIZE_CARD_RADIUS,
   SPACE_PAGE_PADDING,
-  TEXT_SECTION_TITLE
+  SPACE_SECTION,
+  TEXT_BODY,
+  TEXT_CAPTION,
+  TEXT_CAPTION_SMALL
 } from '../utils/AppTheme'
+
+const TAG: string = 'SettingsMenuPage'
+const DOMAIN: number = 0x0800
+
+/** 分组定义：组内按 key 取 SETTING_ENTRIES 里的条目 */
+interface SettingGroup {
+  heading: string
+  keys: string[]
+}
+
+/** 解析后的分组：entries 已剔掉配置缺失的 key，空组不会出现在页面上 */
+interface ResolvedGroup {
+  heading: string
+  entries: SettingEntry[]
+}
+
+const SETTING_GROUPS: SettingGroup[] = [
+  { heading: '数据', keys: ['checkupdate'] },
+  { heading: '支持', keys: ['feedback'] },
+  { heading: '关于', keys: ['about', 'agreement', 'privacy'] }
+]
+
+/** 分割线左缩进：与标题文字左缘对齐（行内边距 14 + 徽章 34 + 间距 12） */
+const DIVIDER_INDENT: number = 60
+
+/**
+ * 把更新器的内部原因翻成用户能看懂的一句话。
+ * 刻意不提条数与日期——产品口径里这两项不进界面。
+ */
+function updateMessage(result: CameraUpdateResult): string {
+  if (result.updated) {
+    return '已更新到最新点位数据'
+  }
+  const reason: string = result.reason
+  if (reason === '已是最新版本') {
+    return '已是最新点位数据'
+  }
+  if (reason === '数据服务地址未配置') {
+    return '当前版本未配置数据服务'
+  }
+  if (reason === '拉取版本清单失败' || reason === '下载数据失败') {
+    return '网络不可用，请稍后重试'
+  }
+  if (reason === '写入失败') {
+    return '保存失败，请检查存储空间'
+  }
+  if (reason === '大小校验失败' || reason === '摘要校验失败'
+    || reason === '条数校验失败' || reason === '数据解析失败') {
+    return '数据校验未通过，请稍后重试'
+  }
+  return '检查完成，暂无可用的新数据'
+}
 
 @Entry
 @Component
 struct SettingsMenuPage {
-  /** 进入具体设置项的内容页 */
+  /** 解析后的分组缓存：配置是常量，解析一次即可 */
+  private groupCache: ResolvedGroup[] = []
+  /** 手动检查进行中，防止连点重复请求 */
+  private checking: boolean = false
+  /** 版本号（只显示 versionName） */
+  @State private versionText: string = ''
+
+  aboutToAppear(): void {
+    this.loadVersion()
+  }
+
+  /** 读取版本名；失败留空，应用卡右侧不显示版本（宁缺勿错） */
+  private loadVersion(): void {
+    try {
+      const info: bundleManager.BundleInfo = bundleManager.getBundleInfoForSelfSync(
+        bundleManager.BundleFlag.GET_BUNDLE_INFO_DEFAULT)
+      this.versionText = info.versionName
+    } catch (err) {
+      const e: BusinessError = err as BusinessError
+      hilog.error(DOMAIN, TAG, 'read bundle version failed: %{public}s', String(e.code))
+    }
+  }
+
+  /** 进入具体设置项 */
   private openDetail(entry: SettingEntry): void {
+    // 检查更新是一次动作，没有内容页
+    if (entry.key === 'checkupdate') {
+      this.checkDataUpdate()
+      return
+    }
+
+    // 反馈与交流是表单 + 群入口，不是纯文字容器
+    if (entry.key === 'feedback') {
+      this.push('pages/FeedbackPage')
+      return
+    }
+
+    // 关于我们 / 用户协议共用通用文字容器
     this.getUIContext().getRouter().pushUrl({
       url: 'pages/SettingPage',
       params: {
         key: entry.key,
         title: entry.pageTitle,
-        description: entry.description,
         sections: entry.sections,
         footer: entry.footer
       }
     }).catch((err: BusinessError) => {
-      hilog.error(0x0001, 'SettingsMenuPage', 'open detail failed: %{public}s', JSON.stringify(err))
+      hilog.error(DOMAIN, TAG, 'open detail failed: %{public}s', JSON.stringify(err))
     })
   }
 
-  build() {
-    Column() {
-      // 标题栏：返回 + 标题
-      Row() {
-        Text('‹')
-          .fontSize(26)
-          .fontColor(COLOR_TEXT_PRIMARY)
-          .width(36)
-          .height(36)
-          .textAlign(TextAlign.Center)
-          .onClick(() => {
-            this.getUIContext().getRouter().back()
-          })
+  private push(url: string): void {
+    this.getUIContext().getRouter().pushUrl({ url: url })
+      .catch((err: BusinessError) => {
+        hilog.error(DOMAIN, TAG, 'push %{public}s failed: %{public}s', url, JSON.stringify(err))
+      })
+  }
 
-        Text('设置')
-          .fontSize(TEXT_SECTION_TITLE - 3)
+  /**
+   * 手动触发一次点位数据检查。
+   *
+   * force 语义由 cameraDataUpdater.check() 内部决定：日常靠每天首次启动自动检查，
+   * 这一项给刚订正完想立刻看效果、以及排查更新链路时用。
+   * 换成新数据后写 cameraDataVersion，与 Index 的自动检查走同一条重画信号。
+   */
+  private checkDataUpdate(): void {
+    if (this.checking) {
+      return
+    }
+    this.checking = true
+    this.toast('正在检查…')
+    const ctx: common.Context = this.getUIContext().getHostContext() as common.Context
+    cameraDataUpdater.init(ctx)
+    cameraDataUpdater.check()
+      .then((result: CameraUpdateResult): void => {
+        this.checking = false
+        if (result.updated) {
+          AppStorage.setOrCreate('cameraDataVersion', result.version)
+        }
+        hilog.info(DOMAIN, TAG, 'manual check: updated=%{public}s reason=%{public}s',
+          String(result.updated), result.reason)
+        this.toast(updateMessage(result))
+      })
+      .catch((err: Object): void => {
+        this.checking = false
+        hilog.error(DOMAIN, TAG, 'manual check failed: %{public}s', String(err))
+        this.toast('检查失败，请稍后重试')
+      })
+  }
+
+  private toast(message: string): void {
+    // showToast 声明了异常，弹窗失败不该影响检查结果
+    try {
+      this.getUIContext().getPromptAction().showToast({ message: message, duration: 2200 })
+    } catch (err) {
+      hilog.warn(DOMAIN, TAG, 'toast failed: %{public}s', String(err))
+    }
+  }
+
+  /** 点备案号跳工信部备案查询 */
+  private openIcp(): void {
+    const context: common.UIAbilityContext | undefined =
+      this.getUIContext().getHostContext() as common.UIAbilityContext
+    if (context === undefined) {
+      return
+    }
+    context.openLink(ICP_LICENSE_URL).catch((err: BusinessError) => {
+      hilog.error(DOMAIN, TAG, 'open icp link failed: %{public}s', JSON.stringify(err))
+    })
+  }
+
+  /** 按 key 取设置项配置，找不到时跳过该行（不渲染空白项） */
+  private entryOf(key: string): SettingEntry | undefined {
+    return SETTING_ENTRIES.find((item: SettingEntry) => item.key === key)
+  }
+
+  /** 分组内的有效条目（找不到配置的 key 直接跳过） */
+  private groupEntries(group: SettingGroup): SettingEntry[] {
+    const result: SettingEntry[] = []
+    for (let i = 0; i < group.keys.length; i++) {
+      const entry: SettingEntry | undefined = this.entryOf(group.keys[i])
+      if (entry !== undefined) {
+        result.push(entry)
+      }
+    }
+    return result
+  }
+
+  /**
+   * 一次性解析出要渲染的分组（空组剔除）。
+   * 配置是静态的，解析结果只取决于 SETTING_GROUPS，缓存到字段上即可，
+   * 不在 build 里反复 find 建临时数组。
+   */
+  private resolvedGroups(): ResolvedGroup[] {
+    if (this.groupCache.length > 0) {
+      return this.groupCache
+    }
+    const result: ResolvedGroup[] = []
+    for (let i = 0; i < SETTING_GROUPS.length; i++) {
+      const group: SettingGroup = SETTING_GROUPS[i]
+      const entries: SettingEntry[] = this.groupEntries(group)
+      if (entries.length > 0) {
+        result.push({ heading: group.heading, entries: entries })
+      }
+    }
+    this.groupCache = result
+    return result
+  }
+
+  /** 应用卡：图标块 + 名称 + 一句话定位 + 版本 */
+  @Builder
+  AppCard() {
+    Row() {
+      Row() {
+        Text(APP_DISPLAY_NAME.substring(0, 1))
+          .fontSize(24)
+          .fontWeight(FontWeight.Bold)
+          .fontColor(Color.White)
+      }
+      .width(56)
+      .height(56)
+      .justifyContent(FlexAlign.Center)
+      .alignItems(VerticalAlign.Center)
+      .backgroundColor(COLOR_ACCENT)
+      .borderRadius(16)
+
+      Column() {
+        Text(APP_DISPLAY_NAME)
+          .fontSize(19)
           .fontWeight(FontWeight.Bold)
           .fontColor(COLOR_TEXT_PRIMARY)
-          .margin({ left: 4 })
 
-        Blank()
+        Text(APP_TAGLINE)
+          .fontSize(TEXT_CAPTION_SMALL)
+          .fontColor(COLOR_TEXT_SECONDARY)
+          .margin({ top: 4 })
       }
-      .width('100%')
-      .padding({ left: 8, right: SPACE_PAGE_PADDING, top: 8, bottom: 8 })
+      .alignItems(HorizontalAlign.Start)
+      .layoutWeight(1)
+      .margin({ left: 14 })
+
+      if (this.versionText.length > 0) {
+        Text('v' + this.versionText)
+          .fontSize(TEXT_CAPTION_SMALL)
+          .fontColor(COLOR_TEXT_MUTED)
+      }
+    }
+    .width('100%')
+    .alignItems(VerticalAlign.Center)
+    .padding(SPACE_PAGE_PADDING)
+    .backgroundColor(COLOR_CARD_BACKGROUND)
+    .borderRadius(SIZE_CARD_RADIUS)
+    .margin({ bottom: SPACE_SECTION })
+  }
+
+
+  build() {
+    Column() {
+      PageTopBar({ title: '设置' })
 
       Scroll() {
         Column() {
-          Column() {
-            ForEach(SETTING_ENTRIES, (entry: SettingEntry, index: number) => {
-              Column() {
-                SettingItem({
-                  title: entry.title,
-                  description: entry.description,
-                  onItemClick: () => {
-                    this.openDetail(entry)
-                  }
-                })
-                // 分隔线与文字左边缘对齐，不伸到卡片最右侧
-                if (index < SETTING_ENTRIES.length - 1) {
-                  Divider()
-                    .strokeWidth(1)
-                    .color(COLOR_DIVIDER)
-                    .margin({ left: SPACE_PAGE_PADDING })
-                }
-              }
+          this.AppCard()
+
+          // 分组渲染：小标题 + 一张卡片。分组数据在 resolvedGroups 里一次算好。
+          ForEach(this.resolvedGroups(), (group: ResolvedGroup) => {
+            Text(group.heading)
+              .fontSize(TEXT_CAPTION_SMALL)
+              .fontColor(COLOR_TEXT_MUTED)
+              .letterSpacing(1)
               .width('100%')
-            }, (entry: SettingEntry) => entry.key)
+              .padding({ left: 4 })
+              .margin({ bottom: 8 })
+
+            Column() {
+              ForEach(group.entries, (entry: SettingEntry, index: number) => {
+                Column() {
+                  SettingItem({
+                    title: entry.title,
+                    icon: entry.icon,
+                    onItemClick: () => {
+                      this.openDetail(entry)
+                    }
+                  })
+                  if (index < group.entries.length - 1) {
+                    Divider()
+                      .strokeWidth(1)
+                      .color(COLOR_DIVIDER)
+                      .margin({ left: DIVIDER_INDENT })
+                  }
+                }
+                .width('100%')
+              }, (entry: SettingEntry) => entry.key)
+            }
+            .width('100%')
+            .backgroundColor(COLOR_CARD_BACKGROUND)
+            .borderRadius(SIZE_CARD_RADIUS)
+            .margin({ bottom: SPACE_SECTION })
+          }, (group: ResolvedGroup) => group.heading)
+
+          // 页脚：备案号（未取得时不渲染）+ 版权
+          Column() {
+            if (ICP_LICENSE.length > 0) {
+              Text(ICP_LICENSE)
+                .fontSize(TEXT_CAPTION_SMALL - 1)
+                .fontColor(COLOR_TEXT_MUTED)
+                .margin({ bottom: 6 })
+                .onClick(() => {
+                  this.openIcp()
+                })
+            }
+
+            Text('© ' + COPYRIGHT_YEAR + ' ' + APP_DISPLAY_NAME)
+              .fontSize(TEXT_CAPTION_SMALL - 1)
+              .fontColor(COLOR_TEXT_MUTED)
           }
           .width('100%')
-          .padding({ top: 4, bottom: 4 })
-          .backgroundColor(COLOR_CARD_BACKGROUND)
-          .borderRadius(SIZE_CARD_RADIUS)
+          .alignItems(HorizontalAlign.Center)
+          .margin({ top: 4, bottom: 24 })
         }
         .width('100%')
         .padding({ left: SPACE_PAGE_PADDING, right: SPACE_PAGE_PADDING, top: 8 })

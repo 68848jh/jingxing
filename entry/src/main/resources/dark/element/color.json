@@ -2,7 +2,123 @@
   "color": [
     {
       "name": "start_window_background",
+      "value": "#FEFFFF"
+    },
+    {
+      "name": "page_background",
       "value": "#101923"
+    },
+    {
+      "name": "card_background",
+      "value": "#263442"
+    },
+    {
+      "name": "map_background",
+      "value": "#263B46"
+    },
+    {
+      "name": "button_background",
+      "value": "#263747"
+    },
+    {
+      "name": "nav_background",
+      "value": "#1A2836"
+    },
+    {
+      "name": "user_avatar",
+      "value": "#344D61"
+    },
+    {
+      "name": "panel_background",
+      "value": "#1F2C39"
+    },
+    {
+      "name": "toast_background",
+      "value": "#E61F2C39"
+    },
+    {
+      "name": "scrim_nav",
+      "value": "#F21A2836"
+    },
+    {
+      "name": "divider",
+      "value": "#31424F"
+    },
+    {
+      "name": "text_primary",
+      "value": "#FFFFFF"
+    },
+    {
+      "name": "text_secondary",
+      "value": "#A8B6C5"
+    },
+    {
+      "name": "text_muted",
+      "value": "#8797A7"
+    },
+    {
+      "name": "text_light",
+      "value": "#DCE8F1"
+    },
+    {
+      "name": "text_brand_button",
+      "value": "#D9E8F5"
+    },
+    {
+      "name": "text_search_icon",
+      "value": "#9EAFBF"
+    },
+    {
+      "name": "text_map_subtitle",
+      "value": "#A8B8C7"
+    },
+    {
+      "name": "text_map_label",
+      "value": "#7792A8"
+    },
+    {
+      "name": "text_disabled",
+      "value": "#5F7789"
+    },
+    {
+      "name": "text_nav_inactive",
+      "value": "#AAB6C2"
+    },
+    {
+      "name": "icon_muted",
+      "value": "#536B7F"
+    },
+    {
+      "name": "border_text",
+      "value": "#D1DDE6"
+    },
+    {
+      "name": "accent",
+      "value": "#65B8FF"
+    },
+    {
+      "name": "accent_light",
+      "value": "#8FC5FF"
+    },
+    {
+      "name": "accent_fill",
+      "value": "#1E3D55"
+    },
+    {
+      "name": "status_success",
+      "value": "#36C98F"
+    },
+    {
+      "name": "status_warning",
+      "value": "#E9B65C"
+    },
+    {
+      "name": "status_error",
+      "value": "#E5736B"
+    },
+    {
+      "name": "text_halo",
+      "value": "#99000000"
     }
   ]
 }

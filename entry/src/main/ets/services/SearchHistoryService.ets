@@ -1,5 +1,5 @@
 /**
- * 京行地图 - 搜索历史服务
+ * 京行 - 搜索历史服务
  *
  * 本地持久化最近搜索的关键字，供搜索框下拉面板展示。
  * 与 FavoriteService 同一套 Preferences 模式：初始化失败不抛异常，返回空列表。
@@ -35,9 +35,28 @@ export interface SearchHistoryItem {
 export class SearchHistoryService {
   private store: preferences.Preferences | null = null
   private items: SearchHistoryItem[] = []
+  /** init 的共享 Promise：写操作 await 它，避免初始化期间写入被旧快照覆盖 */
+  private ready: Promise<void> | null = null
+  /** 串行写队列：所有变更依次执行，快照按调用顺序生成落盘 */
+  private queue: Promise<void> = Promise.resolve()
 
-  /** 初始化并载入磁盘数据。必须在使用前调用一次。 */
-  async init(context: common.Context): Promise<void> {
+  /** 初始化并载入磁盘数据。必须在使用前调用一次；重复调用复用同一 Promise。 */
+  init(context: common.Context): Promise<void> {
+    if (this.ready !== null) {
+      return this.ready
+    }
+    const task: Promise<void> = this.loadFromDisk(context)
+    this.ready = task
+    task.catch((): void => {
+      if (this.ready === task) {
+        this.ready = null
+        this.store = null
+      }
+    })
+    return task
+  }
+
+  private async loadFromDisk(context: common.Context): Promise<void> {
     try {
       this.store = await preferences.getPreferences(context, STORE_NAME)
       const raw: string = await this.store.get(KEY_ITEMS, '[]') as string
@@ -46,6 +65,8 @@ export class SearchHistoryService {
     } catch (err) {
       hilog.error(DOMAIN, TAG, 'Failed to init search history: %{public}s', JSON.stringify(err))
       this.items = []
+      this.store = null
+      throw new Error(String(err))
     }
   }
 
@@ -56,42 +77,73 @@ export class SearchHistoryService {
   }
 
   /** 记录一次搜索。空词直接忽略（清空搜索框不算一次搜索）。 */
-  async record(keyword: string): Promise<void> {
+  async record(keyword: string): Promise<boolean> {
     const text: string = keyword.trim()
     if (text.length === 0) {
-      return
+      return true
     }
-    const key: string = text.toLowerCase()
-    const rest: SearchHistoryItem[] = this.items.filter(
-      (item: SearchHistoryItem) => item.key !== key)
-    const head: SearchHistoryItem = {
-      key: key,
-      text: text,
-      searchedAt: Date.now()
-    }
-    const next: SearchHistoryItem[] = [head].concat(rest)
-    this.items = next.length > MAX_ITEMS ? next.slice(0, MAX_ITEMS) : next
-    await this.persist()
+    return await this.enqueue((): boolean => {
+      const key: string = text.toLowerCase()
+      const rest: SearchHistoryItem[] = this.items.filter(
+        (item: SearchHistoryItem) => item.key !== key)
+      const head: SearchHistoryItem = {
+        key: key,
+        text: text,
+        searchedAt: Date.now()
+      }
+      const next: SearchHistoryItem[] = [head].concat(rest)
+      this.items = next.length > MAX_ITEMS ? next.slice(0, MAX_ITEMS) : next
+      return true
+    })
   }
 
   /** 删除单条 */
-  async remove(key: string): Promise<void> {
-    const next: SearchHistoryItem[] = this.items.filter(
-      (item: SearchHistoryItem) => item.key !== key)
-    if (next.length === this.items.length) {
-      return
-    }
-    this.items = next
-    await this.persist()
+  async remove(key: string): Promise<boolean> {
+    return await this.enqueue((): boolean => {
+      const next: SearchHistoryItem[] = this.items.filter(
+        (item: SearchHistoryItem) => item.key !== key)
+      if (next.length === this.items.length) {
+        return false
+      }
+      this.items = next
+      return true
+    })
   }
 
   /** 清空全部 */
-  async clear(): Promise<void> {
-    if (this.items.length === 0) {
-      return
+  async clear(): Promise<boolean> {
+    return await this.enqueue((): boolean => {
+      if (this.items.length === 0) {
+        return false
+      }
+      this.items = []
+      return true
+    })
+  }
+
+  /**
+   * 串行执行一次"改内存 + 落盘"：先等 init 完成，再挂到上一次变更之后，
+   * 任何时刻只有一个 persist 在跑，杜绝并发写互相覆盖。
+   */
+  private async enqueue(mutate: () => boolean): Promise<boolean> {
+    if (this.ready !== null) {
+      await this.ready
     }
-    this.items = []
-    await this.persist()
+    let saved: boolean = true
+    const task: Promise<void> = this.queue.then(async (): Promise<void> => {
+      const previous: SearchHistoryItem[] = this.items
+      if (!mutate()) {
+        return
+      }
+      saved = await this.persist()
+      if (!saved) {
+        // 队列内尚未执行后续写操作，失败可安全回滚，UI 不会把未落盘变更当成功。
+        this.items = previous
+      }
+    })
+    this.queue = task.catch((): void => {})
+    await task
+    return saved
   }
 
   /**
@@ -144,16 +196,18 @@ export class SearchHistoryService {
     return out.slice(0, MAX_ITEMS)
   }
 
-  private async persist(): Promise<void> {
+  private async persist(): Promise<boolean> {
     if (this.store === null) {
       hilog.error(DOMAIN, TAG, '%{public}s', 'Store not initialized')
-      return
+      return false
     }
     try {
       await this.store.put(KEY_ITEMS, JSON.stringify(this.items))
       await this.store.flush()
+      return true
     } catch (err) {
       hilog.error(DOMAIN, TAG, 'Failed to persist search history: %{public}s', JSON.stringify(err))
+      return false
     }
   }
 }
