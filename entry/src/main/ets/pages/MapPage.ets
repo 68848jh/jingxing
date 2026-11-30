@@ -877,7 +877,8 @@ export struct MapPage {
    * 【底图与花瓣地图保持一致】
    * - dayNightMode 设为 AUTO，跟随系统深浅色（EntryAbility 已设
    *   COLOR_MODE_NOT_SET 跟随系统，花瓣地图同为跟随系统）；
-   * - 手势（旋转/平移/捏合/倾斜）不显式关闭，全部保持默认开启。
+   * - 平移 / 捏合缩放 / 倾斜保持默认开启；**旋转显式关闭**，理由见
+   *   rotateGesturesEnabled 处的注释（与指北针配套）。
    *
    * 【maxZoom 为什么收到 18（不是 SDK 默认的 20）】实测底图瓦片只到 18 级：
    * 逐级放大量化画面细节量（非背景像素占比）z18=0.136 / z19=0.070 / z20=0.042，
@@ -895,6 +896,16 @@ export struct MapPage {
     minZoom: 2,
     maxZoom: 18,
     zoomControlsEnabled: false,
+    // 【关掉 SDK 自带的指北针】它默认开启，落在右上角——正是本页自定义 +/−/图层
+    // 那一列的位置。实测首次启动时它会自己冒出来（地图明明还是北向上），点一下
+    // 回到北向又消失，用户看到的就是"凭空多出一个小图标"。
+    // 本页不需要它：地图固定北向上，方位不靠罗盘表达。
+    compassControlsEnabled: false,
+    // 【旋转与指北针是一对】指北针是唯一"转歪了转回来"的入口，关掉它就必须同时
+    // 关掉旋转手势，否则两指一转地图就歪着回不来了。
+    // 要恢复旋转：把这行和 compassControlsEnabled 一起改回 true，或者自己加一个
+    // 回北向的按钮（setCompassControlsEnabled / animateCamera 到 bearing 0）。
+    rotateGesturesEnabled: false,
     scaleControlsEnabled: true,
     dayNightMode: mapCommon.DayNightMode.AUTO
   }
@@ -3522,13 +3533,20 @@ export struct MapPage {
       //
       // 淡出点必须晚于控件下沿（控件底边落在 (8+32)/(8+32+6) ≈ 87%），
       // 否则 chips 下半截会压在过渡带上和地图路名糊在一起。
+      //
+      // 【淡出色的 RGB 必须等于页面底色，只能变 alpha】这里原先写的是
+      // `#B3101923` → `#00101923`（深色主题的页面底色）。浅色模式下页面底色是
+      // `#F4F6F9`，于是渐变从浅灰直接掉到近黑再透明——顶栏下沿就是一条黑线
+      // （实测 y=229~230 整行亮度掉到 91/255，上下各约 5px 渐变）。
+      // 不能改成 `#00000000`：RGB 会一起插值到黑，同样出灰带。
+      // 只能"同 RGB、只降 alpha"，所以颜色走资源、浅深两套各自取值。
       .linearGradient({
         angle: 180,
         colors: [
           [COLOR_PAGE_BACKGROUND, 0.0],
           [COLOR_PAGE_BACKGROUND, 0.92],
-          ['#B3' + '101923', 0.97],
-          ['#00' + '101923', 1.0]
+          [$r('app.color.page_background_fade'), 0.97],
+          [$r('app.color.page_background_fade_end'), 1.0]
         ]
       })
     }

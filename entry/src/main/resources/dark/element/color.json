@@ -119,6 +119,14 @@
     {
       "name": "text_halo",
       "value": "#99000000"
+    },
+    {
+      "name": "page_background_fade",
+      "value": "#B3101923"
+    },
+    {
+      "name": "page_background_fade_end",
+      "value": "#00101923"
     }
   ]
 }
