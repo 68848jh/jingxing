@@ -99,10 +99,10 @@ export class CameraDirectionEngine {
    * 这里问的是"是不是单一方向"，双向（2 个反向扇形）与轴向不明/缺失（整圆）
    * 都返回 false。
    *
-   * 【为什么需要这个区分】主辅路的几何截断阈值 CARRIAGEWAY_SIDE_WIDTH_M（10.8m）
-   * 是从"单向扇形 18×sin35°≈10.3m"的横向上限推出来的。双向是 2 个反向扇形、
-   * 无向是 18m 整圆，可拍横向半径本来就是 18m——在 11~17m 处照样拍得到。
-   * 对这两类套 10.8m 截断会把真实命中漏报成"不拍"。
+   * 【为什么需要这个区分】主辅路的几何截断阈值 CARRIAGEWAY_SIDE_WIDTH_M（7.2m）
+   * 是从"单向扇形 12×sin35°≈6.9m"的横向上限推出来的。双向是 2 个反向扇形、
+   * 无向是 12m 整圆，可拍横向半径本来就是 12m——在 7~11m 处照样拍得到。
+   * 对这两类套 7.2m 截断会把真实命中漏报成"不拍"。
    */
   static isDirectional(direction: string | undefined): boolean {
     return CameraDirectionEngine.parseCaptureVectors(direction).length === 1
