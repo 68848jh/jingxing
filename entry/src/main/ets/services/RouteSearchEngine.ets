@@ -133,6 +133,26 @@ const RISK_RADIUS_M: number = 150
  */
 const HARD_BLOCK_RADIUS_M: number = CameraDirectionEngine.captureReachM(undefined, 0) + 2
 /**
+ * 扇形在垂直于行进方向上的最大横向覆盖宽度（米）：12 × sin35° ≈ 6.88m。
+ *
+ * 【补的是哪一刀】搜索是边级 / 折线级判定，拿**几何垂足**当"车的位置"，而垂足恒在
+ * 镜头正侧方（视野角 90°）。于是路侧 5~7 米的杆位——评估侧用扇形内入区点算，判命中；
+ * 搜索侧被 facingAngleDeg 的第 ② 关判成"拍不到"直接放行。后果不只是少罚点钱：
+ * 定向禁行与 hardAvoid 也在同一处 continue，"评估说要避开、搜索说拍不到"，
+ * 变成禁了却不禁住的死循环。
+ *
+ * 【为什么横向阈值就够】直线轨迹与 35° 扇形的横向交点上限正是 12 × sin35°（切弦必交）：
+ * 垂距在它以内，轨迹必然穿过扇形；超出它，直线与扇形几何相离，第 ② 关本来就该放行。
+ * 比在 A* 内层求二次方程根（nearestZoneTOnSegment）便宜——这里是每边每次都跑的热循环。
+ *
+ * 【顺带消掉 4.8m 的阶跃】压线圈 4.8m 以内走不到第 ② 关、以外立刻 90° 放行，
+ * 代价从 2886 分直落 0。补上这段宽容度后 0→6.88m 连续单调；6.88m 外的归零是
+ * 几何真边界（再远直线确实碰不到扇形，评估侧同样判不命中），不是断层。
+ */
+const SECTOR_LATERAL_REACH_M: number =
+  CameraDirectionEngine.captureReachM(undefined, 0) *
+  Math.sin(CameraDirectionEngine.SECTOR_HALF_ANGLE_LIMIT_DEG * Math.PI / 180)
+/**
  * 估时长用的兜底速度（米/秒）。
  *
  * 30km/h ≈ 8.3m/s，取 8 与历史口径一致。只在图里取不到该边的源速度时使用：
@@ -629,7 +649,7 @@ export class RouteSearchEngine {
       const cosLat: number = Math.cos(cam.position.latitude * Math.PI / 180)
       const camToCarE: number = (near[4] - cam.position.longitude) * cosLat
       const camToCarN: number = near[3] - cam.position.latitude
-      const angle: number = CameraDirectionEngine.facingAngleDeg(
+      const angle: number = RouteSearchEngine.facingAngleForRisk(
         cam.candidate.data.captureDirection, near[1], near[2], camToCarE, camToCarN, d)
       if (angle >= CameraDirectionEngine.FACING_CONE_LIMIT_DEG) {
         continue
@@ -652,6 +672,26 @@ export class RouteSearchEngine {
       cost += RouteSearchEngine.cameraRiskCost(d, angle)
     }
     return Math.min(cost, COST_RISK_PATH_CAP)
+  }
+
+  /**
+   * 风险与硬封锁用的拍向夹角：轨迹必然穿过扇形时只按行进方向算（跳过视野角第 ② 关）。
+   *
+   * 【为什么不能直接调 facingAngleDeg】搜索拿几何垂足当"车的位置"，垂足恒在正侧方 90°，
+   * 第 ② 关会把**真实会被拍到的路侧点位**判成"拍不到"：评估判命中、搜索放行，
+   * 定向禁行于是禁了却不禁住。垂距在 SECTOR_LATERAL_REACH_M 以内时轨迹必然穿过扇形，
+   * 此时"垂足在侧方"是采样点的假象，不是几何事实，直接走第 ① 关。
+   *
+   * 三点（按边 / 按折线 / 硬阻断诊断）必须同口径，否则同一台点位在三处得到不同角度。
+   */
+  private static facingAngleForRisk(direction: string | undefined,
+    dirEast: number, dirNorth: number,
+    camToCarEast: number, camToCarNorth: number, distanceM: number): number {
+    if (distanceM <= SECTOR_LATERAL_REACH_M && CameraDirectionEngine.hasCaptureSector(direction)) {
+      return CameraDirectionEngine.facingAngleDeg(direction, dirEast, dirNorth)
+    }
+    return CameraDirectionEngine.facingAngleDeg(direction, dirEast, dirNorth,
+      camToCarEast, camToCarNorth, distanceM)
   }
 
   /**
@@ -910,7 +950,7 @@ export class RouteSearchEngine {
       const cosLat: number = Math.cos(proj.latitude * Math.PI / 180)
       const camToCarE: number = (proj.longitude - cam.position.longitude) * cosLat
       const camToCarN: number = proj.latitude - cam.position.latitude
-      const angle: number = CameraDirectionEngine.facingAngleDeg(
+      const angle: number = RouteSearchEngine.facingAngleForRisk(
         cam.candidate.data.captureDirection, dir[0], dir[1], camToCarE, camToCarN, d)
       if (angle >= CameraDirectionEngine.FACING_CONE_LIMIT_DEG) {
         continue
@@ -935,7 +975,7 @@ export class RouteSearchEngine {
           const projectedCosLat: number = Math.cos(cam.position.latitude * Math.PI / 180)
           const projectedE: number = (projected[4] - cam.position.longitude) * projectedCosLat
           const projectedN: number = projected[3] - cam.position.latitude
-          const projectedAngle: number = CameraDirectionEngine.facingAngleDeg(
+          const projectedAngle: number = RouteSearchEngine.facingAngleForRisk(
             cam.candidate.data.captureDirection, dir[0], dir[1],
             projectedE, projectedN, projected[0])
           const projectedPoint: mapCommon.LatLng = {
