@@ -150,6 +150,18 @@ const MAX_RENDER_ITEMS: number = 1500
 const TRIM_SPAN_FACTOR: number = 3.5
 
 /**
+ * cameraIdle 后重建图层的延迟（毫秒）。
+ *
+ * 【为什么不能立刻重建】重建一次聚合图层要经历"建 1500 个 ClusterItem →
+ * addClusterOverlay → SDK 逐簇回取图标（实测一次重建 ≈1000 次跨进程 PixelMap
+ * 传输，耗时 250ms）→ 再撤旧层"。而 cameraIdle 是相机**刚停下**的时刻，
+ * 地图表面还在合成最后一帧——在这 250ms 里换掉整层图元，画面会撕裂/花屏
+ * （持续放大缩小时最容易撞上，因为每次缩放都要重建一次）。
+ * 所以先让画面落定，再换层；这期间又有 idle 就重新计时，把连续的缩放合并成一次重建。
+ */
+const CAMERA_IDLE_RENDER_DELAY_MS: number = 200
+
+/**
  * 标记图标尺寸（vp，像素单位与 vp 一致）。
  * 统一"圆形底色 + 白色图形"样式：摄像头点位内嵌白色摄像头图形，
  * 区域提示内嵌白色定位图形（不用摄像头图形，避免误解为执法点），
@@ -220,6 +232,29 @@ const NAV_DEG_TO_RAD: number = Math.PI / 180
 const AVOID_FAIL_CIRCLE_STROKE: number = 0xFFE64340
 const AVOID_FAIL_CIRCLE_FILL: number = 0x26E64340
 const AVOID_FAIL_CIRCLE_STROKE_WIDTH: number = 6
+
+/**
+ * 失败点位徽标的边长（vp）。
+ *
+ * 【为什么除了红圈还要一个徽标】红圈是**地理尺寸**的（半径 22~34 米，只圈住
+ * 设备本体，见 RouteService 的 AVOID_FAIL_CIRCLE_*）。路线总览时整条路线十几
+ * 公里铺满一屏，1 像素折合几十米，44~68 米直径的圈只有 1~2 像素——等于看不见，
+ * 用户得手动放大才找得到"哪里没避开"，而红圈存在的意义恰恰是"一眼看出失败了"。
+ *
+ * 徽标走 marker 图标，尺寸按 vp 固定、不随缩放变化，所以任何比例尺下都在。
+ * 分工：徽标负责"这里有失败"（可发现性），红圈负责"具体是哪台设备"（精确性）。
+ *
+ * 【为什么不是实心红圆】地图上几千个摄像头点位本身就是"红底白相机"的实心圆盘，
+ * 尺寸也接近，实心红徽标混在里面认不出来（实测截图几乎同色同大小）。
+ * 徽标做成"白盘 + 红环 + 红字"，与点位图标颜色正好反过来、轮廓又是环不是盘，
+ * 两个维度同时拉开距离。
+ */
+const AVOID_FAIL_BADGE_SIZE: number = 36
+/**
+ * 徽标层级：高于路线折线（100~111，否则被线盖住），
+ * 略低于端点图钉（120，起终点是路线的锚，优先级更高）。
+ */
+const AVOID_FAIL_BADGE_Z: number = 119
 
 /** "我的位置"标记优先级，高于全部业务点位 */
 const MY_LOCATION_PRIORITY: number = 0
@@ -383,6 +418,10 @@ export class MapEngine {
   private navHeadLine: map.MapPolyline | undefined = undefined
   /** 规避失败时圈出的在拍点位簇红圈，切换方案/退出路线模式时移除 */
   private avoidCircles: Array<map.MapCircle> = []
+  /** 与红圈同位置的失败徽标（屏幕尺寸恒定，缩放后依然可见） */
+  private avoidBadges: Array<map.Marker> = []
+  /** 失败徽标的像素图，首次绘制后复用 */
+  private avoidBadgeIcon: image.PixelMap | undefined = undefined
   /** 红圈绘制代际：addCircle 返回前发生清理时，迟到句柄立即移除 */
   private avoidDrawSeq: number = 0
   private watchdogTimer: number = -1
@@ -466,6 +505,10 @@ export class MapEngine {
   private initialRenderPending: boolean = false
   /** 首次渲染兜底定时器 id */
   private initialRenderTimer: number = -1
+  /** cameraIdle 重建的合并定时器 id（见 CAMERA_IDLE_RENDER_DELAY_MS） */
+  private idleRenderTimer: number = -1
+  /** 本轮被合并掉的 idle 次数，只用于日志 */
+  private idleRenderCoalesced: number = 0
   /** 搜索结果高亮标记（临时 UI 提示，不属于数据点位/用户点位，不参与计数） */
   private highlightMarker: map.Marker | undefined
   /** 搜索结果高亮图标（靶心样式，单例缓存） */
@@ -619,6 +662,7 @@ export class MapEngine {
     this.releaseDotIcons()
     this.releaseHighlightIcon()
     this.releaseEndpointIcons()
+    this.releaseAvoidBadgeIcon()
     const ctrl = this.ctrl
     if (ctrl !== undefined) {
       try {
@@ -668,6 +712,15 @@ export class MapEngine {
       clearTimeout(this.healthTimer)
       this.healthTimer = -1
     }
+    if (this.idleRenderTimer !== -1) {
+      clearTimeout(this.idleRenderTimer)
+      this.idleRenderTimer = -1
+    }
+    // 首刷兜底定时器也必须在 dispose/reload 时撤掉：它只在 markReady 时武装一次，
+    // 漏撤就会在页面销毁后仍持有整个 MapEngine（含已释放的图标与控制器），
+    // 3 秒后再跑一遍取点逻辑。挂起态一并复位，避免新控制器接手时沿用旧标记。
+    this.clearInitialRenderTimer()
+    this.initialRenderPending = false
   }
 
   /**
@@ -1578,8 +1631,15 @@ export class MapEngine {
   }
 
   /**
-   * 规避失败时用红圈圈出仍无法避开的在拍点位簇（"哪里失败"可视化）。
-   * 重复调用先清旧圈再画。簇中心/半径由 RouteService 比对得出（底图坐标系）。
+   * 规避失败时标出仍无法避开的在拍点位（"哪里失败"可视化）。
+   *
+   * 【两层标注，各管一件事】
+   * ① 红圈（MapCircle）：半径 22~34 米，地理尺寸，精确圈住设备本体。只在小比例尺
+   *    （放大后）看得见——这是它的正确用法，不是缺陷。
+   * ② 徽标（Marker）：36vp 固定尺寸，任何缩放都可见，负责"一眼看出这里有失败"。
+   * 没有 ② 的时候用户必须手动放大才能找到失败位置，等于失败提示没起作用。
+   *
+   * 重复调用先清旧的再画。簇中心/半径由 RouteService 比对得出（底图坐标系）。
    */
   async showAvoidFailureCircles(clusters: Array<AvoidFailedCluster>): Promise<boolean> {
     this.clearAvoidFailureCircles()
@@ -1590,6 +1650,7 @@ export class MapEngine {
       return false
     }
     try {
+      const badgeIcon: image.PixelMap | undefined = this.getAvoidFailBadgeIcon()
       for (let i = 0; i < clusters.length; i++) {
         const circle: map.MapCircle = await ctrl.addCircle({
           center: clusters[i].center,
@@ -1608,11 +1669,20 @@ export class MapEngine {
           return false
         }
         this.avoidCircles.push(circle)
+        // 徽标画不出来（图标生成失败）时至少还有红圈，不因此整体报失败
+        if (badgeIcon !== undefined) {
+          const badge: map.Marker | undefined = await this.placeAvoidBadge(clusters[i],
+            drawSeq, badgeIcon)
+          if (badge !== undefined) {
+            this.avoidBadges.push(badge)
+          }
+        }
       }
       if (drawSeq !== this.avoidDrawSeq || this.ctrl !== ctrl) {
         return false
       }
-      logi('avoid failure circles drawn: ' + this.avoidCircles.length)
+      logi('avoid failure marks drawn: circles=' + this.avoidCircles.length
+        + ' badges=' + this.avoidBadges.length)
       return true
     } catch (err) {
       const e = err as BusinessError
@@ -1621,7 +1691,100 @@ export class MapEngine {
     }
   }
 
-  /** 清除规避失败红圈（切换到无失败标记的方案、退出路线模式时调用） */
+  /**
+   * 放一个失败徽标。anchor 取 0.5/0.5：徽标是同心圆，中心对准点位本身，
+   * 不像图钉要拿尖端去对坐标。
+   */
+  private async placeAvoidBadge(cluster: AvoidFailedCluster, drawSeq: number,
+    icon: image.PixelMap): Promise<map.Marker | undefined> {
+    const ctrl = this.ctrl
+    if (ctrl === undefined) {
+      return undefined
+    }
+    try {
+      const marker: map.Marker = await ctrl.addMarker({
+        position: { latitude: cluster.center.latitude, longitude: cluster.center.longitude },
+        clickable: false,
+        anchorU: 0.5,
+        anchorV: 0.5,
+        zIndex: AVOID_FAIL_BADGE_Z,
+        // 失败徽标不能被别的标记挤掉：它与端点图钉可能落在同一路口
+        forceVisible: true,
+        icon: icon
+      })
+      if (drawSeq !== this.avoidDrawSeq || this.ctrl !== ctrl) {
+        try {
+          marker.remove()
+        } catch (err) {
+          logw('stale avoid badge remove failed: ' + sv(err))
+        }
+        return undefined
+      }
+      return marker
+    } catch (err) {
+      const e = err as BusinessError
+      loge('add avoid badge failed: ' + sv(e.code) + ' ' + sv(e.message))
+      return undefined
+    }
+  }
+
+  /** 生成失败徽标（首次调用绘制并缓存） */
+  private getAvoidFailBadgeIcon(): image.PixelMap | undefined {
+    if (this.avoidBadgeIcon === undefined) {
+      this.avoidBadgeIcon = this.drawAvoidFailBadge()
+    }
+    return this.avoidBadgeIcon
+  }
+
+  /**
+   * 画失败徽标：白色实心盘 + 红色粗环 + 环心红「!」。
+   *
+   * 【为什么是这个结构】底图上的摄像头点位图标是"红盘 + 白色相机"，
+   * 徽标必须与它反向才分得出来：白盘 + 红环 + 红字，颜色正好倒过来，
+   * 轮廓又是空心环（点位全是实心盘），两个维度同时拉开距离。
+   * 白盘还得是**实心**的：空心环会让底下的点位图标透上来，环心与「!」打架。
+   *
+   * 「!」比「×」更贴"规划没成功"的语义——× 容易被读成"删除这个点位"。
+   *
+   * 【字号偏大的原因】OffscreenCanvas 画出来的位图会被按屏幕密度整体放大，
+   * 而「!」的实际墨迹只有字号的一半多，按 0.42 倍字号画出来缩到屏幕上就成了一
+   * 个小点（实测截图里几乎看不见）。取 0.52 倍，墨迹正好填满环心。
+   */
+  private drawAvoidFailBadge(): image.PixelMap | undefined {
+    try {
+      const size: number = AVOID_FAIL_BADGE_SIZE
+      const offCanvas: OffscreenCanvas = new OffscreenCanvas(size, size)
+      const settings: RenderingContextSettings = new RenderingContextSettings(true)
+      const ctx: OffscreenCanvasRenderingContext2D = offCanvas.getContext('2d', settings)
+      const c: number = size / 2
+      const ringR: number = size * 0.36
+      const ringW: number = size * 0.16
+      // 白色实心盘：与红环外沿齐平，挡住底下的点位图标
+      ctx.beginPath()
+      ctx.fillStyle = '#FFFFFF'
+      ctx.arc(c, c, ringR + ringW / 2, 0, 6.28)
+      ctx.fill()
+      // 红色粗环
+      ctx.beginPath()
+      ctx.strokeStyle = '#E64340'
+      ctx.lineWidth = ringW
+      ctx.arc(c, c, ringR, 0, 6.28)
+      ctx.stroke()
+      // 环心「!」
+      ctx.fillStyle = '#E64340'
+      ctx.font = 'bold ' + String(Math.round(size * 0.52)) + 'px sans-serif'
+      ctx.textAlign = 'center'
+      ctx.textBaseline = 'middle'
+      ctx.fillText('!', c, c)
+      logi('avoid fail badge icon created')
+      return ctx.getPixelMap(0, 0, size, size)
+    } catch (err) {
+      logw('create avoid fail badge icon failed: ' + sv(err))
+      return undefined
+    }
+  }
+
+  /** 清除规避失败标注（红圈 + 徽标；切换到无失败标记的方案、退出路线模式时调用） */
   clearAvoidFailureCircles(): void {
     this.avoidDrawSeq += 1
     for (let i = 0; i < this.avoidCircles.length; i++) {
@@ -1632,6 +1795,26 @@ export class MapEngine {
       }
     }
     this.avoidCircles = []
+    for (let i = 0; i < this.avoidBadges.length; i++) {
+      try {
+        this.avoidBadges[i].remove()
+      } catch (err) {
+        logw('avoid badge remove failed: ' + sv(err))
+      }
+    }
+    this.avoidBadges = []
+  }
+
+  /** 释放失败徽标的像素图（页面销毁时调用；图标可重建，不必长期占内存） */
+  private releaseAvoidBadgeIcon(): void {
+    if (this.avoidBadgeIcon !== undefined) {
+      try {
+        this.avoidBadgeIcon.release()
+      } catch (err) {
+        logw('release avoid badge icon failed: ' + sv(err))
+      }
+      this.avoidBadgeIcon = undefined
+    }
   }
 
   /**
@@ -2127,15 +2310,36 @@ export class MapEngine {
       }
       logi('cameraIdle: loaded bounds much larger than viewport, trim re-render (latRatio=' +
         Math.round(latRatio * 10) / 10 + ')')
-      this.renderMarkers().catch((err: Object) => {
-        loge('renderMarkers threw: ' + sv(err))
-      })
+      this.scheduleIdleRender()
       return
     }
     logi('cameraIdle: viewport out of loaded bounds, re-render')
-    this.renderMarkers().catch((err: Object) => {
-      loge('renderMarkers threw: ' + sv(err))
-    })
+    this.scheduleIdleRender()
+  }
+
+  /**
+   * 把 cameraIdle 触发的重建推迟到画面落定之后，并合并连续缩放。
+   *
+   * 【为什么不在 cameraIdle 里直接重建】见 CAMERA_IDLE_RENDER_DELAY_MS 的说明：
+   * 重建一次要换掉整层 1500 个图元、约 1000 次跨进程图标传输，而 idle 那一刻
+   * 地图表面还在合成最后一帧。持续放大缩小时每一次都会撞上，画面就会撕裂/花屏。
+   * 首刷不排队（`initialRenderPending` 分支直接调 renderMarkers），这里只处理
+   * "已经有图层、只是视口变了"的增量重建。
+   */
+  private scheduleIdleRender(): void {
+    this.idleRenderCoalesced += 1
+    if (this.idleRenderTimer !== -1) {
+      clearTimeout(this.idleRenderTimer)
+    }
+    this.idleRenderTimer = setTimeout(() => {
+      this.idleRenderTimer = -1
+      const merged: number = this.idleRenderCoalesced
+      this.idleRenderCoalesced = 0
+      logi('[perf] idle render fired (merged=' + merged + ')')
+      this.renderMarkers().catch((err: Object) => {
+        loge('renderMarkers threw: ' + sv(err))
+      })
+    }, CAMERA_IDLE_RENDER_DELAY_MS)
   }
 
   /**
@@ -2189,6 +2393,13 @@ export class MapEngine {
     const ctrl = this.ctrl
     if (ctrl === undefined) {
       return
+    }
+    // 正在渲染就把排队中的 idle 重建取消：本次渲染已经覆盖了它要画的东西，
+    // 否则筛选切换/主动刷新之后还会多建一次层（多一次 1500 图元的增删）。
+    if (this.idleRenderTimer !== -1) {
+      clearTimeout(this.idleRenderTimer)
+      this.idleRenderTimer = -1
+      this.idleRenderCoalesced = 0
     }
     // 本次渲染即首刷的落地：清掉挂起态（早退分支也必须清，否则之后每次 cameraIdle 空转重试）。
     // 兜底定时器**不在这里取消**——它只在地图就绪时武装一次，回调里看地图上有没有点位，

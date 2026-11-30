@@ -36,3 +36,7 @@ __pycache__/
 # 订正导出文件：由服务器上的 admin.sqlite3 单向生成，只许服务端写。
 # 本地若存在同路径文件，scp -r docs 会把它推上去覆盖线上订正（2026-11-23 踩过一次）。
 /docs/camera_overrides.json
+
+# 根目录的 hdc dump（layout.json 之类）：emulator_tap.py 的落点，纯调试产物。
+# 根目录没有任何需要入库的 .json（配置都是 .json5），直接整类忽略。
+/*.json

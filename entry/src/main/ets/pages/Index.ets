@@ -22,6 +22,7 @@ import { permitStatusService } from '../services/PermitStatusService'
 import { searchHistoryService } from '../services/SearchHistoryService'
 import { routeHistoryService } from '../services/RouteHistoryService'
 import { routeSnapshotService } from '../services/RouteSnapshotService'
+import { onboardingTipService } from '../services/OnboardingTipService'
 import { huaweiAccountService } from '../services/HuaweiAccountService'
 import { cameraDataUpdater, CameraUpdateResult } from '../services/CameraDataUpdater'
 
@@ -63,6 +64,12 @@ struct Index {
     routeHistoryService.init(this.getUIContext().getHostContext() as common.Context)
       .catch((err: Object): void => {
         console.error('route history init failed: ' + String(err))
+      })
+    // 载入一次性提示的开关（目前只有"规划失败可加途经点"这一条）。
+    // 必须在 MapPage 的 onReadyStateChange 之前就绪：地图一出来就会问要不要弹。
+    onboardingTipService.init(this.getUIContext().getHostContext() as common.Context)
+      .catch((err: Object): void => {
+        console.error('onboarding tip init failed: ' + String(err))
       })
     // 载入华为账号登录状态；曾登录过则静默登录自动恢复（不弹任何界面）
     huaweiAccountService.init(this.getUIContext().getHostContext() as common.Context)

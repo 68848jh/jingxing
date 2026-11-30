@@ -13,11 +13,11 @@
  * 例如 'https://data.jingxing.example.com/jingxing'
  * 留空 = 关闭每日更新（仅用 rawfile 内置基线）。
  *
- * 当前指向备案期间的 8443（阿里云拦截未备案域名的 80/443）。
- * 备案通过后改成 'https://jingxingmap.top' 并重新发版，
- * 服务端保留 8443 监听一段时间，等老版本用户升级完再关。
+ * 2026-11-30 管局备案通过，改走标准 443，不再带端口。
+ * 【服务端暂时同时监听 443 与 8443】老版本还指着 8443，等它们升级完再关，
+ * 关之前不能只留 443。改动记录见 docs/ops/点位数据更新-部署说明.md。
  */
-export const CAMERA_DATA_BASE_URL: string = 'https://jingxingmap.top:8443'
+export const CAMERA_DATA_BASE_URL: string = 'https://jingxingmap.top'
 
 /** 拉 latest.json 的超时。清单只有几百字节，5s 足够 */
 export const CHECK_TIMEOUT_MS: number = 5000

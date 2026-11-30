@@ -41,6 +41,7 @@ import { RoadEdge, RoadNetworkEngine, RoadNode } from './RoadNetworkEngine'
 import { pointToSegmentDistanceM } from './RouteGeometry'
 import { CameraDirectionEngine } from './CameraDirectionEngine'
 import { CameraSpatialEngine } from './CameraSpatialEngine'
+import { LearningProfile, LearnedRiskArea } from './RouteLearningService'
 import { yieldToUiIfDue } from '../utils/CoopYield'
 
 /**
@@ -107,6 +108,10 @@ const COST_RISK_EDGE_CAP: number = 2700
 /** 整条路径的风险代价上限（分）：路径可经过多个点位，封顶值应高于单边封顶。
  *  取 8 个点位的量级，防止极端绕圈（几十个点位）把代价拉爆，但不压低正常的多点位累加 */
 const COST_RISK_PATH_CAP: number = COST_PER_CAMERA_HIT * 8
+/** 用户曾成功避开区域的软代价满额（分/区）。
+ *  实际还要乘学习权重（单案例 0.12）与距离梯度，因此只是轻微引导，
+ *  不会压过真实摄像头风险，也不会把历史经验当成永久禁行区。 */
+const COST_LEARNED_AREA: number = 900
 /** 风险区影响半径（米）：搜索阶段做空间粗筛 + 软代价梯度的宽度。
  *  【这是"往哪绕"的引导半径，不是"会不会被拍"的判定半径】取 150 是为了让软代价
  *  在很远处就有梯度（见 cameraRiskCost 的 ②③④），否则算法只会在 18 米边缘打转。
@@ -179,6 +184,11 @@ export interface RouteSearchOptions {
    * 按坐标要处理浮点误差，还会因为池子里有近似重复点位而漏禁。
    */
   bannedCameraIds: Array<string>
+  /**
+   * 用户手动规避成功案例沉淀出的搜索偏好。
+   * 只调整里程/时间倍率并增加轻量软风险，不参与命中判定，更不会直接判规划成功。
+   */
+  learning?: LearningProfile
 }
 
 /** 一次搜索的结果 */
@@ -538,12 +548,14 @@ export class RouteSearchEngine {
   private computePathMetrics(edgeSeq: Array<number>): PathMetrics {
     let lengthM: number = 0
     let durationS: number = 0
+    let movementCost: number = 0
     let turnCost: number = 0
     const tags: Array<string> = []
     for (let i = 0; i < edgeSeq.length; i++) {
       const edge: RoadEdge = this.graph.edge(edgeSeq[i])
       lengthM += edge.lengthM
       durationS += edge.lengthM / this.speedOfEdge(edge)
+      movementCost += this.baseMovementCost(edge)
       const prevEdge: number = i > 0 ? edgeSeq[i - 1] : -1
       turnCost += this.turnCostOf(prevEdge, edgeSeq[i])
       const edgeTags: Array<string> = this.hitTagsOfEdge(edge)
@@ -554,7 +566,9 @@ export class RouteSearchEngine {
       }
     }
     const riskCost: number = this.riskCostOfPath(edgeSeq)
-    const totalCost: number = lengthM * COST_PER_M + durationS * COST_PER_S + riskCost + turnCost
+    // 与 A* 的 edgeCost 同口径：历史道路偏好也进入 Yen 候选比较，
+    // 否则搜索阶段选出的偏好道路会在重算总代价时莫名失去优势。
+    const totalCost: number = movementCost + riskCost + turnCost
     return {
       lengthM: lengthM,
       durationS: durationS,
@@ -783,9 +797,22 @@ export class RouteSearchEngine {
     if (!isFinite(risk)) {
       return Number.POSITIVE_INFINITY
     }
+    return this.baseMovementCost(edge) + risk + this.turnCostOf(prevEdgeId, edge.id)
+  }
+
+  /**
+   * 里程 + 时间代价，并应用用户成功路线沉淀出的路名倍率。
+   * 路名为空或没有学习样本时倍率恒为 1，结果与旧算法逐值一致。
+   */
+  private baseMovementCost(edge: RoadEdge): number {
     const durationS: number = edge.lengthM / this.speedOfEdge(edge)
-    return edge.lengthM * COST_PER_M + durationS * COST_PER_S + risk
-      + this.turnCostOf(prevEdgeId, edge.id)
+    const raw: number = edge.lengthM * COST_PER_M + durationS * COST_PER_S
+    const learning: LearningProfile | undefined = this.options.learning
+    if (learning === undefined || edge.roadName.length === 0) {
+      return raw
+    }
+    const factor: number | undefined = learning.roadFactors.get(edge.roadName)
+    return factor === undefined ? raw : raw * factor
   }
 
   /**
@@ -872,10 +899,17 @@ export class RouteSearchEngine {
       if (d >= RISK_RADIUS_M) {
         continue
       }
-      // 车相对镜头的方位（镜头→车）：镜头视野锥角要用
-      const cosLat: number = Math.cos(mid.latitude * Math.PI / 180)
-      const camToCarE: number = (mid.longitude - cam.position.longitude) * cosLat
-      const camToCarN: number = mid.latitude - cam.position.latitude
+      // 车相对镜头的方位（镜头→车）：镜头视野锥角要用。
+      //
+      // 【必须用最近投影点，不能用边中点】一条 200 米的边穿过单向摄像头时，
+      // 中点可能落在镜头前方 90 米（判成正对，误封一条本该能走的边），
+      // 也可能落在镜头身后 90 米（方向算成 180°，超过 60° 锥角直接放行——
+      // 而这条边其实正压在镜头上）。投影点与上面 edgeOffsetM 用的是同一套
+      // 平面投影，保证"距离"和"方向"几何同源。
+      const proj: mapCommon.LatLng = RoadNetworkEngine.edgeNearestPoint(cam.position, from, to)
+      const cosLat: number = Math.cos(proj.latitude * Math.PI / 180)
+      const camToCarE: number = (proj.longitude - cam.position.longitude) * cosLat
+      const camToCarN: number = proj.latitude - cam.position.latitude
       const angle: number = CameraDirectionEngine.facingAngleDeg(
         cam.candidate.data.captureDirection, dir[0], dir[1], camToCarE, camToCarN, d)
       if (angle >= CameraDirectionEngine.FACING_CONE_LIMIT_DEG) {
@@ -926,7 +960,28 @@ export class RouteSearchEngine {
       const exposure: number = Math.min(1, edge.lengthM / 150)
       cost += RouteSearchEngine.cameraRiskCost(d, angle) * (0.6 + 0.4 * exposure)
     }
+    cost += this.learnedAreaCost(mid)
     return Math.min(cost, COST_RISK_EDGE_CAP)
+  }
+
+  /**
+   * 历史成功规避区域的轻量软代价。
+   * 只给搜索一个"用户在这里绕开过"的梯度；不返回 Infinity，也不改变真实命中数。
+   */
+  private learnedAreaCost(mid: mapCommon.LatLng): number {
+    const learning: LearningProfile | undefined = this.options.learning
+    if (learning === undefined) {
+      return 0
+    }
+    let cost: number = 0
+    for (let i = 0; i < learning.riskAreas.length; i++) {
+      const area: LearnedRiskArea = learning.riskAreas[i]
+      const d: number = RoadNetworkEngine.planeDistM(mid, area.center)
+      if (d < area.radiusM) {
+        cost += COST_LEARNED_AREA * area.weight * (1 - d / area.radiusM)
+      }
+    }
+    return cost
   }
 
   /** 该边命中的风险区 tag（供日志与红圈） */

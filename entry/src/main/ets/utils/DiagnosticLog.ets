@@ -363,6 +363,11 @@ export function diagStats(): DiagStats {
   }
 }
 
+/**
+ * 运行期开关：当前**没有任何界面调用**（诊断页只有复制摘要/导出/清空）。
+ * 留着是为了将来做"内部调试包"时能一行接上；发布包里不要接 UI，
+ * 否则带精确经纬度的 info 日志会进到用户可导出的诊断文件。
+ */
 export function diagSetVerbose(on: boolean): void {
   verbose = on
   write(DiagLevel.I, TAG, 'verbose=' + String(on))

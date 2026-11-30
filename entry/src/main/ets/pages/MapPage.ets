@@ -48,6 +48,8 @@ import { yieldToUi as yieldFrame, resetYieldClock } from '../utils/CoopYield'
 import { image } from '@kit.ImageKit'
 import { SearchBar } from '../components/SearchBar'
 import { ToastTip } from '../components/ToastTip'
+import { FirstUseTip } from '../components/FirstUseTip'
+import { onboardingTipService } from '../services/OnboardingTipService'
 import { MarkerInfoCard } from '../components/MarkerInfoCard'
 import { RoutePanel } from '../components/RoutePanel'
 import { NavPanel } from '../components/NavPanel'
@@ -92,8 +94,14 @@ import {
   RouteHistoryItem,
   RouteHistoryService,
   RouteReplanRequest,
+  RouteWaypoint,
   routeHistoryService
 } from '../services/RouteHistoryService'
+import {
+  LearningSegmentData,
+  LearningSuccessInput,
+  routeLearningService
+} from '../services/RouteLearningService'
 import {
   fillPlaceInfo as fillPlaceInfoAction,
   placeDisplayTitle as placeDisplayTitleAction,
@@ -172,7 +180,8 @@ import {
   RoutePlanItem,
   RoutePlanResult,
   RouteService,
-  routeService
+  routeService,
+  WalkCorridorBudget
 } from '../services/RouteService'
 import {
   LOGIN_TIP_COMMENT,
@@ -476,8 +485,17 @@ export struct MapPage {
   // 地图状态
   @State mapReady: MapReadyState = MapReadyState.INITIALIZING
   @State mapFailDetail: string = ''
-  @State currentZoom: number = BEIJING_ZOOM
-  @State currentCenter: GeoPoint = {
+  /**
+   * 相机状态：**故意不是 @State**。
+   *
+   * 它们只在动作处理里读（长按选点的兜底起点、日志），build() 里一次都没用到。
+   * 写成 @State 的代价是：每次 cameraIdle 都会写这两个值，ArkUI 据此把整个
+   * MapPage 标脏、重跑 4000 行的 build()——而相机动画刚结束、原生地图层正在
+   * 合成，这一下重排正是"持续缩放时画面撕裂/花屏"的放大器。
+   * 需要进 UI 的相机状态再单独开 @State，别把这两个改回去。
+   */
+  currentZoom: number = BEIJING_ZOOM
+  currentCenter: GeoPoint = {
     latitude: BEIJING_CENTER.latitude,
     longitude: BEIJING_CENTER.longitude,
     coord: CoordSystem.GCJ02
@@ -584,7 +602,12 @@ export struct MapPage {
    */
   /** 供 MapPlaceActions 等拆分模块通过 host 接口读写，不能声明为 private */
   lastKnownPosition: GeoPoint | null = null
-  @State markerCount: number = 0
+  /**
+   * 当前图上的点位数：**故意不是 @State**。
+   * 产品口径明确不展示统计信息，build() 里没人读它；写成 @State 只会让每次
+   * 点位同步（含缩放的每一次重建）多触发一轮整页 build()。
+   */
+  markerCount: number = 0
 
   // 摄像头类别筛选（全部展示 / 仅进京证 / 仅高峰期 / 仅六环内）
   @State cameraFilter: CameraFilterKind = CameraFilterKind.ALL
@@ -825,6 +848,12 @@ export struct MapPage {
   @State toastIsError: boolean = false
   private toastTimer: number = -1
 
+  /**
+   * 首次使用提示卡（规划失败可手动加途经点）。只在第一次打开时出现一次，
+   * 由 OnboardingTipService 的标记决定要不要弹，见 maybeShowFirstUseTip。
+   */
+  @State viaTipVisible: boolean = false
+
   // 今日尾号限行（数据来自交委开放接口，见 TrafficRuleService）
   @State trafficRuleState: TrafficRuleState = TrafficRuleState.LOADING
   @State trafficRuleNumbers: string = ''
@@ -846,10 +875,17 @@ export struct MapPage {
    * 自定义按钮重复且样式突兀，缩放统一由自定义按钮和手势承担。
    *
    * 【底图与花瓣地图保持一致】
-   * - minZoom/maxZoom 用 Map Kit 默认值（2~20），不额外收窄缩放范围；
    * - dayNightMode 设为 AUTO，跟随系统深浅色（EntryAbility 已设
    *   COLOR_MODE_NOT_SET 跟随系统，花瓣地图同为跟随系统）；
    * - 手势（旋转/平移/捏合/倾斜）不显式关闭，全部保持默认开启。
+   *
+   * 【maxZoom 为什么收到 18（不是 SDK 默认的 20）】实测底图瓦片只到 18 级：
+   * 逐级放大量化画面细节量（非背景像素占比）z18=0.136 / z19=0.070 / z20=0.042，
+   * 并且停在 z20 等 25 秒也不恢复（不是加载慢）。也就是 19、20 级是**把 18 级的
+   * 瓦片放大**：地物全糊成大片色带、只剩注记，看起来就是用户报的"花屏"。
+   * 这与点位图层无关（那一刻视口内 0 个点位），也不受 cameraIdle 重建影响。
+   * 收到 18 后最大视野约 200m 宽，看清路口和建筑轮廓足够。
+   * 如果哪天花瓣地图放出更细的瓦片，把这里改回 20 即可（只改这一个数）。
    */
   private mapOptions: mapCommon.MapOptions = {
     position: {
@@ -857,7 +893,7 @@ export struct MapPage {
       zoom: BEIJING_ZOOM
     },
     minZoom: 2,
-    maxZoom: 20,
+    maxZoom: 18,
     zoomControlsEnabled: false,
     scaleControlsEnabled: true,
     dayNightMode: mapCommon.DayNightMode.AUTO
@@ -1318,7 +1354,14 @@ export struct MapPage {
    */
   private onPendingFocusFavoriteChanged(): void {
     const raw: string = this.pendingFocusFavorite
-    if (raw === '' || raw === this.lastConsumedFavorite) {
+    if (raw === '') {
+      // 槽位清空 = 本次指令已结束，消费标记一并复位。
+      // 否则"连着两次点同一个收藏"时，第二次写进来的 JSON 与上次逐字相同，
+      // 会被标记判成"已消费"而静默丢弃——用户点第二下毫无反应。
+      this.lastConsumedFavorite = ''
+      return
+    }
+    if (raw === this.lastConsumedFavorite) {
       return
     }
     this.lastConsumedFavorite = raw
@@ -1502,6 +1545,33 @@ export struct MapPage {
       this.toastVisible = false
       this.toastTimer = -1
     }, 2600)
+  }
+
+  /**
+   * 首次使用提示：地图就绪后问一次要不要弹。
+   *
+   * 【为什么挂在就绪回调而不是 aboutToAppear】就绪之前屏幕上是加载态，
+   * 这时候压一张卡片，用户第一眼看到的是"提示盖着白屏"。地图出来之后再打招呼，
+   * 卡片浮在底图上才有"这是在讲地图怎么用"的语境。
+   *
+   * 【一显示就记"已打过招呼"，不等用户点「知道了」】实测过只认 dismiss 的版本：
+   * 卡片不遮地图、不吃手势，用户完全可以当没看见直接开始用，于是每次启动
+   * 都再弹一遍——比不提示更烦人。提示的目的是"说过一次"，不是"被确认过"。
+   * 落盘失败也只是下次再弹一次，不影响主流程。
+   */
+  maybeShowFirstUseTip(): void {
+    if (this.viaTipVisible || !onboardingTipService.shouldShowViaTip()) {
+      return
+    }
+    this.viaTipVisible = true
+    onboardingTipService.markViaTipShown().catch((err: Object): void => {
+      loge('mark via tip shown failed: ' + sv(err))
+    })
+  }
+
+  /** 关掉首次提示（"已看过"的标记在弹出时就已经写了，这里只收卡片） */
+  private dismissFirstUseTip(): void {
+    this.viaTipVisible = false
   }
 
   /** 下发一条地图指令 */
@@ -2091,7 +2161,8 @@ export struct MapPage {
   async planRouteForSelected(targetOverride?: MapMarkerData,
     keepOrigin: boolean = false, manualDetour: boolean = false,
     originRestore?: mapCommon.LatLng | null,
-    originLabelRestore: string = ''): Promise<void> {
+    originLabelRestore: string = '',
+    viaRestore?: Array<mapCommon.LatLng> | null): Promise<void> {
     // 终点取值优先级：显式传入 > 已记住的 routeTarget > 当前 selectedMarker。
     // 走「开始规划」按钮路径时，prepareRoutePlanningState 已把 selectedMarker 清成 null，
     // 必须靠 routeTarget 兜底——否则一点「开始规划」就静默 return，按钮失效。
@@ -2141,6 +2212,18 @@ export struct MapPage {
       if (originLabelRestore.length > 0) {
         this.routeOriginLabel = originLabelRestore
       }
+    }
+    // 历史重算时带回"当时用的手动途经点"。同样必须放在 prepare 之后——
+    // keepOrigin=false 会把 routeViaWaypoints 一起清空。
+    // 【为什么必须有】默认算路的目标函数里没有"避开执法点位"，能规避的那条路
+    // 对它永远是劣解，它不会主动提；这几个途经点是把可行域改掉，路线才可能走出来。
+    // 恢复它们 = 复现用户上次找到的走法，而不是每次重新长按一遍。
+    if (viaRestore !== undefined && viaRestore !== null && viaRestore.length > 0) {
+      this.routeViaWaypoints = viaRestore.slice()
+      this.engine.syncViaWaypointMarkers(this.routeViaWaypoints).catch((err: Object): void => {
+        loge('restore via waypoint markers failed: ' + sv(err))
+      })
+      this.showToast('已沿用上次 ' + this.routeViaWaypoints.length + ' 个途经点', false)
     }
     // 代际 +1：从这一刻起，此前任何还在 await 中的旧规划全部失效。
     // 下面每个 await 之后、每次状态写回之前都要用 planSeq 校验，
@@ -2381,15 +2464,39 @@ export struct MapPage {
       markPlan('bases')
       this.planStageText = '正在尝试规避绕行…'
       let outcome: AvoidPlanOutcome | null = null
+      /** 真正产成交付路线的基准：学习案例必须绑定它，不能误用 baseOrder[0] */
+      let successfulBase: RoutePlanItem | null = null
       // 绕远档（全避开但超常规里程预算）：常规档优先，各基准都没给出常规档才用它
       let farOutcome: AvoidPlanOutcome | null = null
+      let farBase: RoutePlanItem | null = null
       let triedBases: number = 0
       // 【手动途经点 + 自动规避共用同一流程】用户长按添加的途经点作为"固定途经点"
       // 传给规避算法：每次绕行重规划都带上它们（路线必经过用户指定的点），
       // 绕行布点只在剩余的 navi 名额（5 - 用户途经点数）内生成。
       // 基准方案（第 3 步）本身已按用户途经点规划，基准干净时算法直接判成功。
       const viaCount: number = viaWaypoints.length
-      for (let b = 0; b < baseOrder.length; b++) {
+      // 自动档收手的判据：剩余命中又多又散（见 RouteService.AVOID_SPREAD_HITS / _CLUSTERS）。
+      // 一旦成立，换基准方案再试也没意义——三条基准面对的是同一批簇，各跑一轮只是
+      // 把失败时间乘三；基准排序已经把"剩余点位最少"的那条排在最前面。
+      // 路线本来就干净时先用 cameraCount 挡掉，不为省时间反而多付一次全量评估。
+      // 评估是同步的折线 × 点位池比对，前面先让一帧，别和 pickAvoidBases 连成一大段。
+      await this.yieldToUi('spread-check')
+      if (planSeq !== this.routePlanSeq) {
+        return
+      }
+      const reducedBudget: boolean = !manualDetour && baseOrder.length > 0
+        && baseOrder[0].cameraCount > 0
+        && RouteService.autoBudgetReduced(baseOrder[0], poolWithAvoid)
+      const baseLimit: number = reducedBudget ? 1 : baseOrder.length
+      log.evt('avoid_budget', 'reduced=' + reducedBudget + ' bases=' + baseLimit + '/'
+        + baseOrder.length + ' hits=' + (baseOrder.length > 0 ? baseOrder[0].cameraCount : 0))
+      if (baseLimit < baseOrder.length) {
+        logi('avoid: hits spread over multiple clusters, try 1 base only')
+      }
+      // 步行通道预算：本次点击内的所有基准方案共用一份，新的规划请求会新建。
+      // 原来这是 RouteService 里的模块级变量，两个规划并发时会互相清预算。
+      const walkBudget: WalkCorridorBudget = { spentMs: 0, lastAt: 0 }
+      for (let b = 0; b < baseLimit; b++) {
         // 把"除当前基准之外的其它方案"一并传入，供末段束搜索当种子：
         // navi 返回的备选是路网上真实不同的路线，比在同一条路上换偏移角度更容易跨走廊。
         const otherBases: Array<RoutePlanItem> = []
@@ -2400,7 +2507,8 @@ export struct MapPage {
         }
         const attempt: AvoidPlanOutcome = await routeService.planCameraAvoidingRoute(
           ctx, origin, destination, baseOrder[b], poolWithAvoid, spec.value,
-          viaCount > 0 ? viaWaypoints : undefined, otherBases, manualDetour)
+          viaCount > 0 ? viaWaypoints : undefined, otherBases, manualDetour, reducedBudget,
+          walkBudget)
         if (planSeq !== this.routePlanSeq) {
           return
         }
@@ -2409,6 +2517,7 @@ export struct MapPage {
           // 绕远档不算常规档：留作兜底，继续试下一条基准，优先拿预算内的干净路线
           if (farOutcome === null) {
             farOutcome = attempt
+            farBase = baseOrder[b]
           }
           logi('avoid attempt ' + b + ' [' + spec.value + '] far detour only, try next base')
           await this.yieldToUi('next-base')
@@ -2419,6 +2528,7 @@ export struct MapPage {
         }
         if (attempt.success && attempt.route !== null) {
           outcome = attempt
+          successfulBase = baseOrder[b]
           break
         }
         // 记下本轮结果（outcome 始终是最后一次尝试）；失败簇留到循环外统一取，
@@ -2439,6 +2549,7 @@ export struct MapPage {
       if (farOutcome !== null && (outcome === null || !outcome.success
         || outcome.route === null)) {
         outcome = farOutcome
+        successfulBase = farBase
       }
       // 复杂路线只展示“手动尝试”入口；用户点击后按同样的单次预算再试一次。
       this.routeManualDetourAvailable = outcome !== null && outcome.manualDetourAvailable === true
@@ -2560,11 +2671,18 @@ export struct MapPage {
       markPlan('draw')
       this.planStageText = ''
       this.refreshRouteFavorited()
-      // 记录本次规划（成功和失败都记）：历史的真正价值是"我上次想去哪"，
-      // 而不是"哪次算成功了"——难绕的区域往往正是用户反复要去的，
-      // 只记成功会让列表在这些场景里永远是空的。成败由 summary 文案如实标注。
+      // 记录本次规划（成功和失败都记，一条一行）：历史的真正价值是"我上次想去哪、
+      // 那次成不成"，而不是"哪次算成功了"——难绕的区域往往正是用户反复要去的，
+      // 只记成功会让列表在这些场景里永远是空的。成败由 ok + summary 如实标注。
       if (this.routeItems.length > 0 && this.routeSelectedIndex < this.routeItems.length) {
-        this.recordRouteHistory(target, this.routeItems[this.routeSelectedIndex], resultText)
+        this.recordRouteHistory(target, this.routeItems[this.routeSelectedIndex], resultText, resultOk)
+      }
+      // 用户手动途经点真正促成了一次全程干净的交付：把这条已验证走法沉淀进学习库。
+      // 放在路线绘制之后执行，学习落盘失败也不影响本轮结果。
+      if (resultOk && outcome !== null && outcome.route !== null && viaCount > 0
+        && successfulBase !== null && successfulBase.cameraCount > 0) {
+        this.recordManualAvoidanceLearning(ctx, origin, destination, successfulBase,
+          outcome.route, poolWithAvoid, viaWaypoints)
       }
       // 一行给出本轮全部耗时：卡帧排查先看这行，再看 CoopYield 的 slow block 日志。
       // 必须走 evt：普通 info 日志在 release/默认诊断开关下不落 hilog，
@@ -2599,17 +2717,90 @@ export struct MapPage {
   }
 
   /**
+   * 采集一次"用户手动规避成功"案例。
+   * 原基准的命中位置一并写入，供后续形成轻量风险区；所有数据仅保存在本机。
+   */
+  private recordManualAvoidanceLearning(ctx: common.Context, origin: mapCommon.LatLng,
+    destination: mapCommon.LatLng, base: RoutePlanItem, delivered: RoutePlanItem,
+    pool: Array<CameraCandidate>, via: Array<mapCommon.LatLng>): void {
+    const clusters: Array<AvoidFailedCluster> = RouteService.collectFailedClusters(base, pool)
+    const avoided: Array<mapCommon.LatLng> = []
+    for (let i = 0; i < clusters.length; i++) {
+      avoided.push(clusters[i].center)
+    }
+    const baseRoads: Array<string> = []
+    if (base.roadSegments !== undefined) {
+      for (let i = 0; i < base.roadSegments.length; i++) {
+        const name: string = base.roadSegments[i].name.trim()
+        if (name.length > 0 && baseRoads.indexOf(name) < 0) {
+          baseRoads.push(name)
+        }
+      }
+    }
+    const roads: Array<string> = []
+    const segments: Array<LearningSegmentData> = []
+    if (delivered.roadSegments !== undefined) {
+      for (let i = 0; i < delivered.roadSegments.length; i++) {
+        const name: string = delivered.roadSegments[i].name.trim()
+        if (name.length > 0 && roads.indexOf(name) < 0) {
+          roads.push(name)
+        }
+        segments.push({
+          name: delivered.roadSegments[i].name,
+          start: delivered.roadSegments[i].start,
+          end: delivered.roadSegments[i].end
+        })
+      }
+    }
+    const input: LearningSuccessInput = {
+      source: 'manual_via',
+      baseCameraCount: base.cameraCount,
+      baseRoads: baseRoads,
+      remainingActiveCameras: delivered.remainingActiveCameras,
+      distanceMeters: delivered.distanceMeters,
+      durationSeconds: delivered.durationSeconds,
+      polyline: delivered.polyline,
+      segments: segments,
+      roads: roads,
+      via: via,
+      avoided: avoided
+    }
+    routeLearningService.recordSuccess(ctx, origin, destination, input)
+      .then((saved: boolean): void => {
+        if (saved) {
+          log.evt('route_learning_recorded', 'via=' + via.length + ', avoided=' + avoided.length
+            + ', ' + routeLearningService.statsText())
+        }
+      }).catch((err: Object): void => {
+        loge('record route learning failed: ' + sv(err))
+      })
+  }
+
+  /**
    * 记一条路线规划历史。
    *
-   * 只记"成功交付的干净路线"——失败/降级结果没有复用价值，记下来只会让列表
-   * 变成错误日志。去重键用终点坐标（5 位小数），同一终点反复规划只留最新一条。
+   * 每次规划都记一条，成功失败一样记——一条记录就是一次尝试，不按终点合并。
+   * 成败与剩余点位数如实写进 ok / summary，让用户看得出"这个终点我试过几次、第几次成的"。
    */
-  private recordRouteHistory(target: MapMarkerData, plan: RoutePlanItem, summary: string): void {
+  private recordRouteHistory(target: MapMarkerData, plan: RoutePlanItem,
+    summary: string, ok: boolean): void {
     if (plan === undefined || plan === null) {
       return
     }
+    // 手动途经点一起存：默认算路算不出那条能规避的路，这几个点是复现它的唯一线索。
+    // 下次「重新规划」原样带回，用户不用再长按一遍。
+    let viaList: Array<RouteWaypoint> | undefined = undefined
+    if (this.routeViaWaypoints.length > 0) {
+      viaList = []
+      for (let i = 0; i < this.routeViaWaypoints.length; i++) {
+        viaList.push({
+          latitude: this.routeViaWaypoints[i].latitude,
+          longitude: this.routeViaWaypoints[i].longitude
+        })
+      }
+    }
     const item: RouteHistoryItem = {
-      key: RouteHistoryService.keyOf(target.position.latitude, target.position.longitude),
+      // key 由 RouteHistoryService.record() 生成（一次规划一个），这里不传
       destName: target.title,
       destLat: target.position.latitude,
       destLng: target.position.longitude,
@@ -2620,9 +2811,11 @@ export struct MapPage {
       originLat: this.routeOriginOverride !== null ? this.routeOriginOverride.latitude : undefined,
       originLng: this.routeOriginOverride !== null ? this.routeOriginOverride.longitude : undefined,
       summary: summary,
+      ok: ok,
       distanceMeters: plan.distanceMeters,
       durationSeconds: plan.durationSeconds,
       cameraCount: plan.cameraCount,
+      viaWaypoints: viaList,
       plannedAt: Date.now()
     }
     routeHistoryService.record(item).then((): void => {
@@ -2641,7 +2834,13 @@ export struct MapPage {
    */
   private onPendingRouteReplanChanged(): void {
     const raw: string = this.pendingRouteReplan
-    if (raw === '' || raw === this.lastConsumedReplan) {
+    if (raw === '') {
+      // 同 pendingFocusFavorite：槽位清空即复位标记，否则同一目的地连续"重新规划"两次，
+      // 第二次的 JSON 与上次相同会被当成已消费
+      this.lastConsumedReplan = ''
+      return
+    }
+    if (raw === this.lastConsumedReplan) {
       return
     }
     this.lastConsumedReplan = raw
@@ -2673,7 +2872,21 @@ export struct MapPage {
         restore = { latitude: req.originLat, longitude: req.originLng }
       }
       const label: string = req.originLabel !== undefined ? req.originLabel : ''
-      this.planRouteForSelected(target, false, false, restore, label)
+      // 上次的手动途经点：默认算路算不出那条路，恢复它们才能复现当时的走法。
+      // 坐标逐点判有限值——历史是持久化数据，坏一条不该让整次重算失败。
+      let viaRestore: Array<mapCommon.LatLng> | null = null
+      if (req.viaWaypoints !== undefined && req.viaWaypoints !== null
+        && req.viaWaypoints.length > 0) {
+        const list: Array<mapCommon.LatLng> = []
+        for (let i = 0; i < req.viaWaypoints.length; i++) {
+          const w: RouteWaypoint = req.viaWaypoints[i]
+          if (Number.isFinite(w.latitude) && Number.isFinite(w.longitude)) {
+            list.push({ latitude: w.latitude, longitude: w.longitude })
+          }
+        }
+        viaRestore = list.length > 0 ? list : null
+      }
+      this.planRouteForSelected(target, false, false, restore, label, viaRestore)
         .catch((err: Object): void => {
           loge('replan from history failed: ' + sv(err))
         })
@@ -2691,7 +2904,13 @@ export struct MapPage {
    */
   private async onPendingRouteNavChanged(): Promise<void> {
     const raw: string = this.pendingRouteNav
-    if (raw === '' || raw === this.lastConsumedNav) {
+    if (raw === '') {
+      // 同 pendingFocusFavorite：槽位清空即复位标记，
+      // 否则对同一条收藏路线连点两次"直接导航"，第二次会被判成已消费
+      this.lastConsumedNav = ''
+      return
+    }
+    if (raw === this.lastConsumedNav) {
       return
     }
     this.lastConsumedNav = raw
@@ -3091,8 +3310,10 @@ export struct MapPage {
         },
         onPetalNavi: (): void => {
           // 与应用内导航面板底部同一行为：带起终点交给花瓣地图，
-          // 同时停掉应用内跟踪，避免两边同时报"还在导航"
-          this.stopNav(false)
+          // 同时停掉应用内跟踪，避免两边同时报"还在导航"。
+          // 必须传 true：进导航时 routePanelVisible 已被收起，只停跟踪不还原的话，
+          // 用户从花瓣地图返回后既不在导航态、也没有路线面板，只能重新规划。
+          this.stopNav(true)
           this.navigateToByRoute()
         }
       })
@@ -3120,6 +3341,36 @@ export struct MapPage {
         .height('100%')
         .hitTestBehavior(HitTestMode.Transparent)
         .zIndex(Z_TOAST)
+      }
+
+      // 首次使用提示卡：讲清"规划失败可以自己加途经点，走通的路线下次会被参考"。
+      //
+      // 【层级夹在中间】压过路线面板与底部色标卡（否则一开局就被挡住），
+      // 但低于 Toast——它是操作建议，不是即时反馈，不该抢 Toast 的位置。
+      // 【底部让位 LEGEND_BAR_RESERVED】与标记信息卡同一口径：卡片屁股停在
+      // 色标卡上沿之上，不压在色标和"我的位置"圆钮上。
+      //
+      // 【不用"铺满整页 + Transparent"的常规浮层写法】那样写点击会穿透：
+      // 外层 Transparent 会让兄弟节点（地图）一起进入命中测试，实测点卡片正文
+      // 会同时选中底下的地点、弹出「地图地点」卡。也不用 align——align 调的是
+      // 容器内的内容对齐，不改变元素自身位置（实测卡片直接掉到屏幕顶部）。
+      // 改成 position 锚底：元素只有卡片自身高度，命中区域就只有这张卡片，
+      // 卡片之外的地图照常能拖能点。
+      // 【路线面板打开时让位】两者都贴在屏幕底部，面板一开就压住它的
+      // "开始规划"按钮。提示本身是"还没开始用路线功能"时才需要看的话，
+      // 用户已经开了面板就说明用上了，让开即可（"已看过"在弹出时就写进
+      // Preferences，重启不会再回来）。
+      if (this.viaTipVisible && !this.routePanelVisible) {
+        Column() {
+          FirstUseTip({
+            onDismiss: (): void => {
+              this.dismissFirstUseTip()
+            }
+          })
+        }
+        .padding({ left: SPACE_PAGE_PADDING, right: SPACE_PAGE_PADDING })
+        .position({ left: 0, right: 0, bottom: LEGEND_BAR_RESERVED })
+        .zIndex(Z_TOAST - 1)
       }
 
       // 今日尾号限行不再单独挂一层：它归到 MapOverlay 的左上角第一行，
@@ -3408,8 +3659,9 @@ export struct MapPage {
           })
         },
         onPetalNavi: (): void => {
-          // 拉起花瓣地图 = 离开本应用：先停掉应用内导航，避免回来时两边都在跟踪
-          this.stopNav(false)
+          // 拉起花瓣地图 = 离开本应用：先停掉应用内导航，避免回来时两边都在跟踪。
+          // 传 true 把路线面板还原出来，否则回来就是一张没有路线信息的空地图。
+          this.stopNav(true)
           this.navigateToByRoute()
         },
         onClose: (): void => {

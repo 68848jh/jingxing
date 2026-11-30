@@ -20,6 +20,7 @@ import {
   COLOR_ACCENT,
   COLOR_BUTTON_BACKGROUND,
   COLOR_CARD_BACKGROUND,
+  COLOR_STATUS_WARNING,
   COLOR_TEXT_MUTED,
   COLOR_TEXT_PRIMARY,
   COLOR_TEXT_SECONDARY,
@@ -118,7 +119,10 @@ export struct RouteHistoryView {
       destCoord: item.destCoord,
       originLabel: item.originLabel,
       originLat: item.originLat,
-      originLng: item.originLng
+      originLng: item.originLng,
+      // 上次用过的手动途经点原样带回去：默认算路算不出那条路，
+      // 这几个点就是复现它的唯一办法。
+      viaWaypoints: item.viaWaypoints
     }
     AppStorage.setOrCreate(PENDING_ROUTE_REPLAN, JSON.stringify(req))
     AppStorage.setOrCreate('selectedTab', 0)
@@ -128,6 +132,24 @@ export struct RouteHistoryView {
     await routeHistoryService.clear()
     this.items = []
     this.showToast('已清空规划历史')
+  }
+
+  /** 卡片 key：一条记录 = 一次规划，key 由服务生成，缺了用时间戳兜底 */
+  private cardKey(item: RouteHistoryItem): string {
+    const k: string = item.key !== undefined ? item.key : ''
+    return 'rh-' + k + '-' + item.plannedAt
+  }
+
+  /** 卡片第二行：成与不成读的东西不一样，不能都写"途经 N 处" */
+  private metaText(item: RouteHistoryItem): string {
+    const dist: string = formatDurationS(item.durationSeconds) + ' · '
+      + formatDistanceM(item.distanceMeters)
+    const tail: string = item.cameraCount > 0
+      ? (item.ok ? ' · 途经 ' + item.cameraCount + ' 处' : ' · 未避开 ' + item.cameraCount + ' 处')
+      : ''
+    const via: string = (item.viaWaypoints !== undefined && item.viaWaypoints.length > 0)
+      ? ' · 含 ' + item.viaWaypoints.length + ' 个途经点' : ''
+    return dist + tail + via
   }
 
   /** 单条历史卡片 */
@@ -144,9 +166,7 @@ export struct RouteHistoryView {
             .textOverflow({ overflow: TextOverflow.Ellipsis })
             .width('100%')
 
-          Text(formatDurationS(item.durationSeconds) + ' · '
-            + formatDistanceM(item.distanceMeters)
-            + (item.cameraCount > 0 ? ' · 途经 ' + item.cameraCount + ' 处' : ''))
+          Text(this.metaText(item))
             .fontSize(TEXT_CAPTION_SMALL)
             .fontColor(COLOR_TEXT_SECONDARY)
             .margin({ top: 3 })
@@ -163,10 +183,11 @@ export struct RouteHistoryView {
       .width('100%')
       .alignItems(VerticalAlign.Top)
 
+      // 成败靠颜色分辨：失败那行摘要走警示色，扫列表时不用逐字读
       if (item.summary.length > 0) {
         Text(item.summary)
           .fontSize(TEXT_CAPTION_SMALL - 1)
-          .fontColor(COLOR_TEXT_MUTED)
+          .fontColor(item.ok ? COLOR_TEXT_MUTED : COLOR_STATUS_WARNING)
           .maxLines(2)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
           .margin({ top: 6 })
@@ -179,7 +200,9 @@ export struct RouteHistoryView {
       // （只有那里才有折线本体，才能存成可"直接导航"的快照），
       // 历史卡片只需要"回看 + 重新规划"这一件事，不需要解释自己为什么没有收藏。
       Row() {
-        Text('重新规划')
+        // 失败那条是"再试一次"：同一起终点、同一批途经点原样重算，
+        // 换个时段点位数据可能已经变了，值得再算一遍。
+        Text(item.ok ? '重新规划' : '再试一次')
           .fontSize(TEXT_CAPTION_SMALL - 1)
           .fontColor(COLOR_ACCENT)
           .padding({ left: 14, right: 14, top: 6, bottom: 6 })
@@ -242,7 +265,7 @@ export struct RouteHistoryView {
               ListItem() {
                 this.HistoryCard(item)
               }
-            }, (item: RouteHistoryItem): string => 'rh-' + item.key + '-' + item.plannedAt)
+            }, (item: RouteHistoryItem): string => this.cardKey(item))
           }
           .width('100%')
           .layoutWeight(1)

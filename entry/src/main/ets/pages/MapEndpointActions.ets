@@ -229,7 +229,7 @@ function clearEndpointEditor(host: EndpointActionHost): void {
  * 用户会以为"长按功能是坏的"。
  *
  * 添加成功后：等待确认态只更新列表（"开始规划"按下才生效）；
- * 已有结果则立即按 keepOrigin=true 重算（途经点参与 navi 规划）。
+ * 已有结果则标记过期，由底部「重新规划」统一触发（不自动重算）。
  */
 export function addRouteViaWaypoint(host: EndpointActionHost, point: GeoPoint): void {
   if (host.routeViaWaypoints.length >= AVOID_WAYPOINT_LIMIT) {

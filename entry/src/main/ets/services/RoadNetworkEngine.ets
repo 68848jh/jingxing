@@ -22,7 +22,9 @@
  *   - 边：折线相邻两点连一条有向边（只有正向，因为路线本身是有向的——单行线、
  *     掉头限制都已经体现在 navi 返回的折线里了）。
  *   - 每段边的 roadName 来自 RouteSegment：用于日志诊断"这条路叫什么"，
- *     也用于将来按路名做转向限制（当前 navi 不提供，不臆造）。
+ *     也参与顶点合并判定——路名不同且走向近似平行（夹角 <NODE_PARALLEL_DEG°）
+ *     才拒绝合并，用来区分"平行主辅路/高架与地面"和"真实平面交叉"。
+ *     转向限制 navi 不提供，不臆造。
  *
  * 【为什么顶点合并用网格哈希而不是两两比较】
  * 折线点数可达数万，两两比较是 O(n²)，城区大数据集直接卡死。
@@ -43,6 +45,27 @@ const DEG_TO_RAD: number = Math.PI / 180
  * 12 米大约是"一个路口的坐标抖动范围"，也远小于城区最短路段（通常 >30 米）。
  */
 const NODE_MERGE_M: number = 12
+
+/**
+ * 路名冲突的方向阈值（度）：两段走向夹角小于该值才算"同一条走廊"。
+ *
+ * 纯按路名判冲突会把十字路口拆断——东西向叫「建国路」、南北向叫「朝阳北路」，
+ * 两者在路口相距不到 12 米，路名不同就不合并，图上于是有两个孤立顶点，
+ * 搜索无法在路口换向，只能绕远或直接判不可达。
+ *
+ * 25° 的取法：主辅路、高架与地面、上下行分离的匝道，实测夹角都在 10° 以内；
+ * 真实平面路口的夹角多在 60°~90°，中间留出 25°~60° 的缓冲带避免误伤斜交路口。
+ * 判定用 |cos| 而不是 cos，所以同向与反向都算平行（上下行就是反向）。
+ */
+const NODE_PARALLEL_DEG: number = 25
+const NODE_PARALLEL_COS: number = Math.cos(NODE_PARALLEL_DEG * DEG_TO_RAD)
+
+/** 顶点上接过的某条路：路名 + 该路段在顶点处的走向单位向量（东、北） */
+interface NodeTrack {
+  name: string
+  dirE: number
+  dirN: number
+}
 
 /** 路网中的一个顶点（路口或路段内的加密点） */
 export interface RoadNode {
@@ -103,10 +126,43 @@ export interface GraphPath {
  * 折线当成当前路网，起点周围可能根本没有边，搜索直接空跑。
  */
 export class RoadNetworkEngine {
+  /** 冲突码：可合并（路名相同，或路名不同但走向不平行） */
+  private static readonly CONFLICT_NONE: number = 0
+  /** 冲突码：拒绝合并（路名不同且走向近似平行，属平行路/立交） */
+  private static readonly CONFLICT_PARALLEL: number = 1
+  /** 冲突码：路名不同但走向近似垂直，按平面路口放行合并 */
+  private static readonly CONFLICT_CROSS: number = 2
+
   private readonly nodes: Array<RoadNode> = []
   private readonly edges: Array<RoadEdge> = []
   /** 顶点合并网格：key = 格号串，value = 该格内的顶点编号 */
   private readonly nodeGrid: Map<string, Array<number>> = new Map<string, Array<number>>()
+  /**
+   * 每个顶点上出现过的路段（路名 + 走向，增量维护）。
+   *
+   * 【为什么要有】判断"能不能合并"要问"这个顶点是否属于别的路"，旧实现为此
+   * 遍历整张边表（O(E)）。而顶点判定是逐折线点做的，一次并入 = 点数 × 边数，
+   * 累计折线越多越慢——实测单次并入 175ms 涨到 981ms，一轮规划 14 次合计 10.3s，
+   * 占总时长 41%。改成每顶点一个小列表后，判定只与"这个路口接了几条路"有关。
+   * 边只增不删，所以列表单调增长，不需要失效重建。
+   *
+   * 【为什么要记走向】判定口径是"存在一条路名不同且走向近似平行的路"，
+   * 而不是"包含待并入路名"——路口上同时挂着两条路名时，纯路名口径算冲突，
+   * 十字路口就此被拆断。走向只用来区分"平行/立交（不能合并）"与
+   * "平面交叉（必须合并）"，不参与距离判定。
+   * 每个顶点的条目通常 1~4 条，线性扫比 Set 迭代更省也更直白。
+   */
+  private readonly nodeTracks: Array<Array<NodeTrack>> = []
+  /**
+   * 诊断计数：因"路名不同且走向近似平行"被拒绝合并的次数（平行路/立交被正确隔离）。
+   * 只用于日志，不参与任何判定。
+   */
+  private mergeRejectedParallel: number = 0
+  /**
+   * 诊断计数：路名不同但走向近似垂直、按平面路口放行合并的次数。
+   * 这个数从 0 变成正数，就是"十字路口被打通、能换向"的直接证据。
+   */
+  private mergeCrossAllowed: number = 0
   /** 网格原点与格宽（度） */
   private readonly originLat: number
   private readonly originLon: number
@@ -189,6 +245,17 @@ export class RoadNetworkEngine {
     return this.edges.length
   }
 
+  /**
+   * 合并判定的诊断摘要：`merge cross=12,rejParallel=38`。
+   *
+   * cross 是"路名不同、走向近似垂直、按平面路口放行"的次数——大于 0 才说明
+   * 路口换向这条路真的通了；rejParallel 是平行路/立交被正确隔离的次数。
+   * 两个数都为 0 通常意味着这一轮的 navi 折线没带路名（无法判定）。
+   */
+  mergeStat(): string {
+    return 'merge cross=' + this.mergeCrossAllowed + ',rejParallel=' + this.mergeRejectedParallel
+  }
+
   /** 取顶点（调用方保证 id 合法） */
   node(id: number): RoadNode {
     return this.nodes[id]
@@ -233,11 +300,19 @@ export class RoadNetworkEngine {
     }
     // 首点允许合并正常路口；图只生成搜索建议，平行路/立交是否可行驶由最终 navi 复核。
     // 首点强制路名会把同一路口拆成多个节点，导致原有候选路径消失。
-    let prevNodeId: number = this.vertexFor(poly[0], '')
+    // 首点无路名也无走向：路口冲突判定不看它，走向传 0 表示"未知"。
+    let prevNodeId: number = this.vertexFor(poly[0], '', 0, 0)
+    const kLat: number = DEG_TO_RAD * EARTH_RADIUS_M
     for (let i = 0; i + 1 < poly.length; i++) {
       const name: string = RoadNetworkEngine.roadNameAt(poly[i], poly[i + 1], line.segments)
-      const cur: number = this.vertexFor(poly[i + 1], name)
-      const lenM: number = RoadNetworkEngine.planeDistM(poly[i], poly[i + 1])
+      // 走向单位向量（东、北）与边长同源算一次：cos 用起点纬度，与 planeDistM 一致
+      const kLon: number = Math.cos(poly[i].latitude * DEG_TO_RAD) * DEG_TO_RAD * EARTH_RADIUS_M
+      const rawE: number = (poly[i + 1].longitude - poly[i].longitude) * kLon
+      const rawN: number = (poly[i + 1].latitude - poly[i].latitude) * kLat
+      const lenM: number = Math.sqrt(rawE * rawE + rawN * rawN)
+      const dirE: number = lenM > 0 ? rawE / lenM : 0
+      const dirN: number = lenM > 0 ? rawN / lenM : 0
+      const cur: number = this.vertexFor(poly[i + 1], name, dirE, dirN)
       // 自环（合并到同一顶点）丢弃：零长度边会让最短路算法出现无意义的循环
       if (cur !== prevNodeId && lenM > 0.5) {
         const edgeId: number = this.edges.length
@@ -246,6 +321,11 @@ export class RoadNetworkEngine {
           roadName: name, sourceRouteIndex: routeIdx
         })
         this.nodes[prevNodeId].outEdges.push(edgeId)
+        // 边两端的顶点都记下这条边的路名与走向，供 vertexFor 的合并判定使用
+        if (name !== '') {
+          RoadNetworkEngine.addNodeTrack(this.nodeTracks[prevNodeId], name, dirE, dirN)
+          RoadNetworkEngine.addNodeTrack(this.nodeTracks[cur], name, dirE, dirN)
+        }
       }
       prevNodeId = cur
     }
@@ -257,11 +337,14 @@ export class RoadNetworkEngine {
    * 【合并约束】纯按距离合并无法区分平行路、立交与真实路口：
    * 两条平行路的折线点相距 <12 米时被并成同一顶点，A 路的入边与 B 路的
    * 出边共享顶点——图搜索就得到一条现实中不存在的"换道连接"。
-   * 因此附加路名约束：双方都带路名且路名不同的点不合并
-   * （真实路口两侧路段通常同名或至少一方缺路名；平行路/立交路名不同）。
+   * 因此附加双重约束：路名不同 **且** 走向近似平行（夹角 <25°）才不合并。
+   * 走向近似垂直说明是真实平面交叉，必须合并，否则路口无法换向。
    * 路名缺失（空串）时不阻断合并，保持原有兼容性。
+   *
+   * @param dirE 本段走向单位向量的东分量（0 表示走向未知，退回纯路名判定）
+   * @param dirN 本段走向单位向量的北分量
    */
-  private vertexFor(p: mapCommon.LatLng, roadName: string): number {
+  private vertexFor(p: mapCommon.LatLng, roadName: string, dirE: number, dirN: number): number {
     const col: number = Math.floor((p.longitude - this.originLon) / this.cellDeg)
     const row: number = Math.floor((p.latitude - this.originLat) / this.cellDeg)
     const merge2: number = NODE_MERGE_M * NODE_MERGE_M
@@ -278,9 +361,17 @@ export class RoadNetworkEngine {
           if (RoadNetworkEngine.planeDist2M(exist.position, p) > merge2) {
             continue
           }
-          if (roadName !== '' && this.nodeNameConflict(exist.id, roadName)) {
-            // 平行路/立交：距离够近但不是同一条路，不合并
-            continue
+          if (roadName !== '') {
+            const code: number = this.nodeConflictCode(exist.id, roadName, dirE, dirN)
+            if (code === RoadNetworkEngine.CONFLICT_PARALLEL) {
+              // 平行路/立交：距离够近但不是同一条走廊，不合并
+              this.mergeRejectedParallel += 1
+              continue
+            }
+            if (code === RoadNetworkEngine.CONFLICT_CROSS) {
+              // 路名不同但走向近似垂直：真实平面路口，放行合并（诊断计数）
+              this.mergeCrossAllowed += 1
+            }
           }
           return exist.id
         }
@@ -288,6 +379,7 @@ export class RoadNetworkEngine {
     }
     const id: number = this.nodes.length
     this.nodes.push({ id: id, position: { latitude: p.latitude, longitude: p.longitude }, outEdges: [] })
+    this.nodeTracks.push([])
     const key: string = col + ',' + row
     const bucket: Array<number> | undefined = this.nodeGrid.get(key)
     if (bucket === undefined) {
@@ -299,21 +391,66 @@ export class RoadNetworkEngine {
   }
 
   /**
-   * 已有顶点的全部入边/出边路名与 roadName 冲突（双方都非空且不同）时返回 true。
-   * 任何一边缺路名都按不冲突处理：navi 的分段路名覆盖不全，
-   * 拿不全的信息去拆点只会把真实路口拆断。
+   * 顶点合并冲突判定，返回三态码（一次遍历出结论，不重复扫路段表）。
+   *
+   * 判定分三层，越靠前越保守：
+   *   1. 路名相同 → 同一条路，不冲突；
+   *   2. 走向未知（dirE/dirN 为 0，或已存条目走向为 0）→ 退回旧的纯路名口径，
+   *      拿不准的时候宁可拆点，也不要把平行路打通成假连接；
+   *   3. 走向已知 → 比 |cos|：大于 cos25° 即夹角 <25°（含反向），算平行、拒绝合并；
+   *      否则是平面交叉，允许合并换向。
+   *
+   * 任何一边缺路名都不进这里（调用方已判 roadName 非空），保持原有兼容性。
+   *
+   * 【为什么不再遍历边表】顶点判定在每条折线的每个点上都要做一次，
+   * 扫全表就是 O(点数 × 边数)。这里读的是 addLine 增量维护的顶点路段表，
+   * 代价只与"这个路口接了几条路"有关。
    */
-  private nodeNameConflict(nodeId: number, roadName: string): boolean {
-    for (let i = 0; i < this.edges.length; i++) {
-      const e: RoadEdge = this.edges[i]
-      if (e.from !== nodeId && e.to !== nodeId) {
+  private nodeConflictCode(nodeId: number, roadName: string, dirE: number, dirN: number): number {
+    const tracks: Array<NodeTrack> | undefined = this.nodeTracks[nodeId]
+    if (tracks === undefined) {
+      return RoadNetworkEngine.CONFLICT_NONE
+    }
+    const dirKnown: boolean = dirE !== 0 || dirN !== 0
+    // 有没有"路名不同但走向不平行"的路：有就说明这是平面交叉，可合并换向
+    let sawCross: boolean = false
+    for (let i = 0; i < tracks.length; i++) {
+      const t: NodeTrack = tracks[i]
+      if (t.name === roadName) {
         continue
       }
-      if (e.roadName !== '' && e.roadName !== roadName) {
-        return true
+      if (!dirKnown || (t.dirE === 0 && t.dirN === 0)) {
+        return RoadNetworkEngine.CONFLICT_PARALLEL
+      }
+      // |cos| 让同向与反向都算平行：上下行分离、主辅路正是反向或小角度
+      const dot: number = Math.abs(t.dirE * dirE + t.dirN * dirN)
+      if (dot > NODE_PARALLEL_COS) {
+        return RoadNetworkEngine.CONFLICT_PARALLEL
+      }
+      sawCross = true
+    }
+    return sawCross ? RoadNetworkEngine.CONFLICT_CROSS : RoadNetworkEngine.CONFLICT_NONE
+  }
+
+  /**
+   * 顶点路段表去重追加。
+   *
+   * 同路名且走向几乎相同（夹角 <3°）的条目不重复记：一条弯曲的路会在这个
+   * 顶点上留下入边、出边两条记录，走向差几个度，留着只会让冲突判定多扫几轮。
+   * 同路名但走向差得远（路在这里拐了 90°）则两条都留——两条都要参与判定。
+   */
+  private static addNodeTrack(tracks: Array<NodeTrack>, name: string,
+    dirE: number, dirN: number): void {
+    for (let i = 0; i < tracks.length; i++) {
+      if (tracks[i].name !== name) {
+        continue
+      }
+      const dot: number = Math.abs(tracks[i].dirE * dirE + tracks[i].dirN * dirN)
+      if (dot > 0.999) {
+        return
       }
     }
-    return false
+    tracks.push({ name: name, dirE: dirE, dirN: dirN })
   }
 
   /**
@@ -437,6 +574,45 @@ export class RoadNetworkEngine {
       }
     }
     return bestId
+  }
+
+  /**
+   * 点到线段的最近投影点（经纬度）。
+   *
+   * 【为什么单独出一个函数】edgeOffsetM 只给垂距，不给"最近点在哪"。
+   * 图搜索判"车相对镜头的方位"时必须用投影点而不是边中点：
+   * 一条 200 米的边穿过单向摄像头时，中点可能在镜头前方 90 米（判正对，误封）
+   * 或身后 90 米（判背对，漏封）。投影点与 edgeOffsetM 用同一套平面投影，
+   * 保证"距离"和"方向"同源。
+   */
+  static edgeNearestPoint(p: mapCommon.LatLng, from: mapCommon.LatLng,
+    to: mapCommon.LatLng): mapCommon.LatLng {
+    const cosLat: number = Math.cos(p.latitude * DEG_TO_RAD)
+    const kLat: number = DEG_TO_RAD * EARTH_RADIUS_M
+    const kLon: number = cosLat * DEG_TO_RAD * EARTH_RADIUS_M
+    const ax: number = (from.longitude - p.longitude) * kLon
+    const ay: number = (from.latitude - p.latitude) * kLat
+    const bx: number = (to.longitude - p.longitude) * kLon
+    const by: number = (to.latitude - p.latitude) * kLat
+    const dx: number = bx - ax
+    const dy: number = by - ay
+    const len2: number = dx * dx + dy * dy
+    if (len2 <= 0) {
+      return { latitude: from.latitude, longitude: from.longitude }
+    }
+    let t: number = -(ax * dx + ay * dy) / len2
+    if (t < 0) {
+      t = 0
+    } else if (t > 1) {
+      t = 1
+    }
+    const cx: number = ax + t * dx
+    const cy: number = ay + t * dy
+    // cx/cy 是相对 p 的东/北米数，换算回经纬度
+    return {
+      latitude: p.latitude + cy / kLat,
+      longitude: p.longitude + cx / kLon
+    }
   }
 
   /** 点到某条边的横向距离（米）：把边当线段做投影 */

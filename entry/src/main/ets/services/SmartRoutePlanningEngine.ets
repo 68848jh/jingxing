@@ -47,6 +47,7 @@ import {
   RouteEvaluationEngine
 } from './RouteEvaluationEngine'
 import { RouteModeSpec } from './RoutePlanModeService'
+import { LearningProfile } from './RouteLearningService'
 import {
   CameraCandidate,
   RoutePlanItem,
@@ -95,12 +96,14 @@ export interface GraphCandidate {
 /**
  * 智能路线规划引擎。
  *
- * 生命周期：每次规划新建一次（图来自本轮 navi 返回的折线，跨行程不可复用）。
+ * 生命周期：每次规划新建一次（图来自本轮 navi 折线 + 相似 OD 的历史成功学习路线，
+ * 跨行程不缓存图本体，只复用学习服务显式保存的成功案例）。
  */
 export class SmartRoutePlanningEngine {
   private readonly index: CameraSpatialEngine
   private readonly evaluator: RouteEvaluationEngine
   private readonly spec: RouteModeSpec
+  private readonly learning: LearningProfile | undefined
   private readonly origin: mapCommon.LatLng
   private readonly destination: mapCommon.LatLng
   /** 图：初始由基准 + 备选折线构建，navi 补路后会重建 */
@@ -112,14 +115,15 @@ export class SmartRoutePlanningEngine {
 
   constructor(index: CameraSpatialEngine, spec: RouteModeSpec,
     origin: mapCommon.LatLng, destination: mapCommon.LatLng,
-    baseRoutes: Array<RoutePlanItem>) {
+    baseRoutes: Array<RoutePlanItem>, learning?: LearningProfile) {
     this.index = index
     this.evaluator = new RouteEvaluationEngine(index)
     this.spec = spec
+    this.learning = learning
     this.origin = origin
     this.destination = destination
 
-    // 建图源：本轮 navi 返回的全部路线（基准 + 备选）
+    // 建图源：本轮 navi 路线 + 调用方显式传入的历史成功学习路线
     for (let i = 0; i < baseRoutes.length; i++) {
       this.sources.push(SmartRoutePlanningEngine.toSourceLine(baseRoutes[i]))
     }
@@ -127,6 +131,8 @@ export class SmartRoutePlanningEngine {
     this.graph = new RoadNetworkEngine(this.sources)
     this.stageMs.push('graph=' + this.graph.nodeCount() + 'n/'
       + this.graph.edgeCount() + 'e/' + (Date.now() - t0) + 'ms')
+    // 合并判定计数：cross > 0 说明路名不同的路口被按平面交叉打通了（可换向）
+    logi('graph ' + this.graph.mergeStat())
   }
 
   /** 本轮路网规模：供上层决定自动执行还是让用户手动尝试 */
@@ -197,7 +203,9 @@ export class SmartRoutePlanningEngine {
       // 3000 次展开足够覆盖任何两点间的搜索。
       maxExpand: 3000,
       // 定向禁行：只禁调用方点名的点位（见 RouteSearchOptions.bannedCameraIds）
-      bannedCameraIds: bannedIds
+      bannedCameraIds: bannedIds,
+      // 用户历史成功经验：只调整搜索代价，不改变命中判定与最终验收
+      learning: this.learning
     })
     const kResult: RouteSearchResult = await engine.searchKShortest(fromNode, toNode, k)
     const paths: Array<GraphPathEx> = kResult.paths

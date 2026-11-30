@@ -34,6 +34,8 @@ export interface MapPageBindingHost extends MarkerSelectionState {
   closeRouteMode(): void
   /** 刷新 lastKnownPosition：原生定位按钮点击后由引擎回调，需要页面拿一次当前位置 */
   refreshLastKnownPosition(): Promise<void>
+  /** 首次使用提示：地图就绪后问一次要不要弹（看过就不再弹） */
+  maybeShowFirstUseTip(): void
 }
 
 export function bindEngineCallbacks(page: MapPageBindingHost): void {
@@ -51,6 +53,9 @@ export function bindEngineCallbacks(page: MapPageBindingHost): void {
       page.autoLocate(true).catch((err: Object): void => {
         log.e('autoLocate threw: ' + String(err))
       })
+      // 首次使用提示：讲清"规划失败还能自己加途经点，成功走法下次会被参考"。
+      // 放在就绪之后，卡片浮在底图上而不是压在加载态上。
+      page.maybeShowFirstUseTip()
     }
   }
 
