@@ -117,9 +117,6 @@ const PRECISE_GROUP_PERMISSIONS: Permissions[] = [
   'ohos.permission.LOCATION'
 ]
 
-/** 加速度计：地图蓝点方向指针（TRACK_ROTATE）需要 */
-const SENSOR_PERMISSIONS: Permissions[] = ['ohos.permission.ACCELEROMETER']
-
 export class LocationService {
   /**
    * 静默检查定位权限等级（不弹任何弹窗）。
@@ -148,39 +145,6 @@ export class LocationService {
   /** 是否已获得任一定位权限（模糊或精确）。 */
   static async hasLocationPermission(context: common.Context): Promise<boolean> {
     return (await LocationService.getPermLevel(context)) !== LocationPermLevel.NONE
-  }
-
-  /**
-   * 申请加速度计权限（只用于地图蓝点的方向指针）。
-   *
-   * 【为什么要单独申请】Map Kit 的 TRACK_ROTATE 显示类型要求
-   * ohos.permission.ACCELEROMETER，SDK 不会替应用申请（mapservice 进程
-   * 没有应用上下文），必须由宿主在合适的时机发起。
-   *
-   * 【什么时候调】只在用户主动触发"规划路线"时调一次——审核 7.20 红线是
-   * 启动阶段只允许静默检查，申请必须发生在用户明确使用某个功能的过程中。
-   * 已授予时直接返回 true，不弹框。
-   *
-   * 拒绝也不影响主流程：蓝点退化成"只跟位置不跟方向"。
-   */
-  static async ensureSensorPermission(context: common.Context): Promise<boolean> {
-    try {
-      const atManager = abilityAccessCtrl.createAtManager()
-      const appContext: common.Context = context.getApplicationContext()
-      const tokenId: number = appContext.applicationInfo.accessTokenId
-      const granted = await atManager.checkAccessToken(tokenId, SENSOR_PERMISSIONS[0])
-      if (granted === abilityAccessCtrl.GrantStatus.PERMISSION_GRANTED) {
-        logi('accelerometer permission already granted')
-        return true
-      }
-      const result = await atManager.requestPermissionsFromUser(context, SENSOR_PERMISSIONS)
-      const ok: boolean = result.authResults.length > 0 && result.authResults[0] === 0
-      logi('accelerometer permission ' + (ok ? 'granted' : 'denied'))
-      return ok
-    } catch (err) {
-      loge('ensureSensorPermission failed: ' + sv(err))
-      return false
-    }
   }
 
   /**

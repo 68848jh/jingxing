@@ -51,11 +51,14 @@ import {
   COLOR_STATUS_SUCCESS,
   COLOR_STATUS_WARNING,
   COLOR_TEXT_MUTED,
+  COLOR_TEXT_ON_COLOR,
   COLOR_TEXT_PRIMARY,
   COLOR_TEXT_SECONDARY,
   SIZE_AVATAR,
   SIZE_BUTTON_RADIUS,
   SIZE_CARD_RADIUS,
+  SIZE_ICON,
+  SIZE_ICON_TOUCH,
   SPACE_CARD_PADDING,
   SPACE_PAGE_PADDING,
   SPACE_SECTION,
@@ -573,7 +576,8 @@ export struct MinePage {
     Text(label)
       .fontSize(TEXT_BUTTON)
       .fontColor(color)
-      .height(36)
+      // 可点按钮热区不得小于 40vp
+      .height(SIZE_ICON_TOUCH)
       .padding({ left: 14, right: 14 })
       .textAlign(TextAlign.Center)
       .backgroundColor(COLOR_BUTTON_BACKGROUND)
@@ -653,10 +657,10 @@ export struct MinePage {
                 .layoutWeight(1)
 
               Text('✕')
-                .fontSize(TEXT_NAV)
+                .fontSize(SIZE_ICON)
                 .fontColor(COLOR_TEXT_MUTED)
-                .width(28)
-                .height(28)
+                .width(SIZE_ICON_TOUCH)
+                .height(SIZE_ICON_TOUCH)
                 .textAlign(TextAlign.Center)
                 .onClick(() => {
                   this.clearLoginTip()
@@ -695,14 +699,39 @@ export struct MinePage {
 
             // 协议勾选：必须勾了才能完成授权，未勾直接点按钮会收到 1005300001
             Row() {
-              Checkbox()
-                .width(20)
-                .height(20)
-                .select(this.agreementAccepted)
-                .selectedColor(COLOR_ACCENT)
-                .onChange((value: boolean) => {
-                  this.toggleAgreement(value)
+              // 【为什么自绘而不用 Checkbox】系统 Checkbox 的可点区域就是它自己的
+              // 24vp 方框，外面包一层 40vp 容器改不了无障碍树里的 clickable 边界，
+              // 上架检测仍按 24vp 判"点击热区不足"。这里自己画 24vp 圆框，
+              // 热区交给外层 40vp 容器，视觉与原来的 Checkbox 一致。
+              Row() {
+                Row() {
+                  if (this.agreementAccepted) {
+                    Text('✓')
+                      .fontSize(TEXT_CAPTION)
+                      .fontColor(COLOR_TEXT_ON_COLOR)
+                      .fontWeight(FontWeight.Bold)
+                  }
+                }
+                .width(SIZE_ICON)
+                .height(SIZE_ICON)
+                .borderRadius(SIZE_ICON / 2)
+                .border({
+                  width: 1.5,
+                  color: this.agreementAccepted ? COLOR_ACCENT : COLOR_DIVIDER
                 })
+                .backgroundColor(this.agreementAccepted ? COLOR_ACCENT : Color.Transparent)
+                .justifyContent(FlexAlign.Center)
+                .alignItems(VerticalAlign.Center)
+                // 纯展示：点击由外层 40vp 容器接
+                .hitTestBehavior(HitTestMode.None)
+              }
+              .width(SIZE_ICON_TOUCH)
+              .height(SIZE_ICON_TOUCH)
+              .justifyContent(FlexAlign.Center)
+              .alignItems(VerticalAlign.Center)
+              .onClick(() => {
+                this.toggleAgreement(!this.agreementAccepted)
+              })
 
               // 协议文案拆成 Span：两个书名号是可点链接，各自跳转对应协议页；
               // 其余文字点击等价于勾选/取消，避免"点链接变成打勾"的误导。
@@ -728,7 +757,10 @@ export struct MinePage {
               }
                 .fontSize(TEXT_CAPTION_SMALL)
                 .fontColor(COLOR_TEXT_SECONDARY)
-                .margin({ left: 8 })
+                .margin({ left: 4 })
+                // 文案块高度按热区下限给：书名号链接是行内片段，
+                // 块高不足 40 会被判成"可点控件偏小"
+                .height(SIZE_ICON_TOUCH)
                 .layoutWeight(1)
             }
             .width('100%')

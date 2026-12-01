@@ -42,42 +42,43 @@ struct Index {
    * 例如收藏页点击"定位/路线/导航"时。Props 单项传递做不到这种"子页反向控制"。
    */
   @StorageLink('selectedTab') selectedTab: number = TAB_MAP
+  /** 次级 Tab 首次访问才创建，之后继续保活。 */
+  @State private favoritesVisited: boolean = false
+  @State private mineVisited: boolean = false
 
   aboutToAppear(): void {
-    // 载入本地收藏，保证应用重启后列表不丢失
-    favoriteService.init(this.getUIContext().getHostContext() as common.Context)
-      .catch((err: Object): void => {
-        console.error('favorite init failed: ' + String(err))
-      })
-    // 载入本地路线规划模式（安全/常规/激进），保证重启后保持
-    routePlanModeService.init(this.getUIContext().getHostContext() as common.Context)
-    // 载入本地进京证持证状态（未办理/六环外），决定参与规避的点位范围
-    permitStatusService.init(this.getUIContext().getHostContext() as common.Context)
-    // 载入本地搜索历史，保证重启后搜索框下拉面板还有内容
-    searchHistoryService.init(this.getUIContext().getHostContext() as common.Context)
-      .catch((err: Object): void => {
-        console.error('search history init failed: ' + String(err))
-      })
-    // 路线快照（收藏路线的折线本体）存文件，必须在任何读写前初始化目录
-    routeSnapshotService.init(this.getUIContext().getHostContext() as common.Context)
-    // 载入本地路线规划历史，供路线面板一键重算
-    routeHistoryService.init(this.getUIContext().getHostContext() as common.Context)
-      .catch((err: Object): void => {
-        console.error('route history init failed: ' + String(err))
-      })
-    // 载入一次性提示的开关（目前只有"规划失败可加途经点"这一条）。
-    // 必须在 MapPage 的 onReadyStateChange 之前就绪：地图一出来就会问要不要弹。
-    onboardingTipService.init(this.getUIContext().getHostContext() as common.Context)
+    const ctx: common.Context = this.getUIContext().getHostContext() as common.Context
+    // 地图就绪前只保留首屏直接依赖的三项轻量状态。
+    routePlanModeService.init(ctx)
+    permitStatusService.init(ctx)
+    onboardingTipService.init(ctx)
       .catch((err: Object): void => {
         console.error('onboarding tip init failed: ' + String(err))
       })
-    // 载入华为账号登录状态；曾登录过则静默登录自动恢复（不弹任何界面）
-    huaweiAccountService.init(this.getUIContext().getHostContext() as common.Context)
-    // 初始化摄像头实景图目录（存应用沙箱，无需异步）
-    cameraShotService.init(this.getUIContext().getHostContext() as common.Context)
-    // 冷启动检查点位数据更新。不阻塞首屏：地图先用现有数据渲染，
-    // 拿到新数据后由 MapPage 监听 cameraDataVersion 自行重画。
-    this.checkCameraDataUpdate()
+
+    // 其余本地服务让出首帧；次级 Tab 首次打开前已完成初始化。
+    setTimeout((): void => {
+      favoriteService.init(ctx)
+        .catch((err: Object): void => {
+          console.error('favorite init failed: ' + String(err))
+        })
+      searchHistoryService.init(ctx)
+        .catch((err: Object): void => {
+          console.error('search history init failed: ' + String(err))
+        })
+      routeSnapshotService.init(ctx)
+      routeHistoryService.init(ctx)
+        .catch((err: Object): void => {
+          console.error('route history init failed: ' + String(err))
+        })
+      huaweiAccountService.init(ctx)
+      cameraShotService.init(ctx)
+    }, 100)
+
+    // 更新检查再晚一步，避免与底图、点位首次加载争用网络。
+    setTimeout((): void => {
+      this.checkCameraDataUpdate()
+    }, 1000)
   }
 
   /**
@@ -117,6 +118,11 @@ struct Index {
     if (this.selectedTab === TAB_MAP && index !== TAB_MAP) {
       this.searchText = ''
     }
+    if (index === TAB_FAVORITES) {
+      this.favoritesVisited = true
+    } else if (index === TAB_MINE) {
+      this.mineVisited = true
+    }
     this.selectedTab = index
   }
 
@@ -140,11 +146,15 @@ struct Index {
         }
 
         TabContent() {
-          FavoritesPage()
+          if (this.favoritesVisited) {
+            FavoritesPage()
+          }
         }
 
         TabContent() {
-          MinePage()
+          if (this.mineVisited) {
+            MinePage()
+          }
         }
       }
       // 由 BottomNavigation 接管切换，用户不能左右滑动换页——

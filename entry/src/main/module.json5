@@ -38,19 +38,6 @@
           ],
           "when": "inuse"
         }
-      },
-      {
-        // 地图蓝点的方向指针（TRACK_ROTATE）需要加速度计。
-        // when=inuse 是硬要求：系统层面只允许前台使用，退后台后图层会被关闭
-        // 并退回不跟随方向的样式（MapEngine.applyMyLocationLayer）。
-        "name": "ohos.permission.ACCELEROMETER",
-        "reason": "$string:permission_reason_accelerometer",
-        "usedScene": {
-          "abilities": [
-            "EntryAbility"
-          ],
-          "when": "inuse"
-        }
       }
     ],
     "abilities": [

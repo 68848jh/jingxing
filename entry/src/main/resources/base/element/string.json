@@ -15,10 +15,6 @@
     {
       "name": "permission_reason_location",
       "value": "用于在地图上显示您所在的当前位置"
-    },
-    {
-      "name": "permission_reason_accelerometer",
-      "value": "用于在地图上显示当前位置的朝向（方向指针），仅在前台使用"
     }
   ]
 }

@@ -49,6 +49,7 @@ import {
   COLOR_TEXT_SECONDARY,
   SIZE_BUTTON_RADIUS,
   SIZE_CARD_RADIUS,
+  SIZE_ICON_TOUCH,
   SPACE_PAGE_PADDING,
   TEXT_BUTTON,
   TEXT_CAPTION,
@@ -325,7 +326,8 @@ struct FeedbackPage {
           .fontWeight(this.tab === item.key ? FontWeight.Medium : FontWeight.Normal)
           .fontColor(this.tab === item.key ? COLOR_ACCENT : COLOR_TEXT_SECONDARY)
           .textAlign(TextAlign.Center)
-          .height(34)
+          // 分段控件可点，热区不得小于 40vp
+          .height(SIZE_ICON_TOUCH)
           .layoutWeight(1)
           .borderRadius(SIZE_BUTTON_RADIUS - 3)
           .backgroundColor(this.tab === item.key ? COLOR_CARD_BACKGROUND : Color.Transparent)
@@ -374,7 +376,10 @@ struct FeedbackPage {
           Text(this.copiedHint !== '' ? this.copiedHint : '复制群号')
             .fontSize(TEXT_CAPTION)
             .fontColor(this.copiedHint !== '' ? COLOR_TEXT_MUTED : COLOR_TEXT_PRIMARY)
-            .padding({ left: 20, right: 20, top: 8, bottom: 8 })
+            .padding({ left: 20, right: 20 })
+            // 可点按钮：热区按 40vp 下限
+            .height(SIZE_ICON_TOUCH)
+            .textAlign(TextAlign.Center)
             .borderRadius(SIZE_BUTTON_RADIUS - 4)
             .border({ width: 0.5, color: COLOR_DIVIDER })
             .onClick(() => {
@@ -484,7 +489,10 @@ struct FeedbackPage {
                   .fontSize(TEXT_CAPTION_SMALL + 1)
                   .fontColor(this.selectedType === item.key ? COLOR_TEXT_ON_COLOR : COLOR_TEXT_PRIMARY)
                   .fontWeight(this.selectedType === item.key ? FontWeight.Medium : FontWeight.Normal)
-                  .padding({ left: 14, right: 14, top: 7, bottom: 7 })
+                  .padding({ left: 14, right: 14 })
+                  // 可点分类项：热区按 40vp 下限，不再用上下 7 的 padding 凑
+                  .height(SIZE_ICON_TOUCH)
+                  .textAlign(TextAlign.Center)
                   .backgroundColor(this.selectedType === item.key ? COLOR_ACCENT : COLOR_CARD_BACKGROUND)
                   .borderRadius(SIZE_BUTTON_RADIUS)
                   .margin({ right: 8, bottom: 8 })
@@ -607,11 +615,20 @@ struct FeedbackPage {
               .alignItems(HorizontalAlign.Start)
               .layoutWeight(1)
 
-              Toggle({ type: ToggleType.Switch, isOn: this.attachEnv })
-                .selectedColor(COLOR_ACCENT)
-                .onChange((isOn: boolean) => {
-                  this.attachEnv = isOn
-                })
+              // 开关本体是系统默认尺寸（36×20），热区按 40vp 给：
+              // 外面包一层 40 高的容器接点击，开关自己不参与命中测试。
+              Row() {
+                Toggle({ type: ToggleType.Switch, isOn: this.attachEnv })
+                  .selectedColor(COLOR_ACCENT)
+                  .hitTestBehavior(HitTestMode.None)
+              }
+              .width(SIZE_ICON_TOUCH)
+              .height(SIZE_ICON_TOUCH)
+              .justifyContent(FlexAlign.Center)
+              .alignItems(VerticalAlign.Center)
+              .onClick(() => {
+                this.attachEnv = !this.attachEnv
+              })
             }
             .width('100%')
             .alignItems(VerticalAlign.Center)
@@ -647,7 +664,8 @@ struct FeedbackPage {
               .fontSize(TEXT_BUTTON)
               .fontColor(COLOR_BORDER_TEXT)
               .fontWeight(FontWeight.Medium)
-              .padding({ top: 11, bottom: 11 })
+              // 主/次按钮统一 40vp 高：既是热区下限，两个按钮也才等高
+              .height(SIZE_ICON_TOUCH)
               .backgroundColor(COLOR_CARD_BACKGROUND)
               .borderRadius(SIZE_BUTTON_RADIUS)
               .layoutWeight(1)
@@ -661,7 +679,7 @@ struct FeedbackPage {
               .fontColor(this.selectedType.length > 0 && this.desc.trim().length > 0
                 ? COLOR_TEXT_ON_COLOR : COLOR_TEXT_MUTED)
               .fontWeight(FontWeight.Medium)
-              .padding({ top: 11, bottom: 11 })
+              .height(SIZE_ICON_TOUCH)
               .backgroundColor(this.selectedType.length > 0 && this.desc.trim().length > 0
                 ? COLOR_ACCENT : COLOR_ACCENT_FILL)
               .borderRadius(SIZE_BUTTON_RADIUS)

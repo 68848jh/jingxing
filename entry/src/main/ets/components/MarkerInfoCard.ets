@@ -33,6 +33,8 @@ import {
   COLOR_TEXT_SECONDARY,
   SIZE_BUTTON_RADIUS,
   SIZE_CARD_RADIUS,
+  SIZE_ICON,
+  SIZE_ICON_TOUCH,
   TEXT_BODY,
   TEXT_BUTTON,
   TEXT_CAPTION_SMALL
@@ -307,9 +309,11 @@ export struct MarkerInfoCard {
             .textOverflow({ overflow: TextOverflow.Ellipsis })
 
           Text('✕')
-            .fontSize(TEXT_CAPTION_SMALL)
+            .fontSize(SIZE_ICON)
             .fontColor(COLOR_TEXT_MUTED)
-            .padding({ left: 10, right: 2, top: 4, bottom: 4 })
+            .width(SIZE_ICON_TOUCH)
+            .height(SIZE_ICON_TOUCH)
+            .textAlign(TextAlign.Center)
             .onClick(() => {
               this.onClose()
             })
@@ -705,9 +709,11 @@ export struct MarkerInfoCard {
       .layoutWeight(1)
 
       Text('✕')
-        .fontSize(TEXT_CAPTION_SMALL)
+        .fontSize(SIZE_ICON)
         .fontColor(COLOR_TEXT_MUTED)
-        .padding({ left: 8, right: 2, top: 4, bottom: 4 })
+        .width(SIZE_ICON_TOUCH)
+        .height(SIZE_ICON_TOUCH)
+        .textAlign(TextAlign.Center)
         .alignSelf(ItemAlign.Start)
         .onClick(() => {
           this.onClose()

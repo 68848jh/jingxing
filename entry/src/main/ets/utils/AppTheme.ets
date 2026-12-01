@@ -227,15 +227,18 @@ export const TEXT_CHIP: number = 13
  */
 export const TEXT_CHIP_TIGHT: number = 11
 
-/** 图例圆点 */
-export const TEXT_DOT: number = 10
+/** 图例圆点：界面图标最小 12vp（上架检测必须项为 8vp，推荐 12vp） */
+export const TEXT_DOT: number = 12
+
+/** 功能图标不小于 24vp，图标按钮的独立点击区域不小于 40vp。 */
+export const SIZE_ICON: number = 24
+export const SIZE_ICON_TOUCH: number = 40
 
 /** 图标字号 */
-export const TEXT_ICON_SEARCH: number = 23
-/** 顶栏内的小号图标（搜索胶囊里的放大镜、底栏操作按钮） */
-export const TEXT_ICON_SEARCH_SMALL: number = 16
-export const TEXT_ICON_NAV: number = 23
-export const TEXT_ICON_ARROW: number = 23
+export const TEXT_ICON_SEARCH: number = SIZE_ICON
+export const TEXT_ICON_SEARCH_SMALL: number = SIZE_ICON
+export const TEXT_ICON_NAV: number = SIZE_ICON
+export const TEXT_ICON_ARROW: number = SIZE_ICON
 export const TEXT_ICON_EMPTY: number = 48
 export const TEXT_ICON_EMPTY_LARGE: number = 52
 
@@ -271,15 +274,11 @@ export const SIZE_MAP_AREA_RADIUS: number = 16
 /** 品牌栏胶囊按钮圆角 */
 export const SIZE_BUTTON_RADIUS: number = 10
 
-/**
- * 搜索框高度。
- * 与折叠态胶囊、筛选 chips 统一为 32vp：展开输入框时不会把顶部栏撑高，
- * 顶栏厚度全程不变，输入框"原地变宽"而不是"跳出来放大"。
- */
-export const SIZE_SEARCH_HEIGHT: number = 32
+/** 搜索框高度同时容纳 40vp 的搜索与清空按钮热区。 */
+export const SIZE_SEARCH_HEIGHT: number = 40
 
 /** 头像直径 */
 export const SIZE_AVATAR: number = 54
 
 /** 底部导航图标字号 */
-export const SIZE_NAV_ICON: number = 23
+export const SIZE_NAV_ICON: number = SIZE_ICON

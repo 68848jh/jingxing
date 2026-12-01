@@ -19,12 +19,14 @@ import {
   COLOR_TEXT_MUTED,
   COLOR_TEXT_PRIMARY,
   SIZE_BUTTON_RADIUS,
+  SIZE_ICON,
+  SIZE_ICON_TOUCH,
   TEXT_BODY,
   TEXT_CAPTION_SMALL
 } from '../utils/AppTheme'
 
-/** 图标徽章边长（vp） */
-const BADGE_SIZE: number = 34
+/** 图标徽章同时提供不小于 40vp 的点击区域。 */
+const BADGE_SIZE: number = SIZE_ICON_TOUCH
 
 /** 行最小高度：保证无副标题时也有足够的点按面积 */
 const ROW_MIN_HEIGHT: number = 56
@@ -63,7 +65,7 @@ export struct SettingItem {
       if (this.showIcon) {
         Row() {
           SymbolGlyph(this.icon)
-            .fontSize(17)
+            .fontSize(SIZE_ICON)
             .fontColor([COLOR_ACCENT])
         }
         .width(BADGE_SIZE)
@@ -99,7 +101,7 @@ export struct SettingItem {
 
       if (this.showArrow) {
         SymbolGlyph($r('sys.symbol.chevron_right'))
-          .fontSize(14)
+          .fontSize(SIZE_ICON)
           .fontColor([COLOR_ICON_MUTED])
           .margin({ left: 4 })
       }

@@ -43,6 +43,7 @@ import {
   COLOR_TEXT_SECONDARY,
   SIZE_BUTTON_RADIUS,
   SIZE_CARD_RADIUS,
+  SIZE_ICON_TOUCH,
   SPACE_PAGE_PADDING,
   SPACE_SECTION,
   TEXT_BODY,
@@ -348,10 +349,13 @@ struct SettingsMenuPage {
           // 页脚：备案号（未取得时不渲染）+ 版权
           Column() {
             if (ICP_LICENSE.length > 0) {
+              // 备案号可点（跳工信部备案系统），热区按 40vp 下限给，
+              // 不能让一行 11fp 的文字充当点击目标
               Text(ICP_LICENSE)
                 .fontSize(TEXT_CAPTION_SMALL - 1)
                 .fontColor(COLOR_TEXT_MUTED)
-                .margin({ bottom: 6 })
+                .height(SIZE_ICON_TOUCH)
+                .textAlign(TextAlign.Center)
                 .onClick(() => {
                   this.openIcp()
                 })

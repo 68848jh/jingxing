@@ -165,9 +165,9 @@ const CAMERA_IDLE_RENDER_DELAY_MS: number = 200
  * 标记图标尺寸（vp，像素单位与 vp 一致）。
  * 统一"圆形底色 + 白色图形"样式：摄像头点位内嵌白色摄像头图形，
  * 区域提示内嵌白色定位图形（不用摄像头图形，避免误解为执法点），
- * 颜色按 A/B/C/D 分类着色。16vp 放不下可辨认的图形，放大到 20vp。
+ * 颜色按 A/B/C/D 分类着色，功能图标按不小于 24vp 绘制。
  */
-const MARKER_DOT_SIZE: number = 20
+const MARKER_DOT_SIZE: number = 24
 
 /** 搜索结果高亮靶心图标尺寸（vp），大于普通圆点以示区分 */
 const HIGHLIGHT_DOT_SIZE: number = 24
@@ -2026,16 +2026,7 @@ export class MapEngine {
     return this.trafficEnabled
   }
 
-  /**
-   * Map Kit 自带"我的位置"图层开关（定位图标，连续定位）。
-   * 必须在定位权限已授予后开启，否则图层不生效。
-   * 图标展示模式为 TRACK_ROTATE：跟随设备移动、蓝点按设备朝向旋转（方向指针），
-   * 相机不强制居中（用户手动拖动地图后不会被拽回）。
-   * 该模式需要 ohos.permission.ACCELEROMETER（加速度计）。合规链路：
-   *   ① module.json5 里 usedScene.when = inuse，系统层面只允许前台使用；
-   *   ② 退后台由 setForeground(false) 把图层关掉并退回 DEFAULT 样式，
-   *      不残留任何方向跟随配置（2026-11-18 就是因为这条被驳回过）。
-   */
+  /** 我的位置图层固定使用普通定位样式，不启用需要方向传感器的朝向跟随。 */
   setMyLocationLayerEnabled(enabled: boolean): void {
     this.myLocationLayerOn = enabled
     const ctrl = this.ctrl
@@ -2046,21 +2037,23 @@ export class MapEngine {
     logi('my location layer ' + (enabled ? 'on' : 'off'))
   }
 
-  /**
-   * 前后台切换。页面从 EntryAbility 的前后台信号转调进来。
-   *
-   * 【为什么必须做】退到后台后 Map Kit 的"我的位置"图层仍在连续定位，
-   * 方向跟随还会订阅加速度传感器；没有长时任务保活却继续持有这些资源，
-   * 应用市场审核直接判"应用退后台禁止使用传感器"（首发版因此被驳回过一次）。
-   *
-   * 【为什么不是销毁地图】销毁重建会带来白屏与重载抖动；只关定位图层，
-   * 回前台按用户意图原样恢复，界面无感。
-   */
+  /** 退后台关闭定位图层，回前台按用户原开关恢复，避免后台持续定位。 */
   setForeground(foreground: boolean): void {
     if (this.foreground === foreground) {
       return
     }
     this.foreground = foreground
+    // 退后台先把挂起的渲染任务撤掉：视口防抖与首刷兜底定时器到期都会调
+    // renderMarkers()，在后台跑一遍取点 + 重建聚合层既无用，也会让系统把
+    // "退后台仍在活动"记到应用头上。这里不动看门狗/健康检查，回前台还要用。
+    if (!foreground) {
+      if (this.idleRenderTimer !== -1) {
+        clearTimeout(this.idleRenderTimer)
+        this.idleRenderTimer = -1
+      }
+      this.idleRenderCoalesced = 0
+      this.clearInitialRenderTimer()
+    }
     const ctrl = this.ctrl
     if (ctrl === undefined) {
       return
@@ -2070,51 +2063,23 @@ export class MapEngine {
       (this.myLocationLayerOn && foreground ? 'on' : 'off'))
   }
 
-  /**
-   * 把"我的位置"图层的实际开关同步给 SDK。
-   * 实际开启 = 用户意图（myLocationLayerOn）且应用在前台，两者缺一不可。
-   */
+  /** 定位图层只在前台且用户开启时启用，样式始终不读取设备朝向。 */
   private applyMyLocationLayer(ctrl: map.MapComponentController): void {
     const enabled: boolean = this.myLocationLayerOn && this.foreground
     try {
-      if (enabled) {
-        // 开启前先设样式：TRACK_ROTATE 让蓝点按设备朝向旋转（方向指针），
-        // 相机不跟随居中（用户拖动地图后不会被拽回）。该显示类型要求
-        // ohos.permission.ACCELEROMETER，未授予时 SDK 会退化成"只跟位置"。
-        this.applyMyLocationStyle(ctrl, mapCommon.MyLocationDisplayType.TRACK_ROTATE)
-      } else {
-        // 关闭时把样式退回 DEFAULT：退后台不留任何"跟随方向"的配置。
-        // 审核看的是"退后台后是否仍持有传感器"，样式残留同样算隐患，
-        // 所以这里不是"关掉就完事"，而是把方向跟随彻底卸掉。
-        this.applyMyLocationStyle(ctrl, mapCommon.MyLocationDisplayType.DEFAULT)
-      }
+      this.applyMyLocationStyle(ctrl)
       ctrl.setMyLocationEnabled(enabled)
     } catch (err) {
       logw('setMyLocationEnabled(' + enabled + ') failed: ' + sv(err))
     }
   }
 
-  /**
-   * 定位图标样式。精度圈设为全透明。
-   *
-   * 【displayType 为什么是参数】开启图层时用 TRACK_ROTATE（蓝点按设备朝向旋转，
-   * 即方向指针；相机不跟随居中），关闭图层时必须退回 DEFAULT 把方向跟随卸掉——
-   * 见 applyMyLocationLayer 里的说明。
-   *
-   * 【为什么不再用 DEFAULT 常开】2026-11-18 曾为过审把方向指针整个关掉
-   * （TRACK_ROTATE 需要 ohos.permission.ACCELEROMETER）。现在改为
-   * "声明权限 + usedScene.when=inuse + 退后台卸掉样式"的合规链路，
-   * 既恢复方向指针，又满足"退后台不得持有传感器"。
-   */
-  private applyMyLocationStyle(ctrl: map.MapComponentController,
-    displayType: mapCommon.MyLocationDisplayType): void {
+  /** 普通定位样式不订阅方向传感器，透明精度圈避免干扰点位。 */
+  private applyMyLocationStyle(ctrl: map.MapComponentController): void {
     const style: mapCommon.MyLocationStyle = {
       anchorU: 0.5,
       anchorV: 0.5,
-      displayType: displayType,
-      // 【关闭精度圈】默认值的蓝色大圈表示"定位精度范围"，半径几十到几百米，
-      // 视觉噪音很大（用户会以为出了什么标注）。设为全透明即隐藏；
-      // 中心蓝色小点（真正的位置）由 displayType 控制，不受这里影响。
+      displayType: mapCommon.MyLocationDisplayType.DEFAULT,
       radiusFillColor: 0x00000000
     }
     try {

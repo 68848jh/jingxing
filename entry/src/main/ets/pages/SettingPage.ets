@@ -23,6 +23,7 @@ import {
   COLOR_TEXT_PRIMARY,
   COLOR_TEXT_SECONDARY,
   SIZE_CARD_RADIUS,
+  SIZE_ICON_TOUCH,
   SPACE_PAGE_PADDING,
   TEXT_BODY,
   TEXT_CAPTION_SMALL
@@ -231,6 +232,9 @@ struct SettingPage {
                     .fontWeight(FontWeight.Medium)
                 }
                 .width('100%')
+                // 整行可点（跳工信部备案系统），热区按 40vp 下限给
+                .height(SIZE_ICON_TOUCH)
+                .alignItems(VerticalAlign.Center)
                 .onClick(() => {
                   this.openIcp()
                 })

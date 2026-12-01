@@ -3,6 +3,7 @@ import { CoordSystem, GeoPoint, MapMarkerData, MarkerKind } from '../models/MapD
 import { VerifyStatus } from '../models/RoadModel'
 import { makeLogger } from '../utils/AppLog'
 import { dismissSelectedMarkerState, MarkerSelectionState } from './MapSelectionState'
+import { deferMapContentLoad, MapLifecycleHost } from './MapLifecycle'
 
 const log = makeLogger('MapEngineBindings')
 
@@ -15,7 +16,7 @@ const log = makeLogger('MapEngineBindings')
  */
 export const LONG_PRESS_MARKER_ID: string = 'map-long-press'
 
-export interface MapPageBindingHost extends MarkerSelectionState {
+export interface MapPageBindingHost extends MarkerSelectionState, MapLifecycleHost {
   engine: MapEngine
   mapReady: MapReadyState
   mapFailDetail: string
@@ -47,6 +48,7 @@ export function bindEngineCallbacks(page: MapPageBindingHost): void {
       page.showToast(detail, true)
     }
     if (state === MapReadyState.READY) {
+      deferMapContentLoad(page)
       // 静默定位：权限未授予时直接跳过，不弹申请框。
       // 应用市场审核 7.20：禁止首次启动时批量申请权限，
       // 权限申请只允许由用户主动触发（路线规划 / 导航等场景）。

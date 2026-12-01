@@ -67,10 +67,8 @@ export const PRIVACY_SECTIONS: SettingSection[] = [
   {
     heading: '六、传感器',
     blocks: [
-      b('为在地图上显示当前位置的朝向（蓝点方向指针），本应用在您使用定位时需要读取设'
-        + '备的方向传感器（加速度计）。该能力仅在前台使用，退到后台即停止，不在后台读取'
-        + '任何传感器数据。'),
-      p('不授权或设备不支持时，蓝点仅显示位置、不显示朝向，其余功能不受影响。'),
+      b('本应用不申请方向传感器权限，不读取加速度计等方向传感器数据；地图蓝点仅显示位'
+        + '置，不显示设备朝向。退到后台后，应用关闭定位图层并停止导航定位轮询。'),
     ]
   },
   {
@@ -192,4 +190,4 @@ export const PRIVACY_SECTIONS: SettingSection[] = [
 ]
 
 /** 页脚：更新日期，与正文同源，避免两处日期对不上 */
-export const PRIVACY_FOOTER: string = '更新日期：2026 年 11 月 30 日'
+export const PRIVACY_FOOTER: string = '更新日期：2026 年 12 月 15 日'

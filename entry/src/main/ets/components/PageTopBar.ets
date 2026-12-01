@@ -15,6 +15,8 @@ import {
   COLOR_TEXT_MUTED,
   COLOR_TEXT_PRIMARY,
   SPACE_PAGE_PADDING,
+  SIZE_ICON,
+  SIZE_ICON_TOUCH,
   TEXT_CAPTION_SMALL
 } from '../utils/AppTheme'
 
@@ -36,14 +38,14 @@ export struct PageTopBar {
       // 底色用卡片色而不是按钮色——按钮色与页面底色几乎同值，圆会看不见。
       Row() {
         SymbolGlyph($r('sys.symbol.chevron_left'))
-          .fontSize(18)
+          .fontSize(SIZE_ICON)
           .fontColor([COLOR_TEXT_PRIMARY])
       }
-      .width(36)
-      .height(36)
+      .width(SIZE_ICON_TOUCH)
+      .height(SIZE_ICON_TOUCH)
       .justifyContent(FlexAlign.Center)
       .alignItems(VerticalAlign.Center)
-      .borderRadius(18)
+      .borderRadius(SIZE_ICON_TOUCH / 2)
       .backgroundColor(COLOR_CARD_BACKGROUND)
       .onClick(() => {
         this.goBack()

@@ -27,6 +27,8 @@ import {
   SIZE_BUTTON_RADIUS,
   SIZE_INPUT_RADIUS,
   SIZE_SEARCH_HEIGHT,
+  SIZE_ICON,
+  SIZE_ICON_TOUCH,
   SPACE_PAGE_PADDING,
   TEXT_CAPTION_SMALL,
   TEXT_ICON_SEARCH,
@@ -295,7 +297,7 @@ export struct SearchBar {
             .fontSize(TEXT_CAPTION_SMALL)
             .fontColor(COLOR_TEXT_MUTED)
         }
-        .height(32)
+        .height(SIZE_ICON_TOUCH)
         .padding({ left: 10, right: 12 })
         .backgroundColor(COLOR_CARD_BACKGROUND)
         .borderRadius(SIZE_BUTTON_RADIUS)
@@ -317,8 +319,11 @@ export struct SearchBar {
           Row() {
             this.SearchGlyph(TEXT_ICON_SEARCH)
           }
+          .width(SIZE_ICON_TOUCH)
+          .height(SIZE_ICON_TOUCH)
+          .justifyContent(FlexAlign.Center)
           .alignItems(VerticalAlign.Center)
-          .margin({ right: 6 })
+          .margin({ right: 2 })
           .onClick(() => {
             this.submit()
           })
@@ -361,13 +366,12 @@ export struct SearchBar {
           // 清空按钮：仅在有内容时出现
           if (this.text.length > 0) {
             Text('✕')
-              .fontSize(13)
+              .fontSize(SIZE_ICON)
               .fontColor(COLOR_TEXT_MUTED)
-              .width(22)
-              .height(22)
+              .width(SIZE_ICON_TOUCH)
+              .height(SIZE_ICON_TOUCH)
               .textAlign(TextAlign.Center)
-              .margin({ left: 6 })
-              .borderRadius(11)
+              .borderRadius(SIZE_ICON_TOUCH / 2)
               .onClick(() => {
                 this.text = ''
                 this.onHistoryVisibleChange(false)
@@ -442,8 +446,8 @@ export struct SearchBar {
 
       ForEach(this.visibleItems(), (item: SearchHistoryItem) => {
         Row() {
-          // "⌕" 作为历史条目前缀，和上方输入框视觉统一（同一个 Builder 保证对齐一致）
-          this.SearchGlyph(13)
+          // 历史条目前缀与上方输入框保持同样的功能图标尺寸。
+          this.SearchGlyph(SIZE_ICON)
 
           Text(item.text)
             .fontSize(TEXT_INPUT)
@@ -454,18 +458,18 @@ export struct SearchBar {
             .margin({ left: 8 })
 
           Text('✕')
-            .fontSize(12)
+            .fontSize(SIZE_ICON)
             .fontColor(COLOR_TEXT_MUTED)
-            .width(24)
-            .height(24)
+            .width(SIZE_ICON_TOUCH)
+            .height(SIZE_ICON_TOUCH)
             .textAlign(TextAlign.Center)
-            .borderRadius(12)
+            .borderRadius(SIZE_ICON_TOUCH / 2)
             .onClick(() => {
               this.onRemoveHistory(item.key)
             })
         }
         .width('100%')
-        .height(38)
+        .height(48)
         .padding({ left: 14, right: 8 })
         .alignItems(VerticalAlign.Center)
         .onClick(() => {

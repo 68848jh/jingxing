@@ -40,6 +40,8 @@ import {
   COLOR_TEXT_SECONDARY,
   SIZE_BUTTON_RADIUS,
   SIZE_CARD_RADIUS,
+  SIZE_ICON,
+  SIZE_ICON_TOUCH,
   SPACE_PAGE_PADDING,
   TEXT_BUTTON,
   TEXT_CAPTION_SMALL,
@@ -645,19 +647,19 @@ export struct RoutePanel {
   ViaPointIcon() {
     Stack() {
       Column()
-        .width(12)
-        .height(12)
-        .borderRadius(6)
+        .width(16)
+        .height(16)
+        .borderRadius(8)
         .border({ width: 2.5, color: COLOR_ACCENT })
 
       Column()
-        .width(4)
-        .height(4)
-        .borderRadius(2)
+        .width(6)
+        .height(6)
+        .borderRadius(3)
         .backgroundColor(COLOR_ACCENT)
     }
-    .width(18)
-    .height(18)
+    .width(SIZE_ICON)
+    .height(SIZE_ICON)
     .alignContent(Alignment.Center)
   }
 
@@ -666,19 +668,19 @@ export struct RoutePanel {
   AvoidPointIcon() {
     Stack() {
       Column()
-        .width(12)
-        .height(12)
-        .borderRadius(6)
+        .width(16)
+        .height(16)
+        .borderRadius(8)
         .border({ width: 2.5, color: COLOR_STATUS_WARNING })
 
       Column()
-        .width(4)
-        .height(4)
-        .borderRadius(2)
+        .width(6)
+        .height(6)
+        .borderRadius(3)
         .backgroundColor(COLOR_STATUS_WARNING)
     }
-    .width(18)
-    .height(18)
+    .width(SIZE_ICON)
+    .height(SIZE_ICON)
     .alignContent(Alignment.Center)
   }
 
@@ -700,10 +702,10 @@ export struct RoutePanel {
         Text(tag)
           .fontSize(11)
           .fontColor(COLOR_TEXT_ON_COLOR)
-          .width(18)
-          .height(18)
+          .width(SIZE_ICON)
+          .height(SIZE_ICON)
           .textAlign(TextAlign.Center)
-          .borderRadius(9)
+          .borderRadius(SIZE_ICON / 2)
           .backgroundColor(tagColor)
 
         if (this.editingEnd === which) {
@@ -752,10 +754,10 @@ export struct RoutePanel {
             })
 
           Text('✕')
-            .fontSize(13)
+            .fontSize(SIZE_ICON)
             .fontColor(COLOR_TEXT_MUTED)
-            .width(20)
-            .height(22)
+            .width(SIZE_ICON_TOUCH)
+            .height(SIZE_ICON_TOUCH)
             .textAlign(TextAlign.Center)
             .margin({ left: 1 })
             .onClick(() => {
@@ -792,7 +794,7 @@ export struct RoutePanel {
       .width('100%')
       .alignItems(VerticalAlign.Center)
       // 固定行高：编辑态与非编辑态一样高，切进切出时下方内容不会上下窜
-      .height(38)
+      .height(48)
 
       // 编辑态建议：当前位置 + 历史/常用地点，点一条直接确定
       if (this.editingEnd === which) {
@@ -800,7 +802,7 @@ export struct RoutePanel {
           if (which === 'origin') {
             Row() {
               Text('◎')
-                .fontSize(12)
+                .fontSize(SIZE_ICON)
                 .fontColor(COLOR_STATUS_SUCCESS)
               Text('使用我的位置')
                 .fontSize(TEXT_CAPTION_SMALL)
@@ -823,7 +825,7 @@ export struct RoutePanel {
             ForEach(this.editSuggestions.slice(0, 4), (s: string) => {
               Row() {
                 Text('⌕')
-                  .fontSize(12)
+                  .fontSize(SIZE_ICON)
                   .fontColor(COLOR_TEXT_MUTED)
                   .margin({ top: -2, right: 6 })
                 Text(s)
@@ -872,10 +874,10 @@ export struct RoutePanel {
         .margin({ left: 8 })
 
       Text('✕')
-        .fontSize(13)
+        .fontSize(SIZE_ICON)
         .fontColor(COLOR_TEXT_MUTED)
-        .width(24)
-        .height(24)
+        .width(SIZE_ICON_TOUCH)
+        .height(SIZE_ICON_TOUCH)
         .textAlign(TextAlign.Center)
         .margin({ left: 4 })
         .onClick(() => {
@@ -1054,14 +1056,14 @@ export struct RoutePanel {
         if (this.canEditEndpoints) {
           Row() {
             Text('⇅')
-              .fontSize(15)
+              .fontSize(SIZE_ICON)
               .fontColor(COLOR_ACCENT)
               .textAlign(TextAlign.Center)
           }
-          .width(36)
-          .height(36)
+          .width(SIZE_ICON_TOUCH)
+          .height(SIZE_ICON_TOUCH)
           .justifyContent(FlexAlign.Center)
-          .borderRadius(18)
+          .borderRadius(SIZE_ICON_TOUCH / 2)
           .backgroundColor(COLOR_BUTTON_BACKGROUND)
           .margin({ right: 8 })
           .onClick(() => {
@@ -1072,14 +1074,14 @@ export struct RoutePanel {
         // 关闭按钮：档位切换已交给拖拽条，这里只留"关闭"，避免功能重复
         Row() {
           Text('✕')
-            .fontSize(15)
+            .fontSize(SIZE_ICON)
             .fontColor(COLOR_TEXT_MUTED)
             .textAlign(TextAlign.Center)
         }
-        .width(36)
-        .height(36)
+        .width(SIZE_ICON_TOUCH)
+        .height(SIZE_ICON_TOUCH)
         .justifyContent(FlexAlign.Center)
-        .borderRadius(18)
+        .borderRadius(SIZE_ICON_TOUCH / 2)
         .backgroundColor(COLOR_BUTTON_BACKGROUND)
         .onClick(() => {
           this.onClose()
@@ -1223,11 +1225,11 @@ export struct RoutePanel {
         // 已收藏后不再响应点击——取消收藏在收藏页做，这里只表达状态。
         Row() {
           Text(this.routeFavorited ? '★' : '☆')
-            .fontSize(16)
+            .fontSize(SIZE_ICON)
             .fontColor(this.routeFavorited ? COLOR_STATUS_SUCCESS : COLOR_TEXT_MUTED)
         }
-        .width(28)
-        .height(28)
+        .width(SIZE_ICON_TOUCH)
+        .height(SIZE_ICON_TOUCH)
         .justifyContent(FlexAlign.Center)
         .margin({ right: 2 })
         .onClick(() => {
@@ -1238,13 +1240,13 @@ export struct RoutePanel {
 
         // 选中标记：实心圆 + 白勾
         Text('✓')
-          .fontSize(12)
+          .fontSize(SIZE_ICON)
           .fontWeight(FontWeight.Bold)
           .fontColor(selected ? COLOR_TEXT_ON_COLOR : Color.Transparent)
-          .width(18)
-          .height(18)
+          .width(SIZE_ICON)
+          .height(SIZE_ICON)
           .textAlign(TextAlign.Center)
-          .borderRadius(9)
+          .borderRadius(SIZE_ICON / 2)
           .backgroundColor(selected ? COLOR_ACCENT : Color.Transparent)
           .border({
             width: 1,
@@ -1337,13 +1339,13 @@ export struct RoutePanel {
           .textOverflow({ overflow: TextOverflow.Ellipsis })
 
         Text('✓')
-          .fontSize(11)
+          .fontSize(SIZE_ICON)
           .fontWeight(FontWeight.Bold)
           .fontColor(selected ? COLOR_TEXT_ON_COLOR : Color.Transparent)
-          .width(16)
-          .height(16)
+          .width(SIZE_ICON)
+          .height(SIZE_ICON)
           .textAlign(TextAlign.Center)
-          .borderRadius(8)
+          .borderRadius(SIZE_ICON / 2)
           .backgroundColor(selected ? COLOR_ACCENT : Color.Transparent)
           .border({
             width: 1,

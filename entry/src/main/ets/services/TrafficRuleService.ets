@@ -139,8 +139,13 @@ export class TrafficRuleData {
         return d
       }
       // 日期必须与当天一致：接口若返回旧日期的缓存数据，
-      // "昨天限行 2 和 7"会被当成今天的规则展示
-      if (data.limitedTime !== TrafficRuleData.todayText()) {
+      // "昨天限行 2 和 7"会被当成今天的规则展示。
+      //
+      // 【比较的是日期分量，不是整串】接口按月内两位补零返回「2026年12月01日」，
+      // 本地按日期数字拼出「2026年12月1日」，整串相等比较在每月 1~9 日必然失配，
+      // 表现为限行提示整块消失（12-01 实测命中）。归一化后只比年/月/日三个数。
+      const gotKey: string = TrafficRuleData.dayKey(data.limitedTime)
+      if (gotKey === '' || gotKey !== TrafficRuleData.dayKey(TrafficRuleData.todayText())) {
         log.w('rule date mismatch: got ' + data.limitedTime
           + ' expect ' + TrafficRuleData.todayText())
         d.state = TrafficRuleState.FAILED
@@ -164,6 +169,39 @@ export class TrafficRuleData {
     const beijing: Date = new Date(Date.now() + 8 * 60 * 60 * 1000)
     return beijing.getUTCFullYear() + '年' + (beijing.getUTCMonth() + 1) + '月'
       + beijing.getUTCDate() + '日'
+  }
+
+  /**
+   * 日期归一化：抽出年/月/日三段数字，月日去掉前导零后拼成比较键。
+   *
+   * 接口补零（12月01日）、本地不补零（12月1日）都要落到同一个键上。
+   * 拆不出三段返回空串，调用方按失配处理——宁可不出提示，也不展示没核实的规则。
+   */
+  private static dayKey(text: string): string {
+    const parts: string[] = []
+    let cur: string = ''
+    for (let i = 0; i < text.length; i++) {
+      const ch: string = text.charAt(i)
+      if (ch >= '0' && ch <= '9') {
+        cur += ch
+      } else if (cur !== '') {
+        parts.push(cur)
+        cur = ''
+      }
+    }
+    if (cur !== '') {
+      parts.push(cur)
+    }
+    if (parts.length < 3) {
+      return ''
+    }
+    const year: number = Number(parts[0])
+    const month: number = Number(parts[1])
+    const day: number = Number(parts[2])
+    if (!Number.isFinite(year) || !Number.isFinite(month) || !Number.isFinite(day)) {
+      return ''
+    }
+    return year + '-' + month + '-' + day
   }
 }
 

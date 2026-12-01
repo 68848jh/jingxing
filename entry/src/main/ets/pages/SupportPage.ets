@@ -17,6 +17,8 @@ import {
   COLOR_TEXT_PRIMARY,
   COLOR_TEXT_SECONDARY,
   SIZE_CARD_RADIUS,
+  SIZE_ICON,
+  SIZE_ICON_TOUCH,
   SPACE_PAGE_PADDING,
   TEXT_BODY,
   TEXT_CAPTION,
@@ -87,8 +89,8 @@ struct SupportPage {
           Text('‹')
             .fontSize(26)
             .fontColor(COLOR_TEXT_PRIMARY)
-            .width(36)
-            .height(36)
+            .width(SIZE_ICON_TOUCH)
+            .height(SIZE_ICON_TOUCH)
             .textAlign(TextAlign.Center)
             .onClick(() => {
               this.getUIContext().getRouter().back()
@@ -264,13 +266,13 @@ struct SupportPage {
         Blank()
 
         Text('✕')
-          .fontSize(TEXT_BODY)
+          .fontSize(SIZE_ICON)
           .fontColor(Color.White)
-          .width(36)
-          .height(36)
+          .width(SIZE_ICON_TOUCH)
+          .height(SIZE_ICON_TOUCH)
           .textAlign(TextAlign.Center)
           .backgroundColor(COLOR_SCRIM_LIGHT)
-          .borderRadius(18)
+          .borderRadius(SIZE_ICON_TOUCH / 2)
           .onClick(() => {
             this.closePreview()
           })

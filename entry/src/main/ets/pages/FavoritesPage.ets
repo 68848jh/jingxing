@@ -29,6 +29,7 @@ import {
   COLOR_TEXT_SECONDARY,
   SIZE_BUTTON_RADIUS,
   SIZE_CARD_RADIUS,
+  SIZE_ICON_TOUCH,
   SPACE_PAGE_PADDING,
   TEXT_BODY,
   TEXT_CAPTION_SMALL,
@@ -206,7 +207,8 @@ export struct FavoritesPage {
             .fontWeight(this.topTab === 0 ? FontWeight.Medium : FontWeight.Normal)
             .textAlign(TextAlign.Center)
             .layoutWeight(1)
-            .padding({ top: 7, bottom: 7 })
+            // 可点分段项：热区高度按 40vp 下限，不再用上下 7 的 padding 凑
+            .height(SIZE_ICON_TOUCH)
             .backgroundColor(this.topTab === 0 ? COLOR_ACCENT : Color.Transparent)
             .borderRadius(SIZE_BUTTON_RADIUS)
             .onClick(() => {
@@ -219,7 +221,7 @@ export struct FavoritesPage {
             .fontWeight(this.topTab === 1 ? FontWeight.Medium : FontWeight.Normal)
             .textAlign(TextAlign.Center)
             .layoutWeight(1)
-            .padding({ top: 7, bottom: 7 })
+            .height(SIZE_ICON_TOUCH)
             .backgroundColor(this.topTab === 1 ? COLOR_ACCENT : Color.Transparent)
             .borderRadius(SIZE_BUTTON_RADIUS)
             .onClick(() => {

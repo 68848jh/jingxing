@@ -225,6 +225,8 @@ import {
   COLOR_TEXT_SECONDARY,
   SIZE_BUTTON_RADIUS,
   SIZE_CARD_RADIUS,
+  SIZE_ICON,
+  SIZE_ICON_TOUCH,
   SPACE_PAGE_PADDING,
   TEXT_BODY,
   TEXT_BUTTON,
@@ -276,10 +278,11 @@ const LOCATE_ZOOM: number = 16
  * 否则会和搜索胶囊、筛选 chips 叠在一起。
  *
  * 搜索与筛选合并成一行后只剩一行：
- *   控件 32vp + 上下 padding 8/6 = 46。
+ *   控件 40vp + 上下 padding 8/6 = 54。
+ * 控件高度是 40 而不是 32：筛选 chip 可点，点击热区必须 ≥40vp×40vp。
  * 改动 TopBar 的内边距/控件高度时要同步调这里。
  */
-const TOP_BAR_RESERVED: number = 46
+const TOP_BAR_RESERVED: number = 54
 /**
  * 缩放按钮在顶栏让位之外再往下沉的量（vp）。
  * 顶栏和地图现在不重叠了，按钮贴着地图上沿会显得挤在搜索框正下方，
@@ -646,17 +649,7 @@ export struct MapPage {
    */
   @StorageProp('permitStatus') permitStatus: string = PermitStatus.NONE
 
-  /**
-   * 应用前后台状态（EntryAbility.onForeground/onBackground 写入）。
-   *
-   * 【为什么要管】地图的"我的位置"图层是连续定位，退后台照样在跑；
-   * 方向跟随模式还会订阅加速度传感器。没有长时任务保活却继续持有这些资源，
-   * 应用市场会按"应用退后台禁止使用传感器"驳回（首发版已因此被拒过一次）。
-   * 退后台立即关掉图层，回前台恢复，用户无感。
-   *
-   * 【为什么用 @StorageProp】Tabs 保活下本页不会重建，只有 @Watch 能在
-   * 前后台切换的瞬间被叫醒；aboutToAppear 不会再执行。
-   */
+  /** Tabs 保活下也要响应前后台切换，及时关闭定位图层并停止导航轮询。 */
   @StorageProp('appForeground') @Watch('onAppForegroundChanged') appForeground: boolean = true
 
   /**
@@ -841,6 +834,8 @@ export struct MapPage {
   /** tick 防重入锁：单次定位最长 8 秒 > 2 秒 tick 周期，重叠时必须跳过新 tick */
   navTickBusy: boolean = false
   navTickOwner: number = 0
+  /** 底图首帧后的点位与路况恢复任务 */
+  mapContentTimer: number = -1
 
   // 轻提示
   @State toastVisible: boolean = false
@@ -1779,12 +1774,12 @@ export struct MapPage {
     }
   }
 
-  /**
-   * 前后台切换：把状态转给地图内核，由它关/开"我的位置"图层。
-   * 退后台仍持有连续定位与方向传感器会被判"应用退后台禁止使用传感器"。
-   */
+  /** 退后台同时停止导航定位，回前台不擅自恢复已中断的导航。 */
   private onAppForegroundChanged(): void {
     this.engine.setForeground(this.appForeground)
+    if (!this.appForeground && (this.navActive || this.navTimer !== -1)) {
+      stopNavTracking(this, false)
+    }
   }
 
   /** 路线规划登录门槛：未登录就地提示并返回 false，调用方直接 return */
@@ -2322,12 +2317,6 @@ export struct MapPage {
       // 2.5 算路期间不再画灰色示意线：那条起终点直连线与最终路线走向无关，
       // 反而让人误以为"路线是这样走的"。等待反馈交给面板 loading 文案。
       markPlan('locate+align')
-      // 蓝点方向指针需要加速度计权限：只在用户主动规划路线时申请一次
-      // （审核 7.20：启动阶段只允许静默检查，申请必须落在用户主动触发的功能里）。
-      // 异步补申请、不阻塞算路；被拒绝只是蓝点不显示朝向，不影响规划结果。
-      LocationService.ensureSensorPermission(ctx).catch((err: Object): void => {
-        logw('ensure sensor permission failed: ' + sv(err))
-      })
       this.planStageText = '正在请求路线规划…'
 
       // 3. navi 驾车规划（最多 3 条方案；有手动途经点时按途经点算，navi 最多 5 个）
@@ -3420,7 +3409,7 @@ export struct MapPage {
    * 之前是浮在地图上的一层，双击输入框时第二下会穿透到地图触发缩放，
    * 只能再叠一层遮罩去挡，而遮罩又把那一片的拖动一起挡住了。
    *
-   * 【高度由内容撑开】不写死高度：状态栏 + 上内边距 8 + 控件 32 + 下内边距 6，
+   * 【高度由内容撑开】不写死高度：状态栏 + 上内边距 8 + 控件 40 + 下内边距 6，
    * 换机型（状态栏高度不同）也不会压到地图或露出空隙。
    *
    * 【渐变底保留】色条底部渐隐到地图色，和地图交界处不会出现一条硬边。
@@ -3493,7 +3482,9 @@ export struct MapPage {
         // 只剩百来 vp，连"搜索道路"四个字都放不下。此时 chip 由搜索历史面板
         // 接管注意力，收起一行用户不会失去上下文。
         if (!this.searchExpanded) {
-          // 筛选 chips：与胶囊同高同圆角，紧跟在搜索右侧
+          // 筛选 chips：与胶囊同高同圆角，紧跟在搜索右侧。
+          // 高度 40 = 点击热区下限（40vp×40vp），比原来 32 高一档，
+          // 与左侧搜索胶囊等高，一行看起来是同一排控件。
           Row({ space: 6 }) {
             ForEach(CAMERA_FILTERS, (filter: CameraFilterKind) => {
               Text(cameraFilterLabel(filter))
@@ -3503,7 +3494,7 @@ export struct MapPage {
                 .borderRadius(SIZE_BUTTON_RADIUS)
                 .textAlign(TextAlign.Center)
                 .layoutWeight(1)
-                .height(32)
+                .height(SIZE_ICON_TOUCH)
                 .maxLines(1)
                 .padding({ left: 2, right: 2 })
                 .onClick(() => {
@@ -3531,7 +3522,7 @@ export struct MapPage {
       // 顶栏色的竖边——看起来像给面板镶了黑框。挂到这一行后，渐变只覆盖
       // 搜索栏本身，面板完全浮在它下方，背景由面板自己那张白卡负责。
       //
-      // 淡出点必须晚于控件下沿（控件底边落在 (8+32)/(8+32+6) ≈ 87%），
+      // 淡出点必须晚于控件下沿（控件底边落在 (8+40)/(8+40+6) ≈ 89%），
       // 否则 chips 下半截会压在过渡带上和地图路名糊在一起。
       //
       // 【淡出色的 RGB 必须等于页面底色，只能变 alpha】这里原先写的是
@@ -3828,7 +3819,7 @@ export struct MapPage {
         Stack({ alignContent: Alignment.TopEnd }) {
           Column() {
             Text('+')
-              .fontSize(22)
+              .fontSize(SIZE_ICON)
               .fontColor(this.mapReady === MapReadyState.READY ? COLOR_TEXT_PRIMARY : COLOR_TEXT_MUTED)
               .width(40)
               .height(40)
@@ -3841,7 +3832,7 @@ export struct MapPage {
               })
 
             Text('−')
-              .fontSize(22)
+              .fontSize(SIZE_ICON)
               .fontColor(this.mapReady === MapReadyState.READY ? COLOR_TEXT_PRIMARY : COLOR_TEXT_MUTED)
               .width(40)
               .height(40)
@@ -3977,7 +3968,8 @@ export struct MapPage {
             .borderRadius(SIZE_BUTTON_RADIUS)
             .textAlign(TextAlign.Center)
             .width('48%')
-            .height(32)
+            // 可点选项同样受"点击热区 ≥40vp"约束
+            .height(SIZE_ICON_TOUCH)
             .maxLines(1)
             .margin({ bottom: 6 })
             .onClick(() => {
@@ -4000,6 +3992,7 @@ export struct MapPage {
         .margin({ top: 8, bottom: 8 })
 
       // 实时路况开关（Map Kit 自带路况图层，默认开启）
+      // 开关本体 40×22，热区按 40vp 给：整行接点击，开关自己不参与命中测试。
       Row() {
         Text('实时路况')
           .fontSize(TEXT_CHIP_TIGHT)
@@ -4008,15 +4001,22 @@ export struct MapPage {
 
         Blank()
 
-        Toggle({ type: ToggleType.Switch, isOn: this.trafficOn })
-          .selectedColor(COLOR_ACCENT)
-          .width(40)
-          .height(22)
-          .onChange((isOn: boolean) => {
-            this.onToggleTraffic(isOn)
-          })
+        Row() {
+          Toggle({ type: ToggleType.Switch, isOn: this.trafficOn })
+            .selectedColor(COLOR_ACCENT)
+            .width(40)
+            .height(22)
+            .hitTestBehavior(HitTestMode.None)
+        }
+        .height(SIZE_ICON_TOUCH)
+        .alignItems(VerticalAlign.Center)
       }
       .width('100%')
+      .height(SIZE_ICON_TOUCH)
+      .alignItems(VerticalAlign.Center)
+      .onClick(() => {
+        this.onToggleTraffic(!this.trafficOn)
+      })
     }
     .width(152)
     .padding({ left: 10, right: 10, top: 10, bottom: 8 })
@@ -4188,13 +4188,13 @@ export struct MapPage {
         Blank()
 
         Text('✕')
-          .fontSize(TEXT_BODY)
+          .fontSize(SIZE_ICON)
           .fontColor(Color.White)
-          .width(36)
-          .height(36)
+          .width(SIZE_ICON_TOUCH)
+          .height(SIZE_ICON_TOUCH)
           .textAlign(TextAlign.Center)
           .backgroundColor(COLOR_SCRIM_LIGHT)
-          .borderRadius(18)
+          .borderRadius(SIZE_ICON_TOUCH / 2)
           .onClick(() => {
             this.closeShotViewer()
           })
@@ -4305,9 +4305,11 @@ export struct MapPage {
         Blank()
 
         Text('✕')
-          .fontSize(TEXT_CAPTION_SMALL)
+          .fontSize(SIZE_ICON)
           .fontColor(COLOR_TEXT_MUTED)
-          .padding({ left: 12, right: 2, top: 4, bottom: 4 })
+          .width(SIZE_ICON_TOUCH)
+          .height(SIZE_ICON_TOUCH)
+          .textAlign(TextAlign.Center)
           .onClick(() => {
             this.commentSheetVisible = false
           })
