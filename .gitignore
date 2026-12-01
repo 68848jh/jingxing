@@ -23,7 +23,6 @@ entry/nameCache.txt
 /.kunlunxiaozhi
 /crash.log
 __pycache__/
-/tools/.cache
 # 根目录随手 dump 的截图：snapshot_display + file recv 少给一次相对路径就会落到工程根，
 # 2026-11-26 一次清出 29 个（6 张 jpeg + 23 个 layout json，4.5MB），全是未跟踪文件。
 # json dump 名字任意（l1/m3/n5/p1…）没法安全加通配，只能靠把落点固定在 /.tmp_shots。
@@ -33,14 +32,17 @@ __pycache__/
 # 点位数据发布目录（含 1.6MB 数据副本与订正库，不进仓库）
 /data/
 
-# 订正导出文件：由服务器上的 admin.sqlite3 单向生成，只许服务端写。
-# 本地若存在同路径文件，scp -r docs 会把它推上去覆盖线上订正（2026-11-23 踩过一次）。
-/docs/camera_overrides.json
+# 内部文档与运维脚本：设计稿、运维手册、点位原始数据、发布记录、后台管理服务与部署脚本，
+# 以及由服务器 admin.sqlite3 单向生成的 camera_overrides.json（只许服务端写，本地若存在
+# 同路径文件，scp -r docs 会把它推上去覆盖线上订正，2026-11-23 踩过一次）。
+# 仓库是 public，只放客户端代码；这些仅本地保留，clone 下来不影响构建。
+/docs/
+/tools/
 
 # 根目录的 hdc dump（layout.json 之类）：emulator_tap.py 的落点，纯调试产物。
 # 根目录没有任何需要入库的 .json（配置都是 .json5），直接整类忽略。
 /*.json
 
 # 本机签名配置：含证书绝对路径与 hvigor 加密口令，仓库是 public，不入库。
-# 克隆后把 build-profile.example.json5 复制成 build-profile.json5，再按 docs/ops/证书签名-构建打包-AGC上传操作指南.md 填本机路径与口令。
+# 克隆后把 build-profile.example.json5 复制成 build-profile.json5，再填本机证书路径与口令。
 /build-profile.json5

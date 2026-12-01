@@ -31,17 +31,17 @@ entry/src/main/ets/
   services/     业务服务（点位数据、限行、路线搜索、收藏、账号…）
   models/       数据模型与内置点位基线
   utils/        主题常量、日志、诊断
-tools/          构建与自查脚本（提审前门禁、热区自查、判定口径真值库）
-docs/           设计、运维、法务与发布记录
 ```
+
+仓库只放客户端代码：设计文档、运维手册、点位原始数据与后台管理脚本均不在仓库内。
 
 ## 构建
 
 需要 DevEco Studio（含 HarmonyOS SDK 26.0.0）。
 
 1. 生成构建配置：`cp build-profile.example.json5 build-profile.json5`
-2. 在 `build-profile.json5` 的 `signingConfigs` 里填本机证书路径与口令
-   （步骤见 `docs/ops/证书签名-构建打包-AGC上传操作指南.md`）。仓库不存放任何签名材料。
+2. 在 `build-profile.json5` 的 `signingConfigs` 里填本机证书路径与口令。
+   仓库不存放任何签名材料。
 3. 构建：
 
 ```bash
@@ -54,16 +54,9 @@ hvigorw --mode module -p product=jingxing -p buildMode=release assembleHap --no-
 
 产物：`entry/build/<product>/outputs/<product>/entry-<product>-signed.hap`
 
-## 提审前自查
-
-```bash
-python tools/pre_release_check.py      # 11 项门禁：口径常量、判定、版本、隐私政策一致性
-python tools/audit_hit_area.py         # 可点控件热区是否 ≥40vp（需连接设备）
-```
-
 ## 合规
 
-- 隐私政策：`docs/legal/privacy-policy.md`（线上版本见 https://jingxingmap.top ）
+- 线上隐私政策：https://jingxingmap.top
 - 应用不申请方向传感器、不采集精确定位以外的个人信息，详见隐私政策。
 
 ## 许可
