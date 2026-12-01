@@ -34,7 +34,7 @@ export const SHOT_TIMEOUT_MS: number = 15000
  */
 export const SHOT_CACHE_MAX_COUNT: number = 200
 
-/** 服务端存放实景图的目录名，与 tools/admin_server.py 的 SHOT_DIR 保持一致 */
+/** 服务端存放实景图的目录名，需与服务端配置的 SHOT_DIR 保持一致 */
 export const SHOT_REMOTE_DIR: string = 'shots'
 
 /** 图片扩展名（服务端统一转 jpg） */

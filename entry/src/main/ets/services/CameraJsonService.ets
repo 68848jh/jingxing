@@ -14,7 +14,7 @@
  *   2026-11 格式调整：原 name 更名为 roadName，拍向独立为 captureDirection 字段，
  *   不再从名称里正则解析方向（旧的 normalizeDirection / isInsidePlaceName 等已删除）。
  * - captureDirection 异常项（空值 220 / 东西向 等 11 条）不在加载时补救，
- *   清单见 docs/points/captureDirection_异常清单.csv，由数据源后期修正。
+ *   清单见数据源侧的拍向异常清单，由数据源后期修正。
  * - 坐标系（CAMERA_JSON_COORD）：已上机验证为 GCJ02（与底图一致，
  *   直接绘制，无需对齐）。
  * - iconType 取值含义已与数据源核实：
@@ -426,7 +426,7 @@ export class CameraJsonService {
    *   - 空串 220 条：数据源未确认拍向，返回 undefined，调用方按"相关"保守处理；
    *   - 异常 11 条：东西向 / 南北向 / 北向北，返回 undefined。
    *
-   * 异常项清单见 docs/points/captureDirection_异常清单.csv，待数据源后期修正。
+   * 异常项清单见数据源侧的拍向异常清单，待数据源后期修正。
    * 这里不做"猜一个方向"的补救——宁可少算一个相关点位，也不伪造数据。
    */
   static resolveCaptureDirection(raw: string): string | undefined {

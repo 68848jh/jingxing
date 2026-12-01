@@ -4,7 +4,7 @@
 // hvigor 加密口令，仓库是 public，这些不能入库。真文件被 .gitignore 挡住。
 //
 // 用法：把本文件复制成 build-profile.json5，再补 signingConfigs 与本机路径。
-// 具体步骤见 docs/ops/证书签名-构建打包-AGC上传操作指南.md。
+// 具体步骤见内部运维文档（证书签名与 AGC 上传）。
 {
   "app": {
     // 签名段按本机情况填；未填时构建产出的是未签名包（不能安装、不能上架）

@@ -38,7 +38,7 @@ export interface CameraPoint {
   iconType: string
   /**
    * 抓拍方向（数据文件原始值，如 "南向北" / "南北双向" / ""）。
-   * 空串表示数据源未确认拍向——保留原值不在加载时改写，异常项见 docs/points/captureDirection_异常清单.csv。
+   * 空串表示数据源未确认拍向——保留原值不在加载时改写，异常项见数据源侧的拍向异常清单。
    * 归一与合法性判定统一在 CameraJsonService.resolveCaptureDirection 做。
    */
   captureDirection: string

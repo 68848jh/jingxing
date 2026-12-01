@@ -4,8 +4,8 @@
  * 【本文件现在的实际用途】只有地标库部分（BEIJING_LANDMARKS + landmarkPoint）
  * 还在被搜索功能使用（MapSearchActions 用它兜底"按地名找位置"）。
  * 下面的 parseViolationSms / parseLocationOnly / parseSharedPointText 三个解析函数
- * 目前**没有调用方**：短信解析改在后台录入时做（tools/admin_server.py 的
- * parse_violation_sms，规则与本文件一致，改动时两处一起改）。
+ * 目前**没有调用方**：短信解析改在后台录入时做（服务端 parse_violation_sms，
+ * 规则与本文件一致，改动时两处一起改）。
  *
  * 【能力边界，请诚实看待】
  * 系统地图服务（Map Kit）不提供中文地名 → 坐标的地理编码能力，

@@ -449,7 +449,7 @@ export function isRecentlyAdded(firstSeenAt: number | undefined, now: number): b
 /**
  * 坐标 → 点位稳定键。
  *
- * 【格式必须与后台一字不差】服务端 tools/admin_server.py 的 stable_key() 是
+ * 【格式必须与服务端一字不差】服务端 stable_key() 是
  * `'%.6f,%.6f' % (lng, lat)`：经度在前、6 位小数。这里少一位或多一位，
  * 实景图和评论就查不到，而且表现为"服务端明明有数据，App 就是没有"。
  */
