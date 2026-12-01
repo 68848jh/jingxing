@@ -4,6 +4,7 @@ import { VerifyStatus } from '../models/RoadModel'
 import { makeLogger } from '../utils/AppLog'
 import { dismissSelectedMarkerState, MarkerSelectionState } from './MapSelectionState'
 import { deferMapContentLoad, MapLifecycleHost } from './MapLifecycle'
+import { privacyConsentService } from '../services/PrivacyConsentService'
 
 const log = makeLogger('MapEngineBindings')
 
@@ -49,6 +50,14 @@ export function bindEngineCallbacks(page: MapPageBindingHost): void {
     }
     if (state === MapReadyState.READY) {
       deferMapContentLoad(page)
+      // 【隐私门禁】未同意隐私政策前不定位、也不弹首用提示。
+      // 地图就绪不等于可以取位置：定位图层与 autoLocate 都会驱动系统定位，
+      // 应用市场审核 7.5 判的是"同意前获取位置"（2026-12-02 被驳回过一次）。
+      // 同意后由 MapPage 的 @StorageProp('privacyAgreed') @Watch 补一次定位。
+      if (!privacyConsentService.isAgreed()) {
+        log.i('map ready, skip locate: privacy not agreed')
+        return
+      }
       // 静默定位：权限未授予时直接跳过，不弹申请框。
       // 应用市场审核 7.20：禁止首次启动时批量申请权限，
       // 权限申请只允许由用户主动触发（路线规划 / 导航等场景）。

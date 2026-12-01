@@ -19,6 +19,7 @@ import { abilityAccessCtrl, common, Permissions } from '@kit.AbilityKit'
 import { BusinessError } from '@kit.BasicServicesKit'
 import { hilog } from '@kit.PerformanceAnalysisKit'
 import { CoordSystem, GeoPoint } from '../models/MapDataSource'
+import { privacyConsentService } from './PrivacyConsentService'
 
 const DOMAIN: number = 0x0200
 const TAG: string = 'LocationService'
@@ -159,6 +160,17 @@ export class LocationService {
    */
   static async ensurePermission(context: common.Context, silent: boolean = false,
     target: LocationPermLevel = LocationPermLevel.APPROX): Promise<LocateResult | null> {
+    // 0. 【隐私门禁，必须放在最前面】用户同意隐私政策前，连"查权限状态"
+    //    都不做——审核 7.5 判的是"同意前获取个人信息/申请权限"，
+    //    这里是最外层唯一入口（getCurrentLocation 与导航流程都经过它）。
+    //    放在 isLocationEnabled 之前，是为了让未同意状态下不碰任何定位 API。
+    if (!privacyConsentService.isAgreed()) {
+      logi('permission check blocked: privacy not agreed')
+      return {
+        state: LocateState.DENIED,
+        message: '需先同意隐私政策'
+      }
+    }
     // 1. 先看定位总开关
     let enabled: boolean = false
     try {
@@ -252,6 +264,15 @@ export class LocationService {
    */
   static async getCurrentLocation(context: common.Context, silent: boolean = false,
     target: LocationPermLevel = LocationPermLevel.APPROX): Promise<LocateResult> {
+    // 【隐私门禁】与 ensurePermission 里的同一道闸，这里再挡一次：
+    // 万一将来有调用方绕过权限检查直接进来，也不会把位置发出去。
+    if (!privacyConsentService.isAgreed()) {
+      logi('getCurrentLocation blocked: privacy not agreed')
+      return {
+        state: LocateState.DENIED,
+        message: '需先同意隐私政策'
+      }
+    }
     const blocked: LocateResult | null = await LocationService.ensurePermission(context, silent, target)
     if (blocked !== null) {
       return blocked

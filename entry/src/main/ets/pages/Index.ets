@@ -10,11 +10,14 @@
  */
 
 import { common } from '@kit.AbilityKit'
+import { BusinessError } from '@kit.BasicServicesKit'
 import { MapPage } from './MapPage'
 import { FavoritesPage } from './FavoritesPage'
 import { MinePage } from './MinePage'
 import { BottomNavigation } from '../components/BottomNavigation'
+import { PrivacyConsentDialog } from '../components/PrivacyConsentDialog'
 import { COLOR_PAGE_BACKGROUND } from '../utils/AppTheme'
+import { privacyConsentService } from '../services/PrivacyConsentService'
 import { favoriteService } from '../services/FavoriteService'
 import { cameraShotService } from '../services/CameraShotService'
 import { routePlanModeService } from '../services/RoutePlanModeService'
@@ -46,8 +49,21 @@ struct Index {
   @State private favoritesVisited: boolean = false
   @State private mineVisited: boolean = false
 
+  /**
+   * 隐私政策同意状态（源在 PrivacyConsentService）。
+   * privacyReady 为 false 时状态还没读盘完成，此时不能判断要不要弹窗，
+   * 否则已同意的老用户每次启动都会被闪一下。
+   */
+  @StorageProp('privacyAgreed') privacyAgreed: boolean = false
+  @StorageProp('privacyReady') privacyReady: boolean = false
+
   aboutToAppear(): void {
     const ctx: common.Context = this.getUIContext().getHostContext() as common.Context
+    // 隐私同意状态必须最先读：地图页一创建就会问引擎"能不能定位"，
+    // 晚于它就等于默认按未同意处理（安全，但已同意用户会短暂不定位）。
+    privacyConsentService.init(ctx).catch((err: Object): void => {
+      console.error('privacy consent init failed: ' + String(err))
+    })
     // 地图就绪前只保留首屏直接依赖的三项轻量状态。
     routePlanModeService.init(ctx)
     permitStatusService.init(ctx)
@@ -119,6 +135,28 @@ struct Index {
       })
   }
 
+  /**
+   * 用户点了「同意并继续」。
+   *
+   * 这里只负责写状态，定位能力由 MapPage 的 @StorageProp('privacyAgreed')
+   * @Watch 恢复（引擎开蓝点 + 补一次静默定位 + 补首用提示）——不在两处重复触发，
+   * 否则会连发两次定位请求。
+   */
+  private acceptPrivacy(): void {
+    privacyConsentService.agree().catch((err: Object): void => {
+      console.error('persist privacy consent failed: ' + String(err))
+    })
+  }
+
+  /** 用户点了「不同意」：核心功能依赖位置，不做降级界面，直接退出。 */
+  private rejectPrivacy(): void {
+    // terminateSelf 挂在 UIAbilityContext 上，不是通用 Context
+    const ctx: common.UIAbilityContext = this.getUIContext().getHostContext() as common.UIAbilityContext
+    ctx.terminateSelf().catch((err: BusinessError) => {
+      console.error('terminate self failed: ' + JSON.stringify(err))
+    })
+  }
+
   private switchTab(index: number): void {
     if (index === this.selectedTab) {
       return
@@ -188,6 +226,19 @@ struct Index {
           this.switchTab(index)
         }
       })
+
+      // 【隐私门禁】未同意前全屏盖住，底部导航也点不到。
+      // 必须等 privacyReady：读盘完成前状态是 false，直接判断会误弹。
+      if (this.privacyReady && !this.privacyAgreed) {
+        PrivacyConsentDialog({
+          onAgree: (): void => {
+            this.acceptPrivacy()
+          },
+          onReject: (): void => {
+            this.rejectPrivacy()
+          }
+        })
+      }
     }
     .width('100%')
     .height('100%')

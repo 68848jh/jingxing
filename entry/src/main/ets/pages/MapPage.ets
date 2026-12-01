@@ -657,6 +657,16 @@ export struct MapPage {
   @StorageProp('appForeground') @Watch('onAppForegroundChanged') appForeground: boolean = true
 
   /**
+   * 用户是否已同意隐私政策。
+   *
+   * 【为什么地图页要盯这个值】同意前引擎把定位图层按关闭处理、也不发定位请求；
+   * 用户点「同意并继续」后，要靠这里把定位能力接回来——否则要等下次冷启动
+   * 才会定位，用户会以为"同意完还是定不到位"。
+   * 状态源在 PrivacyConsentService，写入时同步 AppStorage。
+   */
+  @StorageProp('privacyAgreed') @Watch('onPrivacyAgreedChanged') privacyAgreed: boolean = false
+
+  /**
    * 点位数据更新信号：Index 每日首次检查发现新数据后写入版本号。
    *
    * 【为什么用 @StorageProp + @Watch】Tabs 保活下 MapPage 不会重建，
@@ -1289,6 +1299,9 @@ export struct MapPage {
   aboutToAppear(): void {
     this.pageDisposed = false
     this.bindEngineCallbacks()
+    // 引擎的隐私门禁与本页保持同一初值：已同意过的用户不能因为这一层没同步
+    // 而丢了蓝点（引擎字段默认 false，只认显式写入）。
+    this.engine.setPrivacyAgreed(this.privacyAgreed)
     const appContext: common.Context = this.getUIContext().getHostContext() as common.Context
     prepareMapLifecycle(this, appContext)
     this.loadTrafficRule()
@@ -1608,6 +1621,12 @@ export struct MapPage {
    * 不再完全失败。
    */
   async autoLocate(silent: boolean = false): Promise<void> {
+    // 【隐私门禁】未同意隐私政策前不定位。LocationService 里还有一道闸，
+    // 这里先挡是为了不进入 locating 状态、也不给用户弹无意义的错误提示。
+    if (!this.privacyAgreed) {
+      logi('auto locate skipped: privacy not agreed')
+      return
+    }
     if (this.locating) {
       return
     }
@@ -1784,6 +1803,25 @@ export struct MapPage {
     if (!this.appForeground && (this.navActive || this.navTimer !== -1)) {
       stopNavTracking(this, false)
     }
+  }
+
+  /**
+   * 隐私政策同意状态变化。
+   *
+   * 同意前：引擎把定位图层按关闭处理，LocationService 也不发定位请求；
+   * 同意后：把状态写进引擎（恢复蓝点）+ 补一次静默定位 + 补首用提示。
+   * 这三步都是"同意之后才允许做的事"，所以统一挂在这个回调里。
+   */
+  private onPrivacyAgreedChanged(): void {
+    this.engine.setPrivacyAgreed(this.privacyAgreed)
+    if (!this.privacyAgreed) {
+      return
+    }
+    logi('privacy agreed, resume locate')
+    this.autoLocate(true).catch((err: Object): void => {
+      loge('autoLocate after consent threw: ' + sv(err))
+    })
+    this.maybeShowFirstUseTip()
   }
 
   /** 路线规划登录门槛：未登录就地提示并返回 false，调用方直接 return */

@@ -455,6 +455,15 @@ export class MapEngine {
    * 应用市场按"应用退后台禁止使用传感器"直接驳回（见 setForeground）。
    */
   private foreground: boolean = true
+  /**
+   * 用户是否已同意隐私政策。**初值必须是 false**。
+   *
+   * 定位图层不是纯视觉开关——setMyLocationEnabled(true) 会让 Map Kit 在
+   * mapservice 进程里持续取位置。用户同意隐私政策前打开它，等于"同意前
+   * 获取位置"，应用市场按审核 7.5 直接判严重违规（2026-12-02 被驳回过一次）。
+   * 同意后由页面调 setPrivacyAgreed(true) 恢复。
+   */
+  private privacyAgreed: boolean = false
   /** 圆点图标缓存（颜色 → PixelMap），密集点位复用同一份图标，不逐点重画 */
   private dotIconCache: Map<string, image.PixelMap> = new Map<string, image.PixelMap>()
   /**
@@ -594,8 +603,11 @@ export class MapEngine {
     // 【必须同时开 myLocationEnabled】只开 setMyLocationControlsEnabled(true)
     // 按钮会显示但点击没反应——SDK 内部要拿到定位图层开启状态才响应点击。
     // 未授予权限时调用 setMyLocationEnabled(true) 是安全的：不会自动弹框。
+    // 【隐私门禁】未同意隐私政策时不显示定位按钮。
+    // 控件本身不取位置，但未同意状态下界面里不该出现任何定位入口——
+    // 用户误点会触发权限申请，同样算"同意前申请权限"（审核 7.5）。
     try {
-      ctrl.setMyLocationControlsEnabled(true)
+      ctrl.setMyLocationControlsEnabled(this.privacyAgreed)
     } catch (err) {
       logw('setMyLocationControlsEnabled failed: ' + sv(err))
     }
@@ -2037,6 +2049,32 @@ export class MapEngine {
     logi('my location layer ' + (enabled ? 'on' : 'off'))
   }
 
+  /**
+   * 写入隐私政策同意状态并立刻重放定位图层。
+   *
+   * 同意前 applyMyLocationLayer 一直按关闭处理（不碰系统定位）；
+   * 同意后调这里一次，图层按用户原开关恢复，不需要页面另写一套恢复逻辑。
+   */
+  setPrivacyAgreed(agreed: boolean): void {
+    if (this.privacyAgreed === agreed) {
+      return
+    }
+    this.privacyAgreed = agreed
+    const ctrl = this.ctrl
+    if (ctrl === undefined) {
+      return
+    }
+    // 定位按钮与定位图层一起恢复/关闭：两者都是"同意后才允许出现"的能力
+    try {
+      ctrl.setMyLocationControlsEnabled(agreed)
+    } catch (err) {
+      logw('setMyLocationControlsEnabled on consent change failed: ' + sv(err))
+    }
+    this.applyMyLocationLayer(ctrl)
+    logi('privacy agreed=' + agreed + ', my location layer=' +
+      (this.myLocationLayerOn && this.foreground && agreed ? 'on' : 'off'))
+  }
+
   /** 退后台关闭定位图层，回前台按用户原开关恢复，避免后台持续定位。 */
   setForeground(foreground: boolean): void {
     if (this.foreground === foreground) {
@@ -2063,9 +2101,12 @@ export class MapEngine {
       (this.myLocationLayerOn && foreground ? 'on' : 'off'))
   }
 
-  /** 定位图层只在前台且用户开启时启用，样式始终不读取设备朝向。 */
+  /**
+   * 定位图层只在前台、用户开启、**且已同意隐私政策**时启用，样式始终不读取设备朝向。
+   * 三个条件缺一不可：privacyAgreed 是审核 7.5 的硬要求（见字段说明）。
+   */
   private applyMyLocationLayer(ctrl: map.MapComponentController): void {
-    const enabled: boolean = this.myLocationLayerOn && this.foreground
+    const enabled: boolean = this.myLocationLayerOn && this.foreground && this.privacyAgreed
     try {
       this.applyMyLocationStyle(ctrl)
       ctrl.setMyLocationEnabled(enabled)
