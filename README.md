@@ -54,11 +54,6 @@ hvigorw --mode module -p product=jingxing -p buildMode=release assembleHap --no-
 
 产物：`entry/build/<product>/outputs/<product>/entry-<product>-signed.hap`
 
-## 合规
-
-- 线上隐私政策：https://jingxingmap.top
-- 应用不申请方向传感器、不采集精确定位以外的个人信息，详见隐私政策。
-
 ## 许可
 
 个人项目，未声明开源许可；如需引用请先联系作者。
