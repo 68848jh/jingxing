@@ -40,3 +40,7 @@ __pycache__/
 # 根目录的 hdc dump（layout.json 之类）：emulator_tap.py 的落点，纯调试产物。
 # 根目录没有任何需要入库的 .json（配置都是 .json5），直接整类忽略。
 /*.json
+
+# 本机签名配置：含证书绝对路径与 hvigor 加密口令，仓库是 public，不入库。
+# 克隆后把 build-profile.example.json5 复制成 build-profile.json5，再按 docs/ops/证书签名-构建打包-AGC上传操作指南.md 填本机路径与口令。
+/build-profile.json5
