@@ -33,8 +33,6 @@ entry/src/main/ets/
   utils/        主题常量、日志、诊断
 ```
 
-仓库只放客户端代码：设计文档、运维手册、点位原始数据与后台管理脚本均不在仓库内。
-
 ## 构建
 
 需要 DevEco Studio（含 HarmonyOS SDK 26.0.0）。
