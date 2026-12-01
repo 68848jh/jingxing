@@ -562,6 +562,15 @@ export class CameraJsonService {
 /** 当前全局服务实例 */
 export const cameraJsonService: CameraJsonService = new CameraJsonService()
 
+/** 全量缓存分片构建的批大小：单批约 1~3ms，保证 UI 线程能插进点击与渲染帧 */
+const FULL_CACHE_BATCH: number = 200
+
+/**
+ * 视口内点位占比达到 1/N 时不再同步转换，改等分片构建。
+ * 城市全览首屏视口几乎覆盖全部点位，按视口过滤省不下工作量，转两遍更浪费。
+ */
+const IN_VIEW_DOMINANT_RATIO: number = 5
+
 /**
  * 内置数据集 + 数据文件点位的合并数据源。
  *
@@ -572,6 +581,8 @@ export class MergedCameraProvider implements MapMarkerProvider {
   readonly providerId: string = 'builtin_and_json_cameras'
   /** 合并结果缓存：点位在加载成功后不再变化，只构建一次（六千余条映射不重复做） */
   private mergedCache: MapMarkerData[] | null = null
+  /** 全量缓存构建中的任务：首屏与路线规划同时来请求时共享同一次构建，不重复转 */
+  private buildTask: Promise<MapMarkerData[] | null> | null = null
 
   isAvailable(): boolean {
     return true
@@ -579,9 +590,11 @@ export class MergedCameraProvider implements MapMarkerProvider {
 
   /**
    * 作废合并缓存。点位数据换了一版后必须调用，否则上图读到的还是旧数据。
+   * 同时丢掉进行中的构建任务：让新数据立刻重新开始构建，不必等旧任务跑完。
    */
   invalidate(): void {
     this.mergedCache = null
+    this.buildTask = null
   }
 
   async fetchMarkers(bounds: GeoBounds | null, zoom: number): Promise<MarkerFetchResult> {
@@ -592,19 +605,97 @@ export class MergedCameraProvider implements MapMarkerProvider {
       }
     }
     const cached: MapMarkerData[] | null = this.mergedCache
-    if (cached === null) {
-      const points: CameraPoint[] = cameraJsonService.getPoints()
-      const t0: number = Date.now()
-      const jsonMarkers: MapMarkerData[] = points.map((p: CameraPoint): MapMarkerData => {
-        return CameraJsonService.toMarkerData(p)
-      })
-      // 地图上图、搜索、路线途经比对共用这份数据，构建一次即全局一致
-      const merged: MapMarkerData[] = PUBLIC_CAMERA_MARKERS.concat(jsonMarkers)
-      this.mergedCache = merged
-      logi('[perf] merged provider build: ' + points.length + ' points, map=' + (Date.now() - t0) + 'ms')
-      return { markers: MergedCameraProvider.filterByBounds(merged, bounds), available: true }
+    if (cached !== null) {
+      return { markers: MergedCameraProvider.filterByBounds(cached, bounds), available: true }
     }
-    return { markers: MergedCameraProvider.filterByBounds(cached, bounds), available: true }
+
+    const points: CameraPoint[] = cameraJsonService.getPoints()
+    const inView: CameraPoint[] = bounds === null
+      ? points
+      : points.filter((p: CameraPoint): boolean => MergedCameraProvider.pointInBounds(p, bounds))
+
+    // 【视口覆盖大部分点位时等分片构建，不一次性同步转】
+    // 模型转换要拆路名（正则）、解析时间戳、判图标语义，六千余条实测几十到上百毫秒，
+    // 全压在 UI 线程上——这段时间任何点击都得排队，应用市场"点击响应时延"就是撞在这上面。
+    // 分片构建每批只占两三毫秒，UI 线程始终能插进点击与渲染帧；构建结果同时就是
+    // 全量缓存，搜索与路线比对随后直接命中，同一批点位不会转两遍。
+    if (bounds === null || inView.length * IN_VIEW_DOMINANT_RATIO >= points.length) {
+      const full: MapMarkerData[] | null = await this.buildFullCache(points)
+      if (full !== null) {
+        return { markers: MergedCameraProvider.filterByBounds(full, bounds), available: true }
+      }
+      // 构建被作废（构建期间数据换版）：退回同步转换，保证本次请求拿到正确结果
+    }
+
+    // 视口内点位不多（放大到街区）：同步转这点量是几毫秒，比等分片更快
+    const t0: number = Date.now()
+    const jsonMarkers: MapMarkerData[] = inView.map((p: CameraPoint): MapMarkerData => {
+      return CameraJsonService.toMarkerData(p)
+    })
+    logi('[perf] first render convert: ' + inView.length + '/' + points.length + ' points, '
+      + (Date.now() - t0) + 'ms')
+    // 后台补齐全量缓存：搜索与路线途经比对读的是全量，不能只有视口内这一点
+    this.buildFullCache(points).catch((err: Object): void => {
+      logw('build full cache rejected: ' + String(err))
+    })
+    return {
+      markers: MergedCameraProvider.filterByBounds(PUBLIC_CAMERA_MARKERS.concat(jsonMarkers), bounds),
+      available: true
+    }
+  }
+
+  /**
+   * 分片构建全量合并缓存，返回合并后的全量点位。
+   *
+   * 每批 {@link FULL_CACHE_BATCH} 个点后让出一次宏任务：单批约 1~3ms，
+   * UI 线程始终能插进点击与渲染。构建期间数据若被换掉（每日更新走
+   * reload + invalidate），按点位数组引用判定并丢弃本次结果，不覆盖新缓存。
+   * 构建被丢弃时返回 null，由调用方决定怎么兜底。
+   */
+  private buildFullCache(points: CameraPoint[]): Promise<MapMarkerData[] | null> {
+    const existing: Promise<MapMarkerData[] | null> | null = this.buildTask
+    if (existing !== null) {
+      return existing
+    }
+    const task: Promise<MapMarkerData[] | null> = this.doBuildFullCache(points)
+    this.buildTask = task
+    task.catch((err: Object): void => {
+      logw('build full marker cache failed: ' + String(err))
+    }).finally(() => {
+      if (this.buildTask === task) {
+        this.buildTask = null
+      }
+    })
+    return task
+  }
+
+  private async doBuildFullCache(points: CameraPoint[]): Promise<MapMarkerData[] | null> {
+    const out: MapMarkerData[] = PUBLIC_CAMERA_MARKERS.slice()
+    for (let i = 0; i < points.length; i += FULL_CACHE_BATCH) {
+      const end: number = Math.min(i + FULL_CACHE_BATCH, points.length)
+      for (let j = i; j < end; j++) {
+        out.push(CameraJsonService.toMarkerData(points[j]))
+      }
+      // 让出到宏任务：只 await 微任务交不回渲染帧，必须走 setTimeout
+      await new Promise<void>((resolve: () => void) => {
+        setTimeout(() => {
+          resolve()
+        }, 0)
+      })
+    }
+    if (cameraJsonService.getPoints() !== points) {
+      logi('[perf] merged cache discarded: data replaced during build')
+      return null
+    }
+    this.mergedCache = out
+    logi('[perf] merged cache built: ' + out.length + ' markers')
+    return out
+  }
+
+  /** 原始点位是否落在视口内（只读 lat/lng，不构建模型） */
+  private static pointInBounds(p: CameraPoint, bounds: GeoBounds): boolean {
+    return p.lat >= bounds.southwest.latitude && p.lat <= bounds.northeast.latitude &&
+      p.lng >= bounds.southwest.longitude && p.lng <= bounds.northeast.longitude
   }
 
   /**
