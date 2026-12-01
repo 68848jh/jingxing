@@ -79,6 +79,16 @@ struct Index {
     setTimeout((): void => {
       this.checkCameraDataUpdate()
     }, 1000)
+
+    // 【次级 Tab 预创建】懒创建省下的是启动时延，代价全压到"第一次点收藏/我的"那一下
+    // （整帧要建页 + 布局，实测 36ms，明显比点完就出画面慢一档）。
+    // 首帧早过了再补，启动和点击两头都不吃亏；两页分两次建，避免合成一个大任务。
+    setTimeout((): void => {
+      this.favoritesVisited = true
+    }, 3000)
+    setTimeout((): void => {
+      this.mineVisited = true
+    }, 3400)
   }
 
   /**

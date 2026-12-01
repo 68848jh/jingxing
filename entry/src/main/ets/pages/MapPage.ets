@@ -53,6 +53,7 @@ import { onboardingTipService } from '../services/OnboardingTipService'
 import { MarkerInfoCard } from '../components/MarkerInfoCard'
 import { RoutePanel } from '../components/RoutePanel'
 import { NavPanel } from '../components/NavPanel'
+import { CameraFilterChips } from '../components/CameraFilterChips'
 import {
   BEIJING_CENTER,
   BEIJING_ZOOM,
@@ -62,9 +63,7 @@ import {
   zoomLabel
 } from '../map/MapEngine'
 import {
-  CAMERA_FILTERS,
   CameraFilterKind,
-  cameraFilterLabel,
   CoordSystem,
   GeoPoint,
   MapMarkerData,
@@ -612,8 +611,13 @@ export struct MapPage {
    */
   markerCount: number = 0
 
-  // 摄像头类别筛选（全部展示 / 仅进京证 / 仅高峰期 / 仅六环内）
-  @State cameraFilter: CameraFilterKind = CameraFilterKind.ALL
+  /**
+   * 摄像头类别筛选（全部展示 / 仅进京证 / 仅高峰期 / 仅六环内）。
+   *
+   * 【选中态不在这里】它归 CameraFilterChips 自己持有：这个字段原来写成 @State，
+   * 点一下 chip 就把本页四千多行的 build() 整棵重跑（实测 JS 19ms）。
+   * 这里只负责把选中的类别转给地图引擎。
+   */
 
   // 地图图层（Map Kit 自带底图类型切换）
   /** 图层面板是否展开 */
@@ -1667,12 +1671,12 @@ export struct MapPage {
    * 筛选会重建全部点位标记，先收起信息卡避免引用已被筛掉的标记。
    */
   private onCameraFilter(filter: CameraFilterKind): void {
-    if (this.cameraFilter === filter) {
-      return
-    }
-    this.cameraFilter = filter
     dismissSelectedMarkerState(this)
-    this.engine.setCameraFilter(filter)
+    // 点位重建会整层替换聚合图元（上千条图元增删），放到下一轮任务里做：
+    // 点击这一帧只出 chip 高亮，用户感知的响应不被重建拖住。
+    setTimeout(() => {
+      this.engine.setCameraFilter(filter)
+    }, 0)
   }
 
   /**
@@ -3483,26 +3487,13 @@ export struct MapPage {
         // 接管注意力，收起一行用户不会失去上下文。
         if (!this.searchExpanded) {
           // 筛选 chips：与胶囊同高同圆角，紧跟在搜索右侧。
-          // 高度 40 = 点击热区下限（40vp×40vp），比原来 32 高一档，
-          // 与左侧搜索胶囊等高，一行看起来是同一排控件。
-          Row({ space: 6 }) {
-            ForEach(CAMERA_FILTERS, (filter: CameraFilterKind) => {
-              Text(cameraFilterLabel(filter))
-                .fontSize(TEXT_CHIP_TIGHT)
-                .fontColor(this.cameraFilter === filter ? COLOR_TEXT_BRAND_BUTTON : COLOR_TEXT_SECONDARY)
-                .backgroundColor(this.cameraFilter === filter ? COLOR_ACCENT : COLOR_BUTTON_BACKGROUND)
-                .borderRadius(SIZE_BUTTON_RADIUS)
-                .textAlign(TextAlign.Center)
-                .layoutWeight(1)
-                .height(SIZE_ICON_TOUCH)
-                .maxLines(1)
-                .padding({ left: 2, right: 2 })
-                .onClick(() => {
-                  this.onCameraFilter(filter)
-                })
-            }, (filter: CameraFilterKind) => filter)
-          }
-          .layoutWeight(1)
+          // 单独成组件（选中态也归它自己），点击只重建这一行，不带动整页 build()。
+          CameraFilterChips({
+            onSelect: (filter: CameraFilterKind) => {
+              this.onCameraFilter(filter)
+            }
+          })
+            .layoutWeight(1)
         }
       }
       .width('100%')

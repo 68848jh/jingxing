@@ -76,6 +76,14 @@ export function replaceShotPreview(state: MarkerSelectionState,
 
 /** 所有清空/换点入口统一收口：作废旧解码、关闭预览并释放预览图。 */
 export function dismissSelectedMarkerState(state: MarkerSelectionState): void {
+  // 【空态直接返回】这个函数挂在几乎每个点击入口前面（筛选、清空搜索、切页…），
+  // 没有选中点位时再写一遍这十来个 @State，等于让整页 build() 白跑一次。
+  // 有选中态或预览图时才需要真正清理。
+  const dirty: boolean = state.selectedMarker !== null || state.shotViewerVisible ||
+    state.selectedMarkerHasShot || state.shotViewerPixel !== undefined
+  if (!dirty) {
+    return
+  }
   state.shotLoadSeq += 1
   state.shotViewerLoadSeq += 1
   state.shotViewerVisible = false
