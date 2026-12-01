@@ -11,8 +11,8 @@
  * 版本号规则见内部运维文档。
  *
  * 【隐私政策已改为应用内正文】不再依赖 AGC 协议服务（改一句话要登后台太麻烦）。
- * 正文是自动生成的：源文件 docs/legal/privacy-policy.md → tools/export_legal.py
- * → config/PrivacyPolicy.generated.ets，同一份源还生成 docs/legal/privacy.html
+ * 正文是自动生成的：隐私政策源文件 → export_legal.py
+ * → config/PrivacyPolicy.generated.ets，同一份源还生成 HTML
  * 上传到服务器给应用市场审核。**不要手改 generated 文件。**
  */
 
@@ -212,7 +212,7 @@ const AGREEMENT_ENTRY: SettingEntry = {
 /**
  * 隐私政策
  *
- * 正文由 tools/export_legal.py 从 docs/legal/privacy-policy.md 生成
+ * 正文由 export_legal.py 从隐私政策源文件生成
  * （config/PrivacyPolicy.generated.ets），与用户协议共用 SettingPage。
  * 改条款改 Markdown 再跑脚本，发版即生效。
  */

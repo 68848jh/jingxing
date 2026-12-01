@@ -54,7 +54,7 @@ export interface CameraPoint {
   edittime: string
   /**
    * 首次抓到该点位的日期（如 "2026-11-11"）。
-   * 由 tools/fetch-cameras.py 在第一次见到该坐标时写入，之后每次抓取原样保留，
+   * 由数据源抓取脚本在第一次见到该坐标时写入，之后每次抓取原样保留，
    * 是「最近新增」标识的唯一依据。老数据（脚本引入该字段之前）为空串。
    */
   firstSeenAt: string

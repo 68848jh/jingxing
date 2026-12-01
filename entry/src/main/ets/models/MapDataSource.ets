@@ -522,7 +522,7 @@ export interface MapMarkerData {
    *
    * 【为什么独立于 updatedAt】updatedAt 是源站记录的更新/核实时间，
    * 老点位被源站重新编辑过也会变新；而 firstSeenAt 只在抓取脚本第一次
-   * 见到该坐标时写入，之后一直保留（见 tools/fetch-cameras.py）。
+   * 见到该坐标时写入，之后一直保留（见数据源抓取脚本）。
    * 只有后者才能回答"这个点位是不是最近才出现的"。
    *
    * 0 表示无此信息（老数据还没跑过带 firstSeenAt 的抓取脚本），此时不显示标识。
