@@ -650,6 +650,7 @@ struct FeedbackPage {
       .layoutWeight(1)
       .scrollBar(BarState.Off)
       .align(Alignment.Top)
+      .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true })
 
       // ==================== 底部操作（仅反馈段） ====================
       // 固定在底部：描述写长了也要能一眼看到主按钮，不用滚到最底下找

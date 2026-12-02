@@ -961,7 +961,8 @@ export struct MinePage {
     .height('100%')
     .align(Alignment.Top)
     .scrollBar(BarState.Off)
-    // 始终带阻尼回弹：内容不满一屏时也能拉动，满屏时是正常惯性滚动
-    .edgeEffect(EdgeEffect.Spring)
+    // 始终带阻尼回弹：内容不满一屏时也能拉动，满屏时是正常惯性滚动。
+    // alwaysEnabled 必须显式开：默认只在可滚动时才回弹，而"我的"页内容常常不满一屏。
+    .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true })
   }
 }

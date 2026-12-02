@@ -4387,6 +4387,8 @@ export struct MapPage {
         .width('100%')
         .padding({ left: 16, right: 16 })
         .scrollBar(BarState.Off)
+        // 评论少于一屏时也能拉出回弹：边界反馈是上架 UX 检测项
+        .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true })
         // 滑到底自动续一页。用 id 游标，新评论插进来也不会重复或漏条
         .onReachEnd(() => {
           this.loadMoreComments()

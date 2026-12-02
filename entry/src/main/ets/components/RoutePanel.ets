@@ -1736,6 +1736,8 @@ export struct RoutePanel {
       || this.loading || this.message !== '' ? 0 : 1)
     .scrollBar(BarState.Off)
     .align(Alignment.Top)
+    // 内容不足一屏时也能拉出回弹：边界反馈是上架 UX 检测项
+    .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true })
   }
 
   // ==============================

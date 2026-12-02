@@ -247,18 +247,26 @@ export struct RouteHistoryView {
         }
 
         if (this.items.length === 0) {
-          Column() {
-            Text('还没有规划过路线')
-              .fontSize(TEXT_CAPTION + 1)
-              .fontColor(COLOR_TEXT_SECONDARY)
-            Text('在地图上选一个终点，规划一次就会记在这里')
-              .fontSize(TEXT_CAPTION_SMALL)
-              .fontColor(COLOR_TEXT_MUTED)
-              .margin({ top: 6 })
+          // 空态也必须能拉出回弹：列表不存在时页面上没有任何可滚容器，
+          // 手指下滑一点反馈都没有，正是上架 UX 检测项「滑动过界反馈」判不过的形态。
+          Scroll() {
+            Column() {
+              Text('还没有规划过路线')
+                .fontSize(TEXT_CAPTION + 1)
+                .fontColor(COLOR_TEXT_SECONDARY)
+              Text('在地图上选一个终点，规划一次就会记在这里')
+                .fontSize(TEXT_CAPTION_SMALL)
+                .fontColor(COLOR_TEXT_MUTED)
+                .margin({ top: 6 })
+            }
+            .width('100%')
+            .padding({ top: 60 })
+            .alignItems(HorizontalAlign.Center)
           }
           .width('100%')
-          .padding({ top: 60 })
-          .alignItems(HorizontalAlign.Center)
+          .layoutWeight(1)
+          .scrollBar(BarState.Off)
+          .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true })
         } else {
           List({ space: 0 }) {
             ForEach(this.items, (item: RouteHistoryItem) => {
@@ -270,6 +278,8 @@ export struct RouteHistoryView {
           .width('100%')
           .layoutWeight(1)
           .scrollBar(BarState.Off)
+          // 规划历史为空或不满一屏时也能拉出回弹：边界反馈是上架 UX 检测项
+          .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true })
         }
       }
       .width('100%')

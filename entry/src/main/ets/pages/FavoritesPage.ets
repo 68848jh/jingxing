@@ -344,16 +344,30 @@ export struct FavoritesPage {
           }
           .width('calc(100% - ' + (SPACE_PAGE_PADDING * 2) + 'vp)')
           .layoutWeight(1)
+          // 收藏为空或不满一屏时也能拉出回弹：边界反馈是上架 UX 检测项
+          .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true })
           .margin({
             left: SPACE_PAGE_PADDING,
             right: SPACE_PAGE_PADDING
           })
         } else {
-          EmptyState({
-            icon: '☆',
-            title: '暂时没有收藏内容',
-            description: '在地图上点开摄像头详情，或长按地图选点，即可加入收藏'
-          })
+          // 空态也必须能拉出回弹：列表不存在时页面上没有任何可滚容器，
+          // 手指下滑一点反馈都没有，正是上架 UX 检测项「滑动过界反馈」判不过的形态。
+          Scroll() {
+            Column() {
+              EmptyState({
+                icon: '☆',
+                title: '暂时没有收藏内容',
+                description: '在地图上点开摄像头详情，或长按地图选点，即可加入收藏'
+              })
+            }
+            .width('100%')
+            .height('100%')
+          }
+          .width('100%')
+          .layoutWeight(1)
+          .scrollBar(BarState.Off)
+          .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true })
         }
       }
       .width('100%')

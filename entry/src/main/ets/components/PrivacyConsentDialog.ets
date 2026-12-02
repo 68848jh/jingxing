@@ -81,7 +81,7 @@ export struct PrivacyConsentDialog {
 
         // 退出后果写在正文里而不是按钮上：用户点「不同意」前就知道会退出，不会误以为
         // 闪退；审核看交互时也能直接看到预期行为说明，不必靠猜。
-        Text('如不同意本隐私政策，将无法使用核心服务并退出应用。')
+        Text('如不同意本隐私政策，将无法使用应用功能并退出应用。')
           .fontSize(TEXT_BODY)
           .fontColor(COLOR_TEXT_SECONDARY)
           .lineHeight(22)
