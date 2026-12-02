@@ -72,17 +72,19 @@ export struct PrivacyConsentDialog {
           .fontWeight(FontWeight.Bold)
           .fontColor(COLOR_TEXT_PRIMARY)
 
-        Text('为了在地图上标出你的位置、规划路线并提示沿途点位，京行地图需要获取你的位置信息' +
+        Text('为了在地图上标出你的位置、规划路线并提示沿途点位，京行需要获取你的位置信息' +
           '（大致位置与精确位置）。在你点击「同意并继续」之前，应用不会获取任何位置信息，' +
           '也不会申请定位权限。')
           .fontSize(TEXT_BODY)
           .fontColor(COLOR_TEXT_SECONDARY)
           .lineHeight(22)
 
-        Text('点位数据为公开信息整理，不含你的个人信息。')
-          .fontSize(TEXT_CAPTION)
-          .fontColor(COLOR_TEXT_MUTED)
-          .lineHeight(19)
+        // 退出后果写在正文里而不是按钮上：用户点「不同意」前就知道会退出，不会误以为
+        // 闪退；审核看交互时也能直接看到预期行为说明，不必靠猜。
+        Text('如不同意本隐私政策，将无法使用核心服务并退出应用。')
+          .fontSize(TEXT_BODY)
+          .fontColor(COLOR_TEXT_SECONDARY)
+          .lineHeight(22)
 
         // 协议入口：整行 40vp 热区（上架检测要求点击热区不小于 40vp×40vp）
         Row() {
