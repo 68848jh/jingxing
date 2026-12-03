@@ -356,6 +356,7 @@ struct SettingsMenuPage {
                 .fontColor(COLOR_TEXT_MUTED)
                 .height(SIZE_ICON_TOUCH)
                 .textAlign(TextAlign.Center)
+                .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
                 .onClick(() => {
                   this.openIcp()
                 })

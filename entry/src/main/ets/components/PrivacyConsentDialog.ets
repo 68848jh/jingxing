@@ -94,6 +94,7 @@ export struct PrivacyConsentDialog {
         }
         .height(SIZE_ICON_TOUCH)
         .alignItems(VerticalAlign.Center)
+        .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
         .onClick(() => {
           this.openPolicy()
         })

@@ -51,6 +51,7 @@ export struct FirstUseTip {
           .padding({ left: 16, right: 16, top: 7, bottom: 7 })
           .backgroundColor(COLOR_BUTTON_BACKGROUND)
           .borderRadius(SIZE_BUTTON_RADIUS)
+          .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
           .onClick((): void => {
             this.onDismiss()
           })

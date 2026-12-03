@@ -229,6 +229,7 @@ export struct RouteHistoryView {
           .padding({ left: 14, right: 14, top: 6, bottom: 6 })
           .backgroundColor(COLOR_BUTTON_BACKGROUND)
           .borderRadius(SIZE_BUTTON_RADIUS)
+          .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
           .onClick(() => {
             this.replan(item)
           })
@@ -258,6 +259,7 @@ export struct RouteHistoryView {
               .fontSize(TEXT_CAPTION_SMALL - 1)
               .fontColor(COLOR_TEXT_MUTED)
               .padding({ left: 10, right: 4, top: 4, bottom: 4 })
+              .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
               .onClick(() => {
                 this.confirmClearAll()
               })

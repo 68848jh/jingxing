@@ -749,6 +749,7 @@ export struct RoutePanel {
             .backgroundColor(COLOR_BUTTON_BACKGROUND)
             .borderRadius(SIZE_BUTTON_RADIUS)
             .margin({ left: 5 })
+            .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
             .onClick(() => {
               this.onConfirmEndpoint(which, this.editDraft)
             })
@@ -760,6 +761,7 @@ export struct RoutePanel {
             .height(SIZE_ICON_TOUCH)
             .textAlign(TextAlign.Center)
             .margin({ left: 1 })
+            .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
             .onClick(() => {
               this.onCancelEdit()
             })
@@ -785,6 +787,7 @@ export struct RoutePanel {
               .padding({ left: 10, right: 10, top: 5, bottom: 5 })
               .backgroundColor(COLOR_BUTTON_BACKGROUND)
               .borderRadius(SIZE_BUTTON_RADIUS)
+              .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
               .onClick(() => {
                 this.onEditEndpoint(which)
               })
@@ -811,6 +814,7 @@ export struct RoutePanel {
             }
             .width('100%')
             .padding({ left: 26, top: 7, bottom: 7 })
+            .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
             .onClick(() => {
               this.onUseMyLocation()
             })
@@ -837,6 +841,7 @@ export struct RoutePanel {
               }
               .width('100%')
               .padding({ left: 26, top: 7, bottom: 7 })
+              .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
               .onClick(() => {
                 // 先把选中的文字落进草稿，再提交，保证输入框与最终生效值一致
                 this.editDraft = s
@@ -880,6 +885,7 @@ export struct RoutePanel {
         .height(SIZE_ICON_TOUCH)
         .textAlign(TextAlign.Center)
         .margin({ left: 4 })
+        .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
         .onClick(() => {
           if (isVia) {
             this.onRemoveViaWaypoint(index)
@@ -953,6 +959,7 @@ export struct RoutePanel {
       .width('100%')
       .alignItems(VerticalAlign.Center)
       .padding({ top: 5, bottom: 5 })
+      .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
       .onClick(() => {
         this.permitRowExpanded = !this.permitRowExpanded
       })
@@ -971,6 +978,7 @@ export struct RoutePanel {
               .border({ width: 0.5, color: COLOR_BORDER_TEXT })
               // 未开放的档位置灰：降低不透明度 + 点击直接 return
               .opacity(spec.selectable ? 1 : 0.4)
+              .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
               .onClick(() => {
                 if (!spec.selectable) {
                   return
@@ -1066,6 +1074,7 @@ export struct RoutePanel {
           .borderRadius(SIZE_ICON_TOUCH / 2)
           .backgroundColor(COLOR_BUTTON_BACKGROUND)
           .margin({ right: 8 })
+          .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
           .onClick(() => {
             this.onSwapEndpoints()
           })
@@ -1083,6 +1092,7 @@ export struct RoutePanel {
         .justifyContent(FlexAlign.Center)
         .borderRadius(SIZE_ICON_TOUCH / 2)
         .backgroundColor(COLOR_BUTTON_BACKGROUND)
+        .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
         .onClick(() => {
           this.onClose()
         })
@@ -1232,6 +1242,7 @@ export struct RoutePanel {
         .height(SIZE_ICON_TOUCH)
         .justifyContent(FlexAlign.Center)
         .margin({ right: 2 })
+        .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
         .onClick(() => {
           if (!this.routeFavorited) {
             this.onFavoriteRoute()
@@ -1311,6 +1322,7 @@ export struct RoutePanel {
       radius: SIZE_BUTTON_RADIUS + 2
     })
     .margin({ top: index === 0 ? 2 : 0, bottom: 8 })
+    .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
     .onClick(() => {
       if (index !== this.selectedIndex) {
         this.onSelectRoute(index)
@@ -1614,6 +1626,7 @@ export struct RoutePanel {
               }
               .width('100%')
               .alignItems(VerticalAlign.Center)
+              .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
               .onClick(() => {
                 this.cameraListExpanded = !this.cameraListExpanded
               })
@@ -1669,6 +1682,7 @@ export struct RoutePanel {
           .width('100%')
           .alignItems(VerticalAlign.Center)
           .padding({ top: 8, bottom: 8 })
+          .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
           .onClick(() => {
             this.toggleNotes()
           })
@@ -1761,6 +1775,7 @@ export struct RoutePanel {
           .padding({ top: 11, bottom: 11 })
           .backgroundColor(COLOR_ACCENT)
           .borderRadius(SIZE_BUTTON_RADIUS)
+          .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
           .onClick(() => {
             this.onStartPlan()
           })
@@ -1788,6 +1803,7 @@ export struct RoutePanel {
             .padding({ top: 11, bottom: 11 })
             .backgroundColor(COLOR_ACCENT)
             .borderRadius(SIZE_BUTTON_RADIUS)
+            .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
             .onClick(() => {
               this.onStartPlan()
             })
@@ -1803,6 +1819,7 @@ export struct RoutePanel {
           .padding({ top: 11, bottom: 11 })
           .borderRadius(SIZE_BUTTON_RADIUS)
           .border({ width: 0.5, color: COLOR_ACCENT })
+          .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
           .onClick(() => {
             this.onRetryDetour()
           })
@@ -1819,6 +1836,7 @@ export struct RoutePanel {
           .padding({ top: 11, bottom: 11 })
           .backgroundColor(COLOR_ACCENT)
           .borderRadius(SIZE_BUTTON_RADIUS)
+          .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
           .onClick(() => {
             this.onStartPlan()
           })
@@ -1834,6 +1852,7 @@ export struct RoutePanel {
             .padding({ top: 11, bottom: 11 })
             .backgroundColor(COLOR_ACCENT)
             .borderRadius(SIZE_BUTTON_RADIUS)
+            .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
             .onClick(() => {
               this.onStartNavi()
             })
@@ -1846,6 +1865,7 @@ export struct RoutePanel {
             .padding({ top: 11, bottom: 11 })
             .borderRadius(SIZE_BUTTON_RADIUS)
             .border({ width: 0.5, color: COLOR_ACCENT })
+            .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
             .onClick(() => {
               this.onPetalNavi()
             })

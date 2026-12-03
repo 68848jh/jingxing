@@ -181,6 +181,7 @@ export struct FavoritesPage {
     .backgroundColor(COLOR_STATUS_ERROR)
     .borderRadius(SIZE_CARD_RADIUS)
     .justifyContent(FlexAlign.End)
+    .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
     .onClick(() => {
       this.onRemove(item)
     })
@@ -211,6 +212,7 @@ export struct FavoritesPage {
             .height(SIZE_ICON_TOUCH)
             .backgroundColor(this.topTab === 0 ? COLOR_ACCENT : Color.Transparent)
             .borderRadius(SIZE_BUTTON_RADIUS)
+            .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
             .onClick(() => {
               this.topTab = 0
             })
@@ -224,6 +226,7 @@ export struct FavoritesPage {
             .height(SIZE_ICON_TOUCH)
             .backgroundColor(this.topTab === 1 ? COLOR_ACCENT : Color.Transparent)
             .borderRadius(SIZE_BUTTON_RADIUS)
+            .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
             .onClick(() => {
               this.topTab = 1
             })
@@ -276,6 +279,7 @@ export struct FavoritesPage {
                           .backgroundColor(COLOR_CARD_BACKGROUND)
                           .borderRadius(SIZE_BUTTON_RADIUS)
                           .border({ width: 0.5, color: COLOR_ACCENT })
+                          .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
                           .onClick(() => {
                             this.jumpToMap(item, PendingFocusAction.LOCATE)
                           })
@@ -289,6 +293,7 @@ export struct FavoritesPage {
                             .borderRadius(SIZE_BUTTON_RADIUS)
                             .border({ width: 0.5, color: COLOR_ACCENT })
                             .margin({ left: 8 })
+                            .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
                             .onClick(() => {
                               this.jumpToMap(item, PendingFocusAction.PLAN_ROUTE)
                             })
@@ -302,6 +307,7 @@ export struct FavoritesPage {
                           .borderRadius(SIZE_BUTTON_RADIUS)
                           .border({ width: 0.5, color: COLOR_STATUS_SUCCESS })
                           .margin({ left: 8 })
+                          .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
                           .onClick(() => {
                             // 路线收藏走"直接开跑"，地点/点位收藏仍走原逻辑
                             if (item.type === FavoriteType.ROUTE) {
@@ -322,6 +328,7 @@ export struct FavoritesPage {
                     .fontSize(TEXT_CAPTION_SMALL)
                     .fontColor(COLOR_STATUS_ERROR)
                     .padding({ left: 12, right: 4, top: 8, bottom: 8 })
+                    .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
                     .onClick(() => {
                       this.onRemove(item)
                     })

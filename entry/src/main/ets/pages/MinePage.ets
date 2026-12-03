@@ -592,6 +592,7 @@ export struct MinePage {
       // 卡片内按钮都在"标题 + 说明"之下，统一留上间距；
       // 写在 Builder 里而不是逐个调用点补，省得有的地方补了有的地方忘。
       .margin({ top: 12 })
+      .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
       .onClick(onTap)
   }
 
@@ -630,6 +631,7 @@ export struct MinePage {
                     .fontSize(TEXT_NAV)
                     .fontColor(COLOR_ACCENT)
                     .padding({ left: 6, right: 6, top: 4, bottom: 4 })
+                    .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
                     .onClick(() => {
                       this.requestProfile()
                     })
@@ -669,6 +671,7 @@ export struct MinePage {
                 .width(SIZE_ICON_TOUCH)
                 .height(SIZE_ICON_TOUCH)
                 .textAlign(TextAlign.Center)
+                .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
                 .onClick(() => {
                   this.clearLoginTip()
                 })
@@ -736,6 +739,7 @@ export struct MinePage {
               .height(SIZE_ICON_TOUCH)
               .justifyContent(FlexAlign.Center)
               .alignItems(VerticalAlign.Center)
+              .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
               .onClick(() => {
                 this.toggleAgreement(!this.agreementAccepted)
               })
@@ -884,6 +888,7 @@ export struct MinePage {
                 .justifyContent(FlexAlign.Center)
                 .borderRadius(SIZE_BUTTON_RADIUS)
                 .backgroundColor(spec.value === this.routePlanMode ? COLOR_ACCENT_FILL : COLOR_BUTTON_BACKGROUND)
+                .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
                 .onClick(() => {
                   this.selectMode(spec.value)
                 })

@@ -4488,6 +4488,7 @@ export struct MapPage {
         Text('举报')
           .fontSize(TEXT_CAPTION_SMALL - 1)
           .fontColor(COLOR_TEXT_MUTED)
+          .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
           .onClick(() => {
             this.reportComment(item)
           })

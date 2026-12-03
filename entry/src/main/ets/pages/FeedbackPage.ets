@@ -353,6 +353,7 @@ struct FeedbackPage {
           .layoutWeight(1)
           .borderRadius(SIZE_BUTTON_RADIUS - 3)
           .backgroundColor(this.tab === item.key ? COLOR_CARD_BACKGROUND : Color.Transparent)
+          .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
           .onClick(() => {
             this.tab = item.key
           })
@@ -404,6 +405,7 @@ struct FeedbackPage {
             .textAlign(TextAlign.Center)
             .borderRadius(SIZE_BUTTON_RADIUS - 4)
             .border({ width: 0.5, color: COLOR_DIVIDER })
+            .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
             .onClick(() => {
               this.copyGroupNumber()
             })
@@ -518,6 +520,7 @@ struct FeedbackPage {
                   .backgroundColor(this.selectedType === item.key ? COLOR_ACCENT : COLOR_CARD_BACKGROUND)
                   .borderRadius(SIZE_BUTTON_RADIUS)
                   .margin({ right: 8, bottom: 8 })
+                  .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
                   .onClick(() => {
                     this.selectedType = item.key
                   })
@@ -539,6 +542,7 @@ struct FeedbackPage {
                   Text('移除')
                     .fontSize(TEXT_CAPTION_SMALL)
                     .fontColor(COLOR_ACCENT)
+                    .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
                     .onClick(() => {
                       this.point = null
                     })
@@ -693,6 +697,7 @@ struct FeedbackPage {
               .borderRadius(SIZE_BUTTON_RADIUS)
               .layoutWeight(1)
               .textAlign(TextAlign.Center)
+              .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
               .onClick(() => {
                 this.copyOnly()
               })
@@ -708,6 +713,7 @@ struct FeedbackPage {
               .borderRadius(SIZE_BUTTON_RADIUS)
               .layoutWeight(1)
               .textAlign(TextAlign.Center)
+              .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
               .onClick(() => {
                 this.sendFeedback()
               })

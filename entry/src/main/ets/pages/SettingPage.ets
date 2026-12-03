@@ -242,6 +242,7 @@ struct SettingPage {
                 // 整行可点（跳工信部备案系统），热区按 40vp 下限给
                 .height(SIZE_ICON_TOUCH)
                 .alignItems(VerticalAlign.Center)
+                .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
                 .onClick(() => {
                   this.openIcp()
                 })
@@ -329,6 +330,7 @@ struct SettingPage {
               .fontColor(COLOR_TEXT_MUTED)
               .padding({ top: 8, bottom: 8, left: 12, right: 12 })
               .margin({ bottom: 24 })
+              .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
               .onClick(() => {
                 this.openDiagnostic()
               })

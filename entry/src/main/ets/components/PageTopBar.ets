@@ -47,6 +47,7 @@ export struct PageTopBar {
       .alignItems(VerticalAlign.Center)
       .borderRadius(SIZE_ICON_TOUCH / 2)
       .backgroundColor(COLOR_CARD_BACKGROUND)
+      .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
       .onClick(() => {
         this.goBack()
       })
@@ -65,6 +66,7 @@ export struct PageTopBar {
           .fontSize(TEXT_CAPTION_SMALL)
           .fontColor(COLOR_TEXT_MUTED)
           .padding({ left: 8, right: 4, top: 6, bottom: 6 })
+          .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
           .onClick(() => {
             this.onTrailingClick()
           })

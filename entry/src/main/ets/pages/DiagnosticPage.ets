@@ -332,6 +332,7 @@ struct DiagnosticPage {
               .layoutWeight(1)
               .backgroundColor(COLOR_ACCENT)
               .borderRadius(SIZE_BUTTON_RADIUS)
+              .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
               .onClick(() => {
                 this.copySummary()
               })
@@ -346,6 +347,7 @@ struct DiagnosticPage {
               .borderRadius(SIZE_BUTTON_RADIUS)
               .borderWidth(1)
               .borderColor(COLOR_BORDER_TEXT)
+              .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
               .onClick(() => {
                 this.exportAndShare()
               })
@@ -359,6 +361,7 @@ struct DiagnosticPage {
             .width('100%')
             .textAlign(TextAlign.Center)
             .padding({ top: 10, bottom: 10 })
+            .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
             .onClick(() => {
               this.confirmClearAll()
             })

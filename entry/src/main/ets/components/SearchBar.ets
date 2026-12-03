@@ -407,6 +407,7 @@ export struct SearchBar {
         // 点在框内空白处（图标外的内边距、行尾空白）也算"点搜索框"：
         // 抢回焦点而不是让这次点击落空。输入框自己有 onClick 时会被它先吃掉，
         // 这里只兜住"点到了框但没点到输入框"的情况。
+        .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
         .onClick(() => {
           this.focusKeepExpanded()
         })

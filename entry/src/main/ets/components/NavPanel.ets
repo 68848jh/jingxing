@@ -142,6 +142,7 @@ export struct NavPanel {
               .padding({ left: 10, right: 10, top: 4, bottom: 4 })
               .borderRadius(6)
               .backgroundColor(COLOR_BUTTON_BACKGROUND)
+              .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
               .onClick(() => {
                 this.onStop()
               })
@@ -290,6 +291,7 @@ export struct NavPanel {
             .borderRadius(SIZE_BUTTON_RADIUS)
             .border({ width: 0.5, color: COLOR_BORDER_TEXT })
             .margin({ top: 14 })
+            .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
             .onClick(() => {
               this.onPetalNavi()
             })
