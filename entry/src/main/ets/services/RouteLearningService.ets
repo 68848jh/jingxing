@@ -227,7 +227,9 @@ export class RouteLearningService {
     }
     diagEvent(TAG, 'learning-sync', 'remote=' + remote.length + ', total=' + this.items.length)
     // 失败补传走同一幂等键；后台执行，不能拖住本轮路线规划
-    this.uploadPending(context)
+    this.uploadPending(context).catch((err: Object): void => {
+      logi('uploadPending rejected: ' + String(err))
+    })
   }
 
   /**
@@ -270,7 +272,9 @@ export class RouteLearningService {
       + ', routePoints=' + item.polyline.length + ', avoided=' + item.avoided.length
       + ', roads=' + item.roads.length)
     if (saved) {
-      this.uploadRemote(context, item)
+      this.uploadRemote(context, item).catch((err: Object): void => {
+        logi('uploadRemote rejected: ' + String(err))
+      })
     }
     return saved
   }

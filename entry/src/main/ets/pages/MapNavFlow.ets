@@ -1,7 +1,9 @@
 import { UIContext } from '@kit.ArkUI'
 import { common } from '@kit.AbilityKit'
+import { geoLocationManager } from '@kit.LocationKit'
 import { MapEngine } from '../map/MapEngine'
 import { mapCommon } from '@kit.MapKit'
+import { CoordSystem } from '../models/MapDataSource'
 import { LocateResult, LocateState, LocationPermLevel, LocationService } from '../services/LocationService'
 import { NavProgress, NavService, RouteProjection } from '../services/NavService'
 import { CameraPointStatus, MapMarkerData } from '../models/MapDataSource'
@@ -27,6 +29,41 @@ const NAV_REDRAW_STEP_M: number = 8
  * 超过 5 米就彻底退出候选，不再回到候选集里（这一点是"不再切换"的关键）。
  */
 const NAV_CAM_PASSED_M: number = 5
+
+/**
+ * 连续定位订阅回调（导航会话期间持有）。
+ * 【模块级而不是挂 host】全程只有一个导航会话（单 MapPage），回调只做
+ * "记下最新一帧"一件事；停止导航的所有路径汇聚到 stopNavTracking，
+ * 由它调 stopNavLocationWatch 退订，不会泄漏。
+ */
+let navLocListener: ((loc: geoLocationManager.Location) => void) | null = null
+/** 连续定位最新一帧；tick 只读它，不再每秒发起一次性的定位请求 */
+let navLocLatest: geoLocationManager.Location | null = null
+
+/**
+ * 开始导航连续定位订阅（NAVIGATION 场景）。
+ * 失败返回 false，tick 内部退回"每秒单次定位"的旧路径，功能不缺失。
+ */
+export function startNavLocationWatch(): boolean {
+  stopNavLocationWatch()
+  navLocListener = (loc: geoLocationManager.Location): void => {
+    navLocLatest = loc
+  }
+  const ok: boolean = LocationService.startNavLocationWatch(navLocListener)
+  if (!ok) {
+    navLocListener = null
+  }
+  return ok
+}
+
+/** 停止导航连续定位订阅（幂等）。所有停止导航的路径都必须经过这里。 */
+export function stopNavLocationWatch(): void {
+  if (navLocListener !== null) {
+    LocationService.stopLocationWatch(navLocListener)
+    navLocListener = null
+  }
+  navLocLatest = null
+}
 
 export interface NavFlowHost extends NavTrackingState {
   routeSelectedIndex: number
@@ -129,6 +166,12 @@ export async function startNavFlow(host: NavFlowHost): Promise<void> {
   }
   log.i('nav started: route[' + idx + '] ' + Math.round(route.distanceMeters) + 'm, '
     + route.polyline.length + ' points')
+  // 连续定位订阅（NAVIGATION 场景）：导航期间系统持续上报，tick 只读最新帧。
+  // 相比每秒一次的单次 getCurrentLocation，会话保持的连续定位功耗更低、
+  // 弱信号下上报也更稳。订阅失败时 tick 内部退回单次定位，功能不缺失。
+  if (!startNavLocationWatch()) {
+    log.w('nav continuous location watch failed, fall back to per-tick single fix')
+  }
   await navTickFlow(host, session)
   if (!isCurrent() || !host.navActive) {
     log.i('nav aborted before timer start')
@@ -175,10 +218,31 @@ async function navTickBody(host: NavFlowHost, session: number): Promise<void> {
   const route: RoutePlanItem = host.routeItems[idx]
   const ctx: common.Context = host.getUIContext().getHostContext() as common.Context
   host.navLocating = true
-  // 静默检查精确定位（权限在「开始导航」时已单独申请过，tick 里绝不弹框，
-  // 避免 2 秒一次的 tick 反复拉起权限弹窗）；权限不够则暂停进度并提示。
-  const loc: LocateResult = await LocationService.getCurrentLocation(
-    ctx, true, LocationPermLevel.PRECISE)
+  // 定位来源二选一：
+  // 1) 连续定位已订阅（正常路径）：直接读最新帧。不再每秒发起一次性的
+  //    getCurrentLocation——单次请求每次都是独立定位会话（功耗高于连续订阅），
+  //    且 8 秒超时在弱信号下会让 tick 连续跳过、进度断续。
+  //    第一帧还没来（冷启动定位需几秒）时本 tick 直接等下一帧，
+  //    不重复拉起单次请求，导航开关/权限静默检查也不会每秒做三遍 IPC。
+  // 2) 订阅失败（兜底路径）：保持旧的每秒单次定位。
+  let loc: LocateResult | null = null
+  if (navLocListener !== null) {
+    if (navLocLatest === null) {
+      return
+    }
+    loc = {
+      state: LocateState.SUCCESS,
+      position: {
+        latitude: navLocLatest.latitude,
+        longitude: navLocLatest.longitude,
+        coord: CoordSystem.WGS84
+      },
+      message: ''
+    }
+  } else {
+    loc = await LocationService.getCurrentLocation(
+      ctx, true, LocationPermLevel.PRECISE)
+  }
   if (!isCurrent()) {
     return
   }

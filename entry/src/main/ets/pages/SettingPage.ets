@@ -103,17 +103,17 @@ struct SettingPage {
     }
   }
 
-  /** 读取本应用版本信息；失败时留空，页面不显示版本行（宁缺勿错） */
+  /** 读取本应用版本信息；失败时留空，页面不显示版本行（宁缺勿错）
+   * 异步读：getBundleInfoForSelfSync 是主线程同步 IPC，不该挡在页面首帧前 */
   private loadVersion(): void {
-    try {
-      const info: bundleManager.BundleInfo = bundleManager.getBundleInfoForSelfSync(
-        bundleManager.BundleFlag.GET_BUNDLE_INFO_DEFAULT)
-      this.versionText = info.versionName
-      this.versionFull = info.versionName + '（' + info.versionCode + '）'
-    } catch (err) {
-      const e = err as BusinessError
-      log.e('read bundle version failed: ' + e.code + ' ' + e.message)
-    }
+    bundleManager.getBundleInfoForSelf(bundleManager.BundleFlag.GET_BUNDLE_INFO_DEFAULT)
+      .then((info: bundleManager.BundleInfo) => {
+        this.versionText = info.versionName
+        this.versionFull = info.versionName + '（' + info.versionCode + '）'
+      })
+      .catch((err: BusinessError) => {
+        log.e('read bundle version failed: ' + err.code + ' ' + err.message)
+      })
   }
 
   /**
@@ -127,11 +127,18 @@ struct SettingPage {
     try {
       const data: pasteboard.PasteData =
         pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, this.versionFull)
-      pasteboard.getSystemPasteboard().setDataSync(data)
-      this.copyHint = '版本信息已复制'
+      // 异步写剪贴板：setDataSync 是主线程同步 IPC，点击响应不该为它排队
+      pasteboard.getSystemPasteboard().setData(data)
+        .then(() => {
+          this.copyHint = '版本信息已复制'
+        })
+        .catch((err: BusinessError) => {
+          log.e('copy version failed: ' + err.code + ' ' + err.message)
+          this.copyHint = '复制失败'
+        })
     } catch (err) {
       const e = err as BusinessError
-      log.e('copy version failed: ' + e.code + ' ' + e.message)
+      log.e('copy version create failed: ' + e.code + ' ' + e.message)
       this.copyHint = '复制失败'
     }
     setTimeout(() => {

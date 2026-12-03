@@ -1806,6 +1806,22 @@ export struct RoutePanel {
           .onClick(() => {
             this.onRetryDetour()
           })
+      } else if (!this.loading && this.message !== '' && this.routes.length === 0) {
+        // 规划失败态：失败原因已在上方 message 区展示，但底部必须留一个
+        // 「重新规划」出口——失败后底部完全空白，用户只能退出面板重进，
+        // 弱网场景下这个死胡同会被反复踩到。
+        Text('重新规划')
+          .fontSize(TEXT_BUTTON)
+          .fontColor(COLOR_TEXT_BRAND_BUTTON)
+          .fontWeight(FontWeight.Medium)
+          .width('100%')
+          .textAlign(TextAlign.Center)
+          .padding({ top: 11, bottom: 11 })
+          .backgroundColor(COLOR_ACCENT)
+          .borderRadius(SIZE_BUTTON_RADIUS)
+          .onClick(() => {
+            this.onStartPlan()
+          })
       } else if (!this.loading && this.message === '' && this.routes.length > 0) {
         // 两种导航并列：应用内导航保住规避结果，花瓣地图提供完整行车引导
         Row({ space: 8 }) {

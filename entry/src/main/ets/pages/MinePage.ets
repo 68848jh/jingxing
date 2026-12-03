@@ -391,7 +391,7 @@ export struct MinePage {
 
   private toast(message: string): void {
     try {
-      this.getUIContext().getPromptAction().showToast({ message: message, duration: 2400 })
+      this.getUIContext().getPromptAction().showToast({ message: message, duration: 2200 })
     } catch (err) {
       hilog.warn(0x0001, 'MinePage', 'toast failed: %{public}s', String(err))
     }
@@ -442,10 +442,17 @@ export struct MinePage {
     try {
       const data: pasteboard.PasteData =
         pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, tag)
-      pasteboard.getSystemPasteboard().setDataSync(data)
-      this.toast('账号标识已复制：' + tag)
+      // 异步写剪贴板：setDataSync 是主线程同步 IPC，长按响应不该为它排队
+      pasteboard.getSystemPasteboard().setData(data)
+        .then(() => {
+          this.toast('账号标识已复制：' + tag)
+        })
+        .catch((err: BusinessError) => {
+          hilog.warn(0x0001, 'MinePage', 'copy account tag failed: %{public}s', String(err.code))
+          this.toast('复制失败')
+        })
     } catch (err) {
-      hilog.warn(0x0001, 'MinePage', 'copy account tag failed: %{public}s', String(err))
+      hilog.warn(0x0001, 'MinePage', 'copy account tag create failed: %{public}s', String(err))
       this.toast('复制失败')
     }
   }

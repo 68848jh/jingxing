@@ -90,14 +90,14 @@ struct DiagnosticPage {
   }
 
   private loadEnv(): void {
-    try {
-      const info: bundleManager.BundleInfo = bundleManager.getBundleInfoForSelfSync(
-        bundleManager.BundleFlag.GET_BUNDLE_INFO_DEFAULT)
-      this.versionText = info.versionName + '（' + info.versionCode + '）'
-    } catch (err) {
-      const e = err as BusinessError
-      log.e('read bundle version failed: ' + e.code + ' ' + e.message)
-    }
+    // 异步读：getBundleInfoForSelfSync 是主线程同步 IPC，不该挡在页面首帧前
+    bundleManager.getBundleInfoForSelf(bundleManager.BundleFlag.GET_BUNDLE_INFO_DEFAULT)
+      .then((info: bundleManager.BundleInfo) => {
+        this.versionText = info.versionName + '（' + info.versionCode + '）'
+      })
+      .catch((err: BusinessError) => {
+        log.e('read bundle version failed: ' + err.code + ' ' + err.message)
+      })
     try {
       this.deviceText = deviceInfo.productModel + ' / ' + deviceInfo.osFullName
     } catch (err) {
@@ -140,11 +140,18 @@ struct DiagnosticPage {
     try {
       const data: pasteboard.PasteData =
         pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, text)
-      pasteboard.getSystemPasteboard().setDataSync(data)
-      this.showHint('诊断摘要已复制')
+      // 异步写剪贴板：setDataSync 是主线程同步 IPC，点击响应不该为它排队
+      pasteboard.getSystemPasteboard().setData(data)
+        .then(() => {
+          this.showHint('诊断摘要已复制')
+        })
+        .catch((err: BusinessError) => {
+          log.e('copy summary failed: ' + err.code + ' ' + err.message)
+          this.showHint('复制失败')
+        })
     } catch (err) {
       const e = err as BusinessError
-      log.e('copy summary failed: ' + e.code + ' ' + e.message)
+      log.e('copy summary create failed: ' + e.code + ' ' + e.message)
       this.showHint('复制失败')
     }
   }
@@ -193,6 +200,25 @@ struct DiagnosticPage {
     diagClear()
     this.refresh()
     this.showHint('日志已清空')
+  }
+
+  /** 清空前二次确认：导出前误触清空，故障现场就没了 */
+  private confirmClearAll(): void {
+    this.getUIContext().showAlertDialog({
+      title: '清空诊断日志',
+      message: '清空后无法恢复，如需反馈问题请先导出。',
+      primaryButton: {
+        value: '取消',
+        action: (): void => {}
+      },
+      secondaryButton: {
+        value: '清空',
+        fontColor: '#D8483B',
+        action: (): void => {
+          this.clearAll()
+        }
+      }
+    })
   }
 
   build() {
@@ -334,7 +360,7 @@ struct DiagnosticPage {
             .textAlign(TextAlign.Center)
             .padding({ top: 10, bottom: 10 })
             .onClick(() => {
-              this.clearAll()
+              this.confirmClearAll()
             })
 
           if (this.hint.length > 0) {

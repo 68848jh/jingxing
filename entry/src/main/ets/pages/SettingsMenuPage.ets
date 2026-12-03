@@ -117,16 +117,16 @@ struct SettingsMenuPage {
     this.loadVersion()
   }
 
-  /** 读取版本名；失败留空，应用卡右侧不显示版本（宁缺勿错） */
+  /** 读取版本名；失败留空，应用卡右侧不显示版本（宁缺勿错）
+   * 异步读：getBundleInfoForSelfSync 是主线程同步 IPC，不该挡在页面首帧前 */
   private loadVersion(): void {
-    try {
-      const info: bundleManager.BundleInfo = bundleManager.getBundleInfoForSelfSync(
-        bundleManager.BundleFlag.GET_BUNDLE_INFO_DEFAULT)
-      this.versionText = info.versionName
-    } catch (err) {
-      const e: BusinessError = err as BusinessError
-      hilog.error(DOMAIN, TAG, 'read bundle version failed: %{public}s', String(e.code))
-    }
+    bundleManager.getBundleInfoForSelf(bundleManager.BundleFlag.GET_BUNDLE_INFO_DEFAULT)
+      .then((info: bundleManager.BundleInfo) => {
+        this.versionText = info.versionName
+      })
+      .catch((err: BusinessError) => {
+        hilog.error(DOMAIN, TAG, 'read bundle version failed: %{public}s', String(err.code))
+      })
   }
 
   /** 进入具体设置项 */

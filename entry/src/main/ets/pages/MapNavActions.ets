@@ -1,5 +1,6 @@
 import { MapEngine } from '../map/MapEngine'
 import { makeLogger } from '../utils/AppLog'
+import { stopNavLocationWatch } from './MapNavFlow'
 import { resetNavTrackingState, NavTrackingState } from './MapNavState'
 import { resetRoutePlanState, RoutePanelState } from './MapRouteState'
 
@@ -22,6 +23,9 @@ export function stopNavTracking(page: NavActionHost, backToRoute: boolean): void
   page.navSessionSeq += 1
   page.navTickOwner = 0
   page.navTickBusy = false
+  // 退订连续定位：手动停止、退后台、页面销毁、关闭路线模式等所有停止导航的
+  // 路径都汇聚到这里，订阅必须随之成对退掉，否则导航定位会话在后台持续耗电。
+  stopNavLocationWatch()
   // 停止导航本身也使进行中的规划失效：导航描线与规划折线共用同一批句柄，
   // 旧规划的迟到回调若在此刻落地，会把刚画好的导航线冲掉
   page.routePlanSeq += 1

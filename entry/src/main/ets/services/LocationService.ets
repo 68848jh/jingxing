@@ -311,4 +311,39 @@ export class LocationService {
       }
     }
   }
+
+  /**
+   * 订阅连续定位（导航场景），返回 true 表示订阅成功。
+   *
+   * 【为什么导航用连续订阅而不是每秒一次的单次请求】单次 getCurrentLocation
+   * 每次都是独立的定位会话，GNSS 反复"发起-结束"，功耗高于连续订阅；
+   * 且 8 秒超时远大于 1 秒的导航 tick，弱信号场景（隧道、高楼间）tick 会被
+   * 防重入锁连续跳过，进度断续。连续订阅由系统按导航场景调度，
+   * 会话保持、上报稳定，导航结束退订即可。
+   *
+   * 【隐私/权限】订阅必须在权限已达标后发起（导航开始前已申请过）；
+   * 停止导航、退后台、页面销毁的路径都必须与 stopLocationWatch 成对调用。
+   */
+  static startNavLocationWatch(callback: (location: geoLocationManager.Location) => void): boolean {
+    try {
+      geoLocationManager.on('locationChange', {
+        scenario: geoLocationManager.LocationRequestScenario.NAVIGATION
+      }, callback)
+      logi('nav location watch started')
+      return true
+    } catch (err) {
+      loge('on locationChange failed: ' + sv(err))
+      return false
+    }
+  }
+
+  /** 退订连续定位。与 startNavLocationWatch 成对调用，重复调用安全。 */
+  static stopLocationWatch(callback: (location: geoLocationManager.Location) => void): void {
+    try {
+      geoLocationManager.off('locationChange', callback)
+      logi('nav location watch stopped')
+    } catch (err) {
+      loge('off locationChange failed: ' + sv(err))
+    }
+  }
 }

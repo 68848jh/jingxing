@@ -34,6 +34,7 @@ import { util } from '@kit.ArkTS'
 import { fileIo } from '@kit.CoreFileKit'
 import { hilog } from '@kit.PerformanceAnalysisKit'
 import { CameraPoint, VerifyStatus } from '../models/RoadModel'
+import { parseCameraJsonText } from './CameraJsonParseTask'
 import {
   CameraPointStatus,
   CoordSystem,
@@ -66,30 +67,6 @@ function logw(msg: string): void {
 
 function loge(msg: string): void {
   hilog.error(DOMAIN, TAG, '%{public}s', msg)
-}
-
-/**
- * 数据文件条目的原始结构（与 JSON 字段一一对应）。
- * JSON.parse 结果先按此结构读取校验，再拷贝进 CameraPoint。
- *
- * 2026-11 数据格式调整：原 name 字段更名为 roadName，并新增独立的
- * captureDirection 字段（拍向不再需要从名称里正则解析）。
- */
-interface CameraPointRaw {
-  id: number
-  roadName: string
-  lng: number
-  lat: number
-  iconType: string
-  captureDirection: string
-  /** 方向原文（源站写法）；仅当 captureDirection 无法规范化时有值 */
-  captureDirectionText?: string
-  time: string
-  edittime: string
-  /** 首次抓到该点位的日期（YYYY-MM-DD，抓取脚本写入；老数据没有） */
-  firstSeenAt?: string
-  /** 后台订正后的执法状态（ACTIVE/INACTIVE/UNCERTAIN）；内置基线没有这个字段 */
-  status?: string
 }
 
 /**
@@ -144,9 +121,13 @@ export class CameraJsonService {
    * 解析失败时旧数据原样保留。
    */
   async reload(): Promise<boolean> {
-    const pending: Promise<boolean> | null = this.loading
-    if (pending !== null) {
-      await pending
+    // 排队等在途任务结束再重新加载；期间又登记了新任务就继续等，
+    // 保证同一时刻最多一个 doLoad 在跑——两个并发 reload 各自 doLoad
+    // 会把 1.67MB JSON 解析跑两遍。
+    let gate: Promise<boolean> | null = this.loading
+    while (gate !== null) {
+      await gate
+      gate = this.loading
     }
     const task: Promise<boolean> = this.doLoad()
     this.loading = task
@@ -174,7 +155,11 @@ export class CameraJsonService {
     const task: Promise<boolean> = this.doLoad()
     this.loading = task
     const ok: boolean = await task
-    this.loading = null
+    // 守卫式清引用：与 reload 并发时，这里可能已经换成 reload 登记的新任务，
+    // 无条件清会把新任务引用弄丢，第三个 load 就会重复解析一遍
+    if (this.loading === task) {
+      this.loading = null
+    }
     return ok
   }
 
@@ -198,7 +183,9 @@ export class CameraJsonService {
     const cacheText: string | null = this.readCacheText()
     if (cacheText !== null) {
       const tRead: number = Date.now()
-      const parsedCache: CameraPoint[] | null = CameraJsonService.parsePoints(cacheText)
+      // 解析放 TaskPool 线程（六千余条的 parse + 校验拷贝在主线程要占几十到上百毫秒，
+      // 点击全被排队）；这里只 await 结果。
+      const parsedCache: CameraPoint[] | null = await parseCameraJsonText(cacheText)
       if (parsedCache !== null) {
         this.accept(parsedCache, 'cache')
         logi('[perf] json load(cache): read=' + (tRead - t0) + 'ms total='
@@ -214,7 +201,7 @@ export class CameraJsonService {
       const bytes: Uint8Array = await ctx.resourceManager.getRawFileContent(RAWFILE_NAME)
       const text: string = util.TextDecoder.create('utf-8').decodeToString(bytes)
       const tDecode: number = Date.now()
-      const parsed: CameraPoint[] | null = CameraJsonService.parsePoints(text)
+      const parsed: CameraPoint[] | null = await parseCameraJsonText(text)
       if (parsed === null) {
         return false
       }
@@ -277,85 +264,10 @@ export class CameraJsonService {
   }
 
   /**
-   * 文本 → 点位数组。解析失败或零有效点位返回 null，交调用方决定是否回退。
-   * 顶层元素既可能是点位对象，也可能是"批次数组"（[[...]]），两种都展平。
+   * 文本 → 点位数组的解析已迁至 TaskPool 线程（services/CameraJsonParseTask.ets）。
+   * 六千余条的主线程同步解析是「点击响应时延」检测不通过的主要成因，
+   * 这里只保留异步入口 parseCameraJsonText 的调用。
    */
-  private static parsePoints(text: string): CameraPoint[] | null {
-    let parsed: object
-    try {
-      parsed = JSON.parse(text) as object
-    } catch (err) {
-      loge('json parse failed: ' + String(err))
-      return null
-    }
-    if (!Array.isArray(parsed)) {
-      logw('top-level is not an array, skip')
-      return null
-    }
-    const top: Object[] = parsed as Object[]
-    const points: CameraPoint[] = []
-    let skipped: number = 0
-    for (let i = 0; i < top.length; i++) {
-      const element: Object = top[i]
-      if (Array.isArray(element)) {
-        const batch: Object[] = element as Object[]
-        for (let j = 0; j < batch.length; j++) {
-          if (!CameraJsonService.pushValidPoint(batch[j], points)) {
-            skipped += 1
-          }
-        }
-      } else if (!CameraJsonService.pushValidPoint(element, points)) {
-        skipped += 1
-      }
-    }
-    // 全部非法不能当成"加载成功"：否则空数据会阻止后续重试，
-    // 且被上层当成"已加载但附近无摄像头"的数据源。
-    if (points.length === 0) {
-      loge('parsed but no valid points (skipped=' + skipped + ')')
-      return null
-    }
-    if (skipped > 0) {
-      logw('skipped ' + skipped + ' invalid records')
-    }
-    return points
-  }
-
-  /**
-   * 校验一条原始记录，合法则拷贝进严格模型并返回 true；
-   * 非法（必填字段缺失/类型不符/经纬度越界）返回 false，由调用方计数跳过。
-   *
-   * captureDirection 允许空串（数据源未确认拍向的 220 条），不做必填校验——
-   * 不能因为拍向待确认就把点位整条丢掉，那样地图上会凭空少 220 个设备。
-   */
-  private static pushValidPoint(rawObj: Object, out: CameraPoint[]): boolean {
-    const p: CameraPointRaw = rawObj as CameraPointRaw
-    if (!CameraJsonService.isValidRaw(p)) {
-      logw('invalid camera record skipped')
-      return false
-    }
-    out.push({
-      id: p.id,
-      roadName: p.roadName,
-      lng: p.lng,
-      lat: p.lat,
-      iconType: typeof p.iconType === 'string' ? p.iconType : '',
-      captureDirection: typeof p.captureDirection === 'string' ? p.captureDirection : '',
-      captureDirectionText: typeof p.captureDirectionText === 'string' ? p.captureDirectionText : '',
-      time: typeof p.time === 'string' ? p.time : '',
-      edittime: typeof p.edittime === 'string' ? p.edittime : '',
-      firstSeenAt: typeof p.firstSeenAt === 'string' ? p.firstSeenAt : '',
-      status: typeof p.status === 'string' ? p.status : ''
-    })
-    return true
-  }
-
-  /** 条目必填字段校验（缺失/类型不符即无效，不猜测补全） */
-  private static isValidRaw(p: CameraPointRaw): boolean {
-    return typeof p.id === 'number' && isFinite(p.id)
-      && typeof p.roadName === 'string' && p.roadName.length > 0
-      && typeof p.lng === 'number' && isFinite(p.lng) && Math.abs(p.lng) <= 180
-      && typeof p.lat === 'number' && isFinite(p.lat) && Math.abs(p.lat) <= 90
-  }
 
   /**
    * 后台订正状态优先于 iconType 推导。

@@ -134,6 +134,27 @@ export struct RouteHistoryView {
     this.showToast('已清空规划历史')
   }
 
+  /** 清空前二次确认：清空不可恢复，误触一次就丢掉全部历史 */
+  private confirmClearAll(): void {
+    this.getUIContext().showAlertDialog({
+      title: '清空规划历史',
+      message: '将清空全部 ' + this.items.length + ' 条记录，清空后无法恢复。',
+      primaryButton: {
+        value: '取消',
+        action: (): void => {}
+      },
+      secondaryButton: {
+        value: '清空',
+        fontColor: '#D8483B',
+        action: ():void => {
+          this.clearAll().catch((): void => {
+            this.showToast('清空失败，请稍后重试')
+          })
+        }
+      }
+    })
+  }
+
   /** 卡片 key：一条记录 = 一次规划，key 由服务生成，缺了用时间戳兜底 */
   private cardKey(item: RouteHistoryItem): string {
     const k: string = item.key !== undefined ? item.key : ''
@@ -238,7 +259,7 @@ export struct RouteHistoryView {
               .fontColor(COLOR_TEXT_MUTED)
               .padding({ left: 10, right: 4, top: 4, bottom: 4 })
               .onClick(() => {
-                this.clearAll().catch((): void => {})
+                this.confirmClearAll()
               })
           }
           .width('100%')

@@ -1408,8 +1408,12 @@ export struct MapPage {
         logw('map still not ready after retry, drop favorite focus: ' + item.title)
         return
       }
-      // 地图还没 READY：延迟 200ms 重试一次
+      // 地图还没 READY：延迟 200ms 重试一次（回调早退：页面可能已销毁，
+      // engine 已 dispose，直接 drop，避免触达已释放资源）
       setTimeout(() => {
+        if (this.pageDisposed) {
+          return
+        }
         this.consumeFavoriteInternal(item, true)
       }, 200)
       return

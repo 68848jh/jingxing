@@ -472,8 +472,12 @@ export class MapEngine {
    * 点位坐标永远不变，却每次重渲染都要重新问一遍——它一旦慢（真机走网络时
    * 可能是几百毫秒到秒级），整个点位刷新就被它拖住，表现就是"点位半天不出来"。
    * 按坐标串缓存后，同一批点位只在第一次渲染付一次代价。
+   * 【容量上限】只进不出会随使用缓慢累积（数百 KB 级），写满上限整体清空：
+   * 点位坐标不变，清空后按需重算即可，代价可控。
    */
   private rectifyCache: Map<string, mapCommon.LatLng> = new Map<string, mapCommon.LatLng>()
+  /** 对齐缓存容量上限：数据集点位量级为几千，上限留足余量又封住增长 */
+  private static readonly RECTIFY_CACHE_MAX: number = 4000
   /** 数据源点位的聚合图层（ClusterOverlay，拆分显示：距离阈值 1vp，仅近完全重叠点合并成双层圆点提示） */
   private clusterOverlay: map.ClusterOverlay | null = null
   /**
@@ -675,6 +679,11 @@ export class MapEngine {
     this.releaseHighlightIcon()
     this.releaseEndpointIcons()
     this.releaseAvoidBadgeIcon()
+    // 对齐缓存与聚合点击数据表随页面销毁一起释放：
+    // 只进不出的 Map 属慢速内存爬升，违背"页面销毁即释放"的清理纪律
+    this.rectifyCache.clear()
+    this.clusterItemData.clear()
+    this.clusterItemCount = 0
     const ctrl = this.ctrl
     if (ctrl !== undefined) {
       try {
@@ -1060,7 +1069,7 @@ export class MapEngine {
           logi('rectify wgs84(' + input.latitude + ',' + input.longitude + ') -> type=' +
             sv(out[0].coordinateType) + ' (' + fixed.latitude + ',' + fixed.longitude + ')')
           const result: mapCommon.LatLng = { latitude: fixed.latitude, longitude: fixed.longitude }
-          this.rectifyCache.set(key, result)
+          this.cacheRectify(key, result)
           return { latitude: result.latitude, longitude: result.longitude }
         }
         logw('rectifyCoordinate returned empty result')
@@ -1076,7 +1085,7 @@ export class MapEngine {
       logi('fallback convert wgs84(' + input.latitude + ',' + input.longitude + ') -> (' +
         local.latitude + ',' + local.longitude + ')')
       const result: mapCommon.LatLng = { latitude: local.latitude, longitude: local.longitude }
-      this.rectifyCache.set(key, result)
+      this.cacheRectify(key, result)
       return { latitude: result.latitude, longitude: result.longitude }
     } catch (err) {
       const e = err as BusinessError
@@ -1091,6 +1100,49 @@ export class MapEngine {
    */
   private static coordKey(lat: number, lng: number): string {
     return lat.toFixed(6) + ',' + lng.toFixed(6)
+  }
+
+  /**
+   * 对齐缓存写入（带容量上限）：超限整体清空后重算按需回填。
+   * 所有 rectifyCache.set 必须走这里，不许直写。
+   */
+  private cacheRectify(key: string, value: mapCommon.LatLng): void {
+    if (this.rectifyCache.size >= MapEngine.RECTIFY_CACHE_MAX) {
+      this.rectifyCache.clear()
+      logi('rectify cache reached cap, cleared')
+    }
+    this.rectifyCache.set(key, value)
+  }
+
+  /**
+   * WGS84 → 底图坐标的纯本地换算（不走网络）：命中缓存用缓存，
+   * 否则 convertCoordinateSync 本地换算并写缓存。
+   *
+   * 【专用场景】渲染路径的兜底。批量 rectify 失败（网络抖动/鉴权闪断）时，
+   * 绝不能退化为逐点 toMapCoord——那是最坏 1500 次串行网络请求，
+   * 主线程异步队列被长时间占用，渲染停顿、流量与射频功耗尖峰。
+   * 本地换算与服务的 rectify 同为 WGS84→GCJ02，精度差异可忽略。
+   * 失败返回 null。
+   */
+  private localWgs84ToMap(point: GeoPoint): mapCommon.LatLng | null {
+    const input: mapCommon.LatLng = { latitude: point.latitude, longitude: point.longitude }
+    const key: string = MapEngine.coordKey(point.latitude, point.longitude)
+    const hit: mapCommon.LatLng | undefined = this.rectifyCache.get(key)
+    if (hit !== undefined) {
+      return { latitude: hit.latitude, longitude: hit.longitude }
+    }
+    try {
+      const local: mapCommon.LatLng =
+        map.convertCoordinateSync(mapCommon.CoordinateType.WGS84, mapCommon.CoordinateType.GCJ02, input)
+      const result: mapCommon.LatLng = { latitude: local.latitude, longitude: local.longitude }
+      this.cacheRectify(key, result)
+      return { latitude: result.latitude, longitude: result.longitude }
+    } catch (err) {
+      const e = err as BusinessError
+      logw('local convert wgs84(' + input.latitude + ',' + input.longitude
+        + ') failed: ' + sv(e.code) + ' ' + sv(e.message))
+      return null
+    }
   }
 
   /**
@@ -1148,7 +1200,7 @@ export class MapEngine {
               const aligned: mapCommon.LatLng =
                 { latitude: fixed[i].location.latitude, longitude: fixed[i].location.longitude }
               out[pending[i]] = aligned
-              this.rectifyCache.set(
+              this.cacheRectify(
                 MapEngine.coordKey(points[pending[i]].latitude, points[pending[i]].longitude), aligned)
             }
           }
@@ -2573,7 +2625,7 @@ export class MapEngine {
                   latitude: out[i].location.latitude, longitude: out[i].location.longitude
                 }
                 alignedByKey.set(wgsKeys[i], aligned)
-                this.rectifyCache.set(wgsKeys[i], aligned)
+                this.cacheRectify(wgsKeys[i], aligned)
               }
             }
             logi('batch rectify ok: ' + wgsItems.length + ' points')
@@ -2598,12 +2650,12 @@ export class MapEngine {
       if (item.position.coord === CoordSystem.WGS84) {
         const aligned: mapCommon.LatLng | undefined =
           alignedByKey.get(MapEngine.coordKey(item.position.latitude, item.position.longitude))
+        // 批量未命中的项用本地换算兜底（纯同步、零网络）：
+        // 旧实现逐点 await toMapCoord，批量 rectify 失败时最坏退化为
+        // 1500 次串行网络请求，主线程被长时间占用、功耗尖峰。
         position = aligned !== undefined
           ? { latitude: aligned.latitude, longitude: aligned.longitude }
-          : await this.toMapCoord(item.position)
-        if (isStale()) {
-          return false
-        }
+          : this.localWgs84ToMap(item.position)
         if (position === null) {
           alignFailed += 1
           continue

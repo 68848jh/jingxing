@@ -3,7 +3,6 @@
     "pages/Index",
     "pages/SettingPage",
     "pages/SettingsMenuPage",
-    "pages/SupportPage",
     "pages/FeedbackPage",
     "pages/DiagnosticPage"
   ]

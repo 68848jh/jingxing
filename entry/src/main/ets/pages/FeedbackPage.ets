@@ -136,6 +136,9 @@ struct FeedbackPage {
   /** 复制群号后的提示 */
   @State private copiedHint: string = ''
 
+  /** 发送中标志：防双击重入（复制是 await、拉邮件是异步 IPC，期间无视觉反馈） */
+  private sending: boolean = false
+
   /** 版本与设备信息，页面打开时读一次 */
   private versionText: string = ''
   private deviceText: string = ''
@@ -147,14 +150,14 @@ struct FeedbackPage {
 
   /** 读取版本与设备信息；失败留空，附带信息里就不出现这一行（宁缺勿错） */
   private loadEnvInfo(): void {
-    try {
-      const info: bundleManager.BundleInfo = bundleManager.getBundleInfoForSelfSync(
-        bundleManager.BundleFlag.GET_BUNDLE_INFO_DEFAULT)
-      this.versionText = info.versionName + '（' + info.versionCode + '）'
-    } catch (err) {
-      const e = err as BusinessError
-      log.e('read bundle version failed: ' + e.code + ' ' + e.message)
-    }
+    // 异步读：getBundleInfoForSelfSync 是主线程同步 IPC，不该挡在页面首帧前
+    bundleManager.getBundleInfoForSelf(bundleManager.BundleFlag.GET_BUNDLE_INFO_DEFAULT)
+      .then((info: bundleManager.BundleInfo) => {
+        this.versionText = info.versionName + '（' + info.versionCode + '）'
+      })
+      .catch((err: BusinessError) => {
+        log.e('read bundle version failed: ' + err.code + ' ' + err.message)
+      })
     try {
       this.deviceText = deviceInfo.productModel + ' / ' + deviceInfo.osFullName
     } catch (err) {
@@ -164,7 +167,7 @@ struct FeedbackPage {
   }
 
   private toast(message: string): void {
-    this.getUIContext().getPromptAction().showToast({ message: message, duration: 2600 })
+    this.getUIContext().getPromptAction().showToast({ message: message, duration: 2200 })
   }
 
   /** 邮件主题：类型 + 路名，收件箱列表里就能看出是哪个点位 */
@@ -221,11 +224,12 @@ struct FeedbackPage {
     return lines.join('\n')
   }
 
-  /** 复制到剪贴板；返回是否成功，失败时页面会给手动记录提示 */
-  private copyToClipboard(text: string): boolean {
+  /** 复制到剪贴板；返回是否成功，失败时页面会给手动记录提示。
+   * 异步写剪贴板（setDataSync 是主线程同步 IPC），复制结果经 Promise 回传 */
+  private async copyToClipboard(text: string): Promise<boolean> {
     try {
       const data: pasteboard.PasteData = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, text)
-      pasteboard.getSystemPasteboard().setDataSync(data)
+      await pasteboard.getSystemPasteboard().setData(data)
       return true
     } catch (err) {
       const e = err as BusinessError
@@ -253,46 +257,57 @@ struct FeedbackPage {
    * 【为什么先复制再拉邮件】不同机型预装应用不一样，部分设备没有邮件客户端，
    * startAbility 会直接失败；而且 mailto 的正文预填各家支持程度不一。
    * 先复制能保证内容一定不丢。
+   *
+   * 【in-flight 防抖】复制是 await、拉邮件是异步 IPC，点击后有一段无反馈窗口，
+   * 双击会把剪贴板写两次、邮件应用拉起两次；sending 锁挡住重入。
    */
-  private sendFeedback(): void {
+  private async sendFeedback(): Promise<void> {
+    if (this.sending) {
+      return
+    }
     if (!this.validate()) {
       return
     }
-    const body: string = this.buildBody()
-    const copied: boolean = this.copyToClipboard(body)
-
-    const want: Want = {
-      action: 'ohos.want.action.sendToData',
-      uri: 'mailto:' + FEEDBACK_EMAIL,
-      type: 'text/plain'
-    }
-
+    this.sending = true
     try {
-      const ctx: common.UIAbilityContext =
-        this.getUIContext().getHostContext() as common.UIAbilityContext
-      ctx.startAbility(want).then(() => {
-        this.toast(copied ? '反馈内容已复制，粘贴到邮件正文后发送' : '请在邮件中填写反馈内容')
-      }).catch((err: BusinessError) => {
-        log.e('start mail ability failed: ' + err.code + ' ' + err.message)
+      const body: string = this.buildBody()
+      const copied: boolean = await this.copyToClipboard(body)
+
+      const want: Want = {
+        action: 'ohos.want.action.sendToData',
+        uri: 'mailto:' + FEEDBACK_EMAIL,
+        type: 'text/plain'
+      }
+
+      try {
+        const ctx: common.UIAbilityContext =
+          this.getUIContext().getHostContext() as common.UIAbilityContext
+        ctx.startAbility(want).then(() => {
+          this.toast(copied ? '反馈内容已复制，粘贴到邮件正文后发送' : '请在邮件中填写反馈内容')
+        }).catch((err: BusinessError) => {
+          log.e('start mail ability failed: ' + err.code + ' ' + err.message)
+          this.toast(copied
+            ? '未找到邮件应用，内容已复制，请发送至 ' + FEEDBACK_EMAIL
+            : '未找到邮件应用，请手动记录后发送至 ' + FEEDBACK_EMAIL)
+        })
+      } catch (err) {
+        const e = err as BusinessError
+        log.e('start mail ability threw: ' + e.code + ' ' + e.message)
         this.toast(copied
-          ? '未找到邮件应用，内容已复制，请发送至 ' + FEEDBACK_EMAIL
-          : '未找到邮件应用，请手动记录后发送至 ' + FEEDBACK_EMAIL)
-      })
-    } catch (err) {
-      const e = err as BusinessError
-      log.e('start mail ability threw: ' + e.code + ' ' + e.message)
-      this.toast(copied
-        ? '内容已复制，请发送至 ' + FEEDBACK_EMAIL
-        : '请手动记录后发送至 ' + FEEDBACK_EMAIL)
+          ? '内容已复制，请发送至 ' + FEEDBACK_EMAIL
+          : '请手动记录后发送至 ' + FEEDBACK_EMAIL)
+      }
+    } finally {
+      this.sending = false
     }
   }
 
   /** 只复制不发送：没有邮件应用、或用户想直接把内容发到群里时用 */
-  private copyOnly(): void {
+  private async copyOnly(): Promise<void> {
     if (!this.validate()) {
       return
     }
-    const ok: boolean = this.copyToClipboard(this.buildBody())
+    const ok: boolean = await this.copyToClipboard(this.buildBody())
     this.toast(ok ? '反馈内容已复制' : '复制失败，请手动记录')
   }
 
@@ -304,11 +319,18 @@ struct FeedbackPage {
     try {
       const data: pasteboard.PasteData =
         pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, QQ_GROUP_NUMBER)
-      pasteboard.getSystemPasteboard().setDataSync(data)
-      this.copiedHint = '群号已复制'
+      // 异步写剪贴板：setDataSync 是主线程同步 IPC，点击响应不该为它排队
+      pasteboard.getSystemPasteboard().setData(data)
+        .then(() => {
+          this.copiedHint = '群号已复制'
+        })
+        .catch((err: BusinessError) => {
+          log.e('copy group number failed: ' + err.code + ' ' + err.message)
+          this.copiedHint = '复制失败，请手动记下群号'
+        })
     } catch (err) {
       const e: BusinessError = err as BusinessError
-      log.e('copy group number failed: ' + e.message)
+      log.e('copy group number create failed: ' + e.message)
       this.copiedHint = '复制失败，请手动记下群号'
     }
     setTimeout(() => {
