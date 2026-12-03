@@ -304,6 +304,8 @@ export struct SearchBar {
         // 整条胶囊垂直居中：图标是固定方框的几何图形，文字由字形撑开，
         // 两者在 Row 里按中心对齐即可，不用再去追字号基线。
         .alignItems(VerticalAlign.Center)
+        // 按压态：展开动作要跑一次父页面重建，抬手到展开完成之间必须有可见变化
+        .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
         .onClick(() => {
           this.onExpandedChange(true)
           this.focusInput()
@@ -324,6 +326,7 @@ export struct SearchBar {
           .justifyContent(FlexAlign.Center)
           .alignItems(VerticalAlign.Center)
           .margin({ right: 2 })
+          .clickEffect({ level: ClickEffectLevel.LIGHT })
           .onClick(() => {
             this.submit()
           })
@@ -372,6 +375,7 @@ export struct SearchBar {
               .height(SIZE_ICON_TOUCH)
               .textAlign(TextAlign.Center)
               .borderRadius(SIZE_ICON_TOUCH / 2)
+              .clickEffect({ level: ClickEffectLevel.LIGHT })
               .onClick(() => {
                 this.text = ''
                 this.onHistoryVisibleChange(false)
@@ -387,6 +391,7 @@ export struct SearchBar {
               .fontColor(COLOR_TEXT_SECONDARY)
               .padding({ left: 8, right: 2, top: 4, bottom: 4 })
               .margin({ left: 2 })
+              .clickEffect({ level: ClickEffectLevel.LIGHT })
               .onClick(() => {
                 this.collapse()
               })
@@ -432,6 +437,7 @@ export struct SearchBar {
           .fontSize(TEXT_CAPTION_SMALL)
           .fontColor(COLOR_TEXT_SECONDARY)
           .padding({ left: 8, right: 8, top: 4, bottom: 4 })
+          .clickEffect({ level: ClickEffectLevel.LIGHT })
           .onClick(() => {
             this.onHistoryVisibleChange(false)
             this.onClearHistory()
@@ -464,6 +470,7 @@ export struct SearchBar {
             .height(SIZE_ICON_TOUCH)
             .textAlign(TextAlign.Center)
             .borderRadius(SIZE_ICON_TOUCH / 2)
+            .clickEffect({ level: ClickEffectLevel.LIGHT })
             .onClick(() => {
               this.onRemoveHistory(item.key)
             })
@@ -472,6 +479,7 @@ export struct SearchBar {
         .height(48)
         .padding({ left: 14, right: 8 })
         .alignItems(VerticalAlign.Center)
+        .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.98 })
         .onClick(() => {
           this.pick(item)
         })

@@ -67,6 +67,11 @@ export struct BottomNavigation {
     }
     .layoutWeight(1)
     .alignItems(HorizontalAlign.Center)
+    // 【按压态】系统级点击反馈：按下即缩放，抬手回弹。
+    // 应用市场「点击操作响应时延」量的是"抬手→界面变化首帧"，没有按压态时
+    // 首帧要等 JS 重建 + 布局 + 合成，真机上这段能到几百毫秒；加上它以后
+    // 抬手第一帧就是回弹动画，不再依赖业务逻辑跑完。
+    .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
     .onClick(() => {
       this.onTabChange(index)
     })

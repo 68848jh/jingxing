@@ -3860,6 +3860,7 @@ export struct MapPage {
               .backgroundColor(COLOR_CARD_BACKGROUND)
               .borderRadius(8)
               .opacity(0.94)
+              .clickEffect({ level: ClickEffectLevel.LIGHT })
               .onClick(() => {
                 this.onZoomIn()
               })
@@ -3874,6 +3875,7 @@ export struct MapPage {
               .borderRadius(8)
               .opacity(0.94)
               .margin({ top: 8 })
+              .clickEffect({ level: ClickEffectLevel.LIGHT })
               .onClick(() => {
                 this.onZoomOut()
               })
@@ -3889,6 +3891,7 @@ export struct MapPage {
               .borderRadius(8)
               .opacity(0.94)
               .margin({ top: 8 })
+              .clickEffect({ level: ClickEffectLevel.LIGHT })
               .onClick(() => {
                 this.layerPanelVisible = !this.layerPanelVisible
               })
@@ -3943,6 +3946,7 @@ export struct MapPage {
                 .borderRadius(SIZE_BUTTON_RADIUS)
                 .border({ width: 1, color: COLOR_ACCENT })
                 .margin({ top: 14 })
+                .clickEffect({ level: ClickEffectLevel.LIGHT })
                 .onClick(() => {
                   this.reloadMap()
                 })
@@ -4005,6 +4009,7 @@ export struct MapPage {
             .height(SIZE_ICON_TOUCH)
             .maxLines(1)
             .margin({ bottom: 6 })
+            .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
             .onClick(() => {
               this.onSelectMapType(option.type)
             })
@@ -4047,6 +4052,7 @@ export struct MapPage {
       .width('100%')
       .height(SIZE_ICON_TOUCH)
       .alignItems(VerticalAlign.Center)
+      .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.98 })
       .onClick(() => {
         this.onToggleTraffic(!this.trafficOn)
       })
@@ -4228,6 +4234,7 @@ export struct MapPage {
           .textAlign(TextAlign.Center)
           .backgroundColor(COLOR_SCRIM_LIGHT)
           .borderRadius(SIZE_ICON_TOUCH / 2)
+          .clickEffect({ level: ClickEffectLevel.LIGHT })
           .onClick(() => {
             this.closeShotViewer()
           })
@@ -4294,6 +4301,7 @@ export struct MapPage {
             .padding({ left: 16, right: 16, top: 8, bottom: 8 })
             .backgroundColor(COLOR_SCRIM_LIGHT)
             .borderRadius(SIZE_BUTTON_RADIUS)
+            .clickEffect({ level: ClickEffectLevel.LIGHT })
             .onClick(() => {
               this.openComments()
             })
@@ -4343,6 +4351,7 @@ export struct MapPage {
           .width(SIZE_ICON_TOUCH)
           .height(SIZE_ICON_TOUCH)
           .textAlign(TextAlign.Center)
+          .clickEffect({ level: ClickEffectLevel.LIGHT })
           .onClick(() => {
             this.commentSheetVisible = false
           })
@@ -4422,6 +4431,7 @@ export struct MapPage {
             .padding({ left: 14, right: 14, top: 8, bottom: 8 })
             .borderRadius(SIZE_BUTTON_RADIUS)
             .backgroundColor(this.commentSending ? COLOR_TEXT_MUTED : COLOR_ACCENT)
+            .clickEffect({ level: ClickEffectLevel.LIGHT })
             .onClick(() => {
               this.submitComment()
             })

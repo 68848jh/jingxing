@@ -314,6 +314,7 @@ export struct MarkerInfoCard {
             .width(SIZE_ICON_TOUCH)
             .height(SIZE_ICON_TOUCH)
             .textAlign(TextAlign.Center)
+            .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.95 })
             .onClick(() => {
               this.onClose()
             })
@@ -363,6 +364,7 @@ export struct MarkerInfoCard {
                 .borderRadius(SIZE_BUTTON_RADIUS)
                 .layoutWeight(1)
                 .textAlign(TextAlign.Center)
+                .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.95 })
                 .onClick(() => {
                   this.onSetRouteOrigin()
                 })
@@ -376,6 +378,7 @@ export struct MarkerInfoCard {
                 .borderRadius(SIZE_BUTTON_RADIUS)
                 .layoutWeight(1)
                 .textAlign(TextAlign.Center)
+                .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.95 })
                 .onClick(() => {
                   this.onSetRouteDestination()
                 })
@@ -392,6 +395,7 @@ export struct MarkerInfoCard {
                 .borderRadius(SIZE_BUTTON_RADIUS)
                 .layoutWeight(1)
                 .textAlign(TextAlign.Center)
+                .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.95 })
                 .onClick(() => {
                   this.onAddRouteViaWaypoint()
                 })
@@ -405,6 +409,7 @@ export struct MarkerInfoCard {
                 .borderRadius(SIZE_BUTTON_RADIUS)
                 .layoutWeight(1)
                 .textAlign(TextAlign.Center)
+                .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.95 })
                 .onClick(() => {
                   this.onAddRouteAvoidPoint()
                 })
@@ -424,6 +429,7 @@ export struct MarkerInfoCard {
               .borderRadius(SIZE_BUTTON_RADIUS)
               .layoutWeight(1)
               .textAlign(TextAlign.Center)
+              .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.95 })
               .onClick(() => {
                 this.onPlanRoute()
               })
@@ -438,6 +444,7 @@ export struct MarkerInfoCard {
               .borderRadius(SIZE_BUTTON_RADIUS)
               .layoutWeight(1)
               .textAlign(TextAlign.Center)
+              .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.95 })
               .onClick(() => {
                 this.onToggleFavorite()
               })
@@ -456,6 +463,7 @@ export struct MarkerInfoCard {
             .width('100%')
             .textAlign(TextAlign.Center)
             .margin({ top: 12 })
+            .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.95 })
             .onClick(() => {
               this.onPlanRoute()
             })
@@ -470,6 +478,7 @@ export struct MarkerInfoCard {
               .borderRadius(SIZE_BUTTON_RADIUS)
               .layoutWeight(1)
               .textAlign(TextAlign.Center)
+              .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.95 })
               .onClick(() => {
                 this.onPlanRoute()
               })
@@ -483,6 +492,7 @@ export struct MarkerInfoCard {
               .borderRadius(SIZE_BUTTON_RADIUS)
               .layoutWeight(1)
               .textAlign(TextAlign.Center)
+              .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.95 })
               .onClick(() => {
                 this.onNavigate()
               })
@@ -505,6 +515,7 @@ export struct MarkerInfoCard {
             Text(this.commentLabel())
               .fontSize(TEXT_CAPTION_SMALL - 1)
               .fontColor(this.commentCount > 0 ? COLOR_ACCENT : COLOR_TEXT_SECONDARY)
+              .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.95 })
               .onClick(() => {
                 this.onOpenComments()
               })
@@ -513,6 +524,7 @@ export struct MarkerInfoCard {
           Text('信息有误？反馈')
             .fontSize(TEXT_CAPTION_SMALL - 1)
             .fontColor(COLOR_TEXT_MUTED)
+            .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.95 })
             .onClick(() => {
               this.onFeedback()
             })
@@ -715,6 +727,7 @@ export struct MarkerInfoCard {
         .height(SIZE_ICON_TOUCH)
         .textAlign(TextAlign.Center)
         .alignSelf(ItemAlign.Start)
+        .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.95 })
         .onClick(() => {
           this.onClose()
         })
@@ -824,6 +837,7 @@ export struct MarkerInfoCard {
       .margin({ top: 10 })
       .borderRadius(SIZE_BUTTON_RADIUS)
       .backgroundColor(COLOR_BUTTON_BACKGROUND)
+      .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.95 })
       .onClick(() => {
         this.onOpenShot()
       })

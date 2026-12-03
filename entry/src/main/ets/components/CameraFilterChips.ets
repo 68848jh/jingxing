@@ -40,6 +40,8 @@ export struct CameraFilterChips {
           .height(SIZE_ICON_TOUCH)
           .maxLines(1)
           .padding({ left: 2, right: 2 })
+          // 按压态：抬手即有可见变化，不等地图点位重建
+          .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
           .onClick(() => {
             if (this.filter === filter) {
               return
