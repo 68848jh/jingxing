@@ -117,6 +117,8 @@ export struct SettingItem {
     })
     .backgroundColor(this.pressed ? COLOR_PRESSED : Color.Transparent)
     .animation({ duration: 90, curve: Curve.EaseOut })
+    // no-feedback: 下面 onTouch 自己维护 pressed 态（按下变色、抬手复原），
+    // 已经满足"抬手即有可见变化"，再叠 clickEffect 会双重反馈
     .onClick(() => {
       this.onItemClick()
     })

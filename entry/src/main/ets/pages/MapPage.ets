@@ -3289,6 +3289,7 @@ export struct MapPage {
       // 点击回调（onMapClick）要等 SDK 消息回来，且和拖拽/双击缩放混在一起，
       // 收起搜索的时机和动作都不受控；盖一层是同步的，行为最确定。
       if (this.searchExpanded) {
+        // no-feedback: 全屏透明捕获层，缩放在视觉上不可见，加按压态没有意义
         Column()
           .width('100%')
           .height('100%')
@@ -4273,6 +4274,7 @@ export struct MapPage {
       .width('100%')
       .layoutWeight(1)
       .justifyContent(FlexAlign.Center)
+      // no-feedback: 整块实景图区域点哪都关闭，缩放图片本身会很怪
       .onClick(() => {
         this.closeShotViewer()
       })
