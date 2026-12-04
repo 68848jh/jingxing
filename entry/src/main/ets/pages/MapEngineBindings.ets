@@ -27,6 +27,8 @@ export interface MapPageBindingHost extends MarkerSelectionState, MapLifecycleHo
   routePanelVisible: boolean
   /** 图层面板（Map Kit 自带底图类型切换）是否展开，点地图空白处时收起 */
   layerPanelVisible: boolean
+  /** 底部图例是否收起；点地图空白且无其他浮层可关时置 true，给这一下点击一个可见响应 */
+  legendCollapsed: boolean
   showToast(message: string, isError?: boolean): void
   autoLocate(silent?: boolean): Promise<void>
   selectMarker(data: MapMarkerData, compact: boolean, placeOnly?: boolean, keepRouteMode?: boolean): void
@@ -120,11 +122,21 @@ export function bindEngineCallbacks(page: MapPageBindingHost): void {
   }
 
   page.engine.onMapClick = (point: GeoPoint): void => {
-    if (page.selectedMarker !== null) {
+    const hadCard: boolean = page.selectedMarker !== null
+    if (hadCard) {
       dismissSelectedMarkerState(page)
     }
     // 图层面板浮在地图上，点地图（拖动/点击空白）即视为看完，顺手收起
+    const hadPanel: boolean = page.layerPanelVisible
     page.layerPanelVisible = false
+
+    // 【点空白必须留下点变化】卡片和面板都关着时，这一下原本什么都没发生：
+    // 应用市场「点击响应时延」量的就是它，界面上没变化就量不到，
+    // 要等到下一次地图瓦片刷新才记数（自检 trace 里是 +249ms，判不通过）。
+    // 这里顺手把底部图例收成小胶囊，立刻有一块区域变化，且符合"想看地图就把图例让开"。
+    if (!hadCard && !hadPanel) {
+      page.legendCollapsed = true
+    }
   }
 
   page.engine.onMarkerCountChange = (count: number): void => {

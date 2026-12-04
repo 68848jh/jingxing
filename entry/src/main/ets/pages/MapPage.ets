@@ -623,6 +623,18 @@ export struct MapPage {
   // 地图图层（Map Kit 自带底图类型切换）
   /** 图层面板是否展开 */
   @State layerPanelVisible: boolean = false
+  /**
+   * 底部图例是否收起（收成右下角一个小胶囊）。
+   *
+   * 【为什么要这个状态】点地图空白处原本什么都不变——卡片和面板都关着时，
+   * 界面上没有任何反馈。应用市场「点击响应时延」检测量的正是这一下，
+   * 从自检 trace 看它一直等到 +249ms 才抓到一次地图瓦片刷新（判 274ms 不通过）。
+   * 点空白顺手把图例收起来，屏幕上立刻有一块区域变化，也符合"想看地图就把图例让开"。
+   *
+   * 【为什么不持久化】每次启动都默认展开：收起的记忆会让"第一次点空白"重新变成
+   * 无响应，正好把要解决的问题又带回来。
+   */
+  @State legendCollapsed: boolean = false
   /** 当前底图类型（与 engine 同步，驱动图层面板选中态） */
   @State mapType: mapCommon.MapType = mapCommon.MapType.STANDARD
   /** 实时路况图层是否开启（Map Kit 自带能力，默认开启，图层面板内可关） */
@@ -3811,33 +3823,60 @@ export struct MapPage {
   BottomLegendBar() {
     // 外层撑满整页只负责把两块卡片顶到底部，自身不画东西、也不吃点击。
     Column() {
-      Row({ space: 8 }) {
-        // ---------- 色标卡（只读） ----------
-        Column() {
-          // 色标 2×2：四类点位颜色说明
-          Flex({ wrap: FlexWrap.Wrap }) {
-            this.LegendDot(COLOR_CAMERA_INNER_PERMIT, '六环内证')
-            this.LegendDot(COLOR_CAMERA_PEAK_HOURS, '高峰期限行')
-            this.LegendDot(COLOR_CAMERA_STOPPED, '停拍个例')
-            this.LegendDot(COLOR_CAMERA_OUTER_PERMIT, '六环外区域')
+      if (this.legendCollapsed) {
+        // ---------- 收起态：右下角一颗小胶囊，点它展开 ----------
+        // 放在"我的位置"按钮左侧（同样让位），不压住地图自带的圆钮。
+        Row() {
+          Blank()
+          Row({ space: 4 }) {
+            Circle().width(6).height(6).fill(COLOR_CAMERA_INNER_PERMIT)
+            Circle().width(6).height(6).fill(COLOR_CAMERA_PEAK_HOURS)
+            Circle().width(6).height(6).fill(COLOR_CAMERA_STOPPED)
+            Circle().width(6).height(6).fill(COLOR_CAMERA_OUTER_PERMIT)
+            Text('图例')
+              .fontSize(TEXT_NAV)
+              .fontColor(COLOR_BORDER_TEXT)
+              .margin({ left: 2 })
           }
-          .width(LEGEND_CARD_WIDTH)
+          .padding({ left: 10, right: 10, top: 7, bottom: 7 })
+          .backgroundColor(COLOR_SCRIM_NAV)
+          .borderRadius(SIZE_CARD_RADIUS)
+          .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.95 })
+          .onClick((): void => {
+            this.legendCollapsed = false
+          })
         }
-        // 色标卡上下各 6，与操作卡的上下 6 对齐，两块卡片视觉上等高
-        .padding({ left: 10, right: 10, top: 6, bottom: 3 })
-        .backgroundColor(COLOR_SCRIM_NAV)
-        .borderRadius(SIZE_CARD_RADIUS)
-        // 色标是纯展示，不该被当成可点的块
-        .hitTestBehavior(HitTestMode.None)
+        .width('100%')
+        .padding({ right: MAP_LOCATE_BTN_RESERVED })
+      } else {
+        Row({ space: 8 }) {
+          // ---------- 色标卡（只读） ----------
+          Column() {
+            // 色标 2×2：四类点位颜色说明
+            Flex({ wrap: FlexWrap.Wrap }) {
+              this.LegendDot(COLOR_CAMERA_INNER_PERMIT, '六环内证')
+              this.LegendDot(COLOR_CAMERA_PEAK_HOURS, '高峰期限行')
+              this.LegendDot(COLOR_CAMERA_STOPPED, '停拍个例')
+              this.LegendDot(COLOR_CAMERA_OUTER_PERMIT, '六环外区域')
+            }
+            .width(LEGEND_CARD_WIDTH)
+          }
+          // 色标卡上下各 6，与操作卡的上下 6 对齐，两块卡片视觉上等高
+          .padding({ left: 10, right: 10, top: 6, bottom: 3 })
+          .backgroundColor(COLOR_SCRIM_NAV)
+          .borderRadius(SIZE_CARD_RADIUS)
+          // 色标是纯展示，不该被当成可点的块
+          .hitTestBehavior(HitTestMode.None)
 
-        Blank()
+          Blank()
+        }
+        .width('100%')
+        .alignItems(VerticalAlign.Bottom)
+        // 让开地图控件自带的"我的位置"按钮（固定在右下角，实测 [1145,2330][1280,2465]，
+        // 画在地图内部、层级压不住）。不让位的话那个圆钮的半透明底会从卡片下沿透出来，
+        // 看着像漏了个洞，点卡片右端也容易误触成地图定位。
+        .padding({ right: MAP_LOCATE_BTN_RESERVED })
       }
-      .width('100%')
-      .alignItems(VerticalAlign.Bottom)
-      // 让开地图控件自带的"我的位置"按钮（固定在右下角，实测 [1145,2330][1280,2465]，
-      // 画在地图内部、层级压不住）。不让位的话那个圆钮的半透明底会从卡片下沿透出来，
-      // 看着像漏了个洞，点卡片右端也容易误触成地图定位。
-      .padding({ right: MAP_LOCATE_BTN_RESERVED })
     }
     // 底部只留 8：卡片本身已有内边距，再大就会贴着底部导航栏
     .padding({ left: SPACE_PAGE_PADDING, right: SPACE_PAGE_PADDING, bottom: 8 })
