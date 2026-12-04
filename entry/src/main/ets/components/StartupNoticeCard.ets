@@ -7,8 +7,9 @@
  *      两条浮层叠在一起，谁压谁全看时序。
  *   2. 首次使用提示（路线规划失败时可以自己加途经点）——只弹一次。
  *
- * 【为什么合并】两者都在"地图刚就绪"这一刻出现，分开展示必然打架；
- * 合并后一次看全，一个「知道了」关掉，也不会出现"关掉一个还剩一个"。
+ * 【只在有更新时才弹】这张卡由"点位数据确实变了"触发。没有更新就不弹，
+ * 首用提示也不单独出现——两张卡拆开弹过一版，用户反馈"没更新还弹一下"更烦。
+ * 首用提示的"已看过"标记因此只在真正弹出来时才写，不会因为没更新被白白消耗。
  *
  * 【为什么仍然不用遮罩】卡片浮在底部色标之上，空白处照常拖图、点图。
  * 遮罩会把地图整个压暗，用户第一眼看到的不是地图而是灰屏。
@@ -28,8 +29,10 @@ import {
   TEXT_CAPTION_SMALL
 } from '../utils/AppTheme'
 
-/** 卡片里最多列出几条新增点位，再多就截断成"还有 N 个" */
-const NAMES_VISIBLE_MAX: number = 5
+/** 折叠时列出几条，其余走「查看全部」 */
+const NAMES_COLLAPSED_MAX: number = 5
+/** 展开后列表的最大高度（vp）：超过就内部滚动，不把整张卡撑到屏幕外 */
+const LIST_MAX_HEIGHT: number = 240
 
 @Component
 export struct StartupNoticeCard {
@@ -37,17 +40,30 @@ export struct StartupNoticeCard {
   @Prop addedCount: number = 0
   /** 移除点位数，只在新增大区块的副行里提一句 */
   @Prop removedCount: number = 0
-  /** 新增点位路名（最多展示 NAMES_VISIBLE_MAX 条） */
+  /** 新增点位路名全量（上游封顶 200 条），折叠时只显示前几条 */
   @Prop addedNames: string[] = []
   /** 是否展示首用提示区块（OnboardingTipService 决定） */
   @Prop showOnboarding: boolean = true
 
+  /** 是否展开完整名单 */
+  @State private expanded: boolean = false
+
   onDismiss: () => void = () => {}
 
-  private visibleNames(): string[] {
-    return this.addedNames.length > NAMES_VISIBLE_MAX
-      ? this.addedNames.slice(0, NAMES_VISIBLE_MAX)
+  private collapsedNames(): string[] {
+    return this.addedNames.length > NAMES_COLLAPSED_MAX
+      ? this.addedNames.slice(0, NAMES_COLLAPSED_MAX)
       : this.addedNames
+  }
+
+  @Builder
+  NameRow(name: string) {
+    Text('· ' + name)
+      .fontSize(TEXT_CAPTION_SMALL)
+      .fontColor(COLOR_TEXT_SECONDARY)
+      .maxLines(1)
+      .textOverflow({ overflow: TextOverflow.Ellipsis })
+      .width('100%')
   }
 
   @Builder
@@ -66,26 +82,51 @@ export struct StartupNoticeCard {
       .margin({ top: 6 })
       .width('100%')
 
-    Column({ space: 4 }) {
-      ForEach(this.visibleNames(), (name: string) => {
-        Text('· ' + name)
-          .fontSize(TEXT_CAPTION_SMALL)
-          .fontColor(COLOR_TEXT_SECONDARY)
-          .maxLines(1)
-          .textOverflow({ overflow: TextOverflow.Ellipsis })
-          .width('100%')
-      }, (name: string, index: number) => name + index)
-    }
-    .width('100%')
-    .alignItems(HorizontalAlign.Start)
-    .margin({ top: 8 })
+    if (this.expanded) {
+      // 展开态：完整名单，超出高度就在卡片内部滚，不动外面
+      List({ space: 4 }) {
+        ForEach(this.addedNames, (name: string, index: number) => {
+          ListItem() {
+            this.NameRow(name)
+          }
+        }, (name: string, index: number) => name + index)
+      }
+      .width('100%')
+      .constraintSize({ maxHeight: LIST_MAX_HEIGHT })
+      .margin({ top: 8 })
+      .scrollBar(BarState.Auto)
 
-    if (this.addedCount > this.visibleNames().length) {
-      Text('还有 ' + (this.addedCount - this.visibleNames().length) + ' 个，已在地图上标出')
+      Text('收起')
         .fontSize(TEXT_CAPTION_SMALL)
-        .fontColor(COLOR_TEXT_MUTED)
-        .margin({ top: 4 })
-        .width('100%')
+        .fontColor(COLOR_ACCENT)
+        .padding({ top: 6, bottom: 2 })
+        .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+        .onClick((): void => {
+          this.expanded = false
+        })
+    } else {
+      Column({ space: 4 }) {
+        ForEach(this.collapsedNames(), (name: string) => {
+          this.NameRow(name)
+        }, (name: string, index: number) => name + index)
+      }
+      .width('100%')
+      .alignItems(HorizontalAlign.Start)
+      .margin({ top: 8 })
+
+      // 只在确实还有更多时才给入口；名单没取全（超过上限）时说清是"前 N 条"
+      if (this.addedCount > this.collapsedNames().length) {
+        Text(this.addedNames.length < this.addedCount
+          ? '查看前 ' + this.addedNames.length + ' 个 ›'
+          : '查看全部 ' + this.addedCount + ' 个 ›')
+          .fontSize(TEXT_CAPTION_SMALL)
+          .fontColor(COLOR_ACCENT)
+          .padding({ top: 6, bottom: 2 })
+          .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+          .onClick((): void => {
+            this.expanded = true
+          })
+      }
     }
   }
 

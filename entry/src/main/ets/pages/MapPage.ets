@@ -1628,10 +1628,13 @@ export struct MapPage {
       return
     }
     this.noticePolling = false
-    const onboarding: boolean = onboardingTipService.shouldShowViaTip()
-    if (!onboarding && !hasUpdate) {
+    // 【只在点位数据确实有更新时才弹】没有更新就什么都不显示，首用提示也不单独出现。
+    // 关键是这里**不写**"已看过"标记——否则一次没更新的启动就把提示消耗掉了，
+    // 等哪天真有更新，用户反而看不到那句"规划失败可以自己加途经点"。
+    if (!hasUpdate) {
       return
     }
+    const onboarding: boolean = onboardingTipService.shouldShowViaTip()
     if (hasUpdate && notice !== null) {
       this.noticeAddedCount = notice.added
       this.noticeRemovedCount = notice.removed

@@ -40,6 +40,9 @@ const DATA_NAME: string = 'cameras.json'
 const TMP_NAME: string = 'cameras.json.tmp'
 const PREV_NAME: string = 'cameras.prev.json'
 
+/** 增量名单最多收集多少条：够用户翻完整名单，又不至于把 AppStorage 撑大 */
+const ADDED_NAMES_MAX: number = 200
+
 /** 服务端 latest.json 结构 */
 interface LatestMeta {
   version: number
@@ -82,7 +85,7 @@ export class CameraUpdateResult {
   addedCount: number = 0
   /** 本次更新消失的点位数 */
   removedCount: number = 0
-  /** 新增点位的前几条路名，用于界面提示（最多 3 条） */
+  /** 新增点位的路名，供界面列完整名单（上限 ADDED_NAMES_MAX 条） */
   addedNames: string[] = []
 
   static skipped(reason: string): CameraUpdateResult {
@@ -120,8 +123,12 @@ export function describeAddedPoints(result: CameraUpdateResult): string {
   if (result.addedNames.length === 0) {
     return '新增 ' + result.addedCount + ' 个点位'
   }
-  const tail: string = result.addedCount > result.addedNames.length ? ' 等' : ''
-  return '新增 ' + result.addedCount + ' 个点位（' + result.addedNames.join('、') + tail + '）'
+  // 一句话里只点名前 3 个，剩下的用"等"带过——名单全量在 addedNames 里，给列表用
+  const head: string[] = result.addedNames.length > 3
+    ? result.addedNames.slice(0, 3)
+    : result.addedNames
+  const tail: string = result.addedCount > head.length ? ' 等' : ''
+  return '新增 ' + result.addedCount + ' 个点位（' + head.join('、') + tail + '）'
 }
 
 export class CameraDataUpdater {
@@ -302,7 +309,9 @@ export class CameraDataUpdater {
       nextPoints.forEach((name: string, key: string) => {
         if (!prevKeys.has(key)) {
           added += 1
-          if (names.length < 3 && name.length > 0) {
+          // 存"全部"给用户翻，不再是前 3 条：卡片里能展开看完整名单。
+          // 封顶 200 条——单次更新到这个量级已经远超正常，再多只会把 AppStorage 撑大。
+          if (names.length < ADDED_NAMES_MAX && name.length > 0) {
             names.push(name)
           }
         }
