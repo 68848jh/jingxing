@@ -27,7 +27,7 @@ import { routeHistoryService } from '../services/RouteHistoryService'
 import { routeSnapshotService } from '../services/RouteSnapshotService'
 import { onboardingTipService } from '../services/OnboardingTipService'
 import { huaweiAccountService } from '../services/HuaweiAccountService'
-import { cameraDataUpdater, CameraUpdateResult } from '../services/CameraDataUpdater'
+import { cameraDataUpdater, CameraUpdateResult, describeAddedPoints } from '../services/CameraDataUpdater'
 
 const TAB_MAP: number = 0
 const TAB_FAVORITES: number = 1
@@ -131,6 +131,19 @@ struct Index {
       .then((result: CameraUpdateResult): void => {
         if (result.updated) {
           AppStorage.setOrCreate('cameraDataVersion', result.version)
+        }
+        // 有新增点位就明说多了哪几个：静默换数据会让用户觉得"地图自己变了"。
+        // 没有新增（纯订正/删除）保持静默，不打扰。
+        const added: string = describeAddedPoints(result)
+        if (added.length > 0) {
+          try {
+            this.getUIContext().getPromptAction().showToast({
+              message: '点位数据已更新：' + added,
+              duration: 3000
+            })
+          } catch (err) {
+            console.error('toast added points failed: ' + String(err))
+          }
         }
       })
       .catch((err: Object): void => {

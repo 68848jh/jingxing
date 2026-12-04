@@ -28,7 +28,7 @@ import {
   ICP_LICENSE_URL
 } from '../config/AppInfoConfig'
 import { SETTING_ENTRIES, SettingEntry } from '../config/Settings'
-import { cameraDataUpdater, CameraUpdateResult } from '../services/CameraDataUpdater'
+import { cameraDataUpdater, CameraUpdateResult, describeAddedPoints } from '../services/CameraDataUpdater'
 import { PageTopBar } from '../components/PageTopBar'
 import { SettingItem } from '../components/SettingItem'
 import {
@@ -77,11 +77,13 @@ const DIVIDER_INDENT: number = 60
 
 /**
  * 把更新器的内部原因翻成用户能看懂的一句话。
- * 刻意不提条数与日期——产品口径里这两项不进界面。
+ * 有新增点位时点名列出——"已更新"三个字等于什么都没说，
+ * 用户真正想知道的是"这次多了哪几个"。
  */
 function updateMessage(result: CameraUpdateResult): string {
   if (result.updated) {
-    return '已更新到最新点位数据'
+    const added: string = describeAddedPoints(result)
+    return added.length > 0 ? '点位已更新：' + added : '已更新到最新点位数据'
   }
   const reason: string = result.reason
   if (reason === '已是最新版本') {

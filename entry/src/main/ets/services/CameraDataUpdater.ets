@@ -49,6 +49,23 @@ interface LatestMeta {
   url: string
 }
 
+/** 算增量时只需要经纬度和路名，其余字段不读 */
+interface RawPointLite {
+  lat?: number
+  lng?: number
+  roadName?: string
+}
+
+/** 一次更新的增量结果 */
+interface PointDiff {
+  /** 新增点位数 */
+  added: number
+  /** 消失点位数 */
+  removed: number
+  /** 新增点位的前几条路名（最多 3 条） */
+  names: string[]
+}
+
 /** 一次检查的结果 */
 export class CameraUpdateResult {
   /** 今天是否真的发了检查（false = 已检查过 / 未配置 / 并发合并） */
@@ -61,12 +78,34 @@ export class CameraUpdateResult {
   count: number = 0
   /** 未更新/未检查的原因，只用于日志排查 */
   reason: string = ''
+  /** 本次更新新增的点位数（按坐标稳定键比对上一版） */
+  addedCount: number = 0
+  /** 本次更新消失的点位数 */
+  removedCount: number = 0
+  /** 新增点位的前几条路名，用于界面提示（最多 3 条） */
+  addedNames: string[] = []
 
   static skipped(reason: string): CameraUpdateResult {
     const r: CameraUpdateResult = new CameraUpdateResult()
     r.reason = reason
     return r
   }
+}
+
+/**
+ * 把"新增了哪些点位"翻成一句人话，如「新增 3 个点位（望京北路…、…） 等」。
+ * 没有新增返回空串，调用方据此决定要不要提这句。
+ * 放这里而不是各页面各写一份：设置页手动检查和启动自动检查必须说同一句话。
+ */
+export function describeAddedPoints(result: CameraUpdateResult): string {
+  if (result.addedCount <= 0) {
+    return ''
+  }
+  if (result.addedNames.length === 0) {
+    return '新增 ' + result.addedCount + ' 个点位'
+  }
+  const tail: string = result.addedCount > result.addedNames.length ? ' 等' : ''
+  return '新增 ' + result.addedCount + ' 个点位（' + result.addedNames.join('、') + tail + '）'
 }
 
 export class CameraDataUpdater {
@@ -206,9 +245,152 @@ export class CameraDataUpdater {
     result.version = meta.version
     result.count = count
     result.reason = '已更新'
+
+    // 6) 算增量：让用户知道"这次多了哪些点位"，而不是只说一句"已更新"。
+    //    writeAtomic 已把旧数据留成 cameras.prev.json，直接拿它比对即可。
+    const diff: PointDiff | null = CameraDataUpdater.diffAgainstPrev(ctx, data)
+    if (diff !== null) {
+      result.addedCount = diff.added
+      result.removedCount = diff.removed
+      result.addedNames = diff.names
+    }
+
     // 关键事件：用户反馈"数据没更新"时，先看这条有没有出现
-    log.evt('data_updated', 'version=' + meta.version + ' count=' + count)
+    log.evt('data_updated', 'version=' + meta.version + ' count=' + count
+      + ' added=' + result.addedCount + ' removed=' + result.removedCount)
     return result
+  }
+
+  /**
+   * 比对上一版，算出新增/消失的点位。
+   *
+   * 【身份用坐标不用 id】id 是抓取脚本每次重抓重新编的，一更新就全变；
+   * 坐标 6 位小数才是稳定键（与服务端 stable_key、实景图、评论同一口径）。
+   * 这里只为了"告诉用户多了哪几个"，宁可漏判也不要误报，所以任一侧解析失败
+   * 就整体返回 null，界面回退成原来的"已更新"文案。
+   */
+  private static diffAgainstPrev(ctx: common.Context, data: ArrayBuffer): PointDiff | null {
+    try {
+      const prevText: string | null = CameraDataUpdater.readPrevText(ctx)
+      if (prevText === null) {
+        return null
+      }
+      const prevKeys: Map<string, boolean> | null = CameraDataUpdater.keysOf(prevText)
+      const nextText: string = util.TextDecoder.create('utf-8').decodeToString(new Uint8Array(data))
+      const nextPoints: Map<string, string> | null = CameraDataUpdater.pointsOf(nextText)
+      if (prevKeys === null || nextPoints === null) {
+        return null
+      }
+      const names: string[] = []
+      let added: number = 0
+      nextPoints.forEach((name: string, key: string) => {
+        if (!prevKeys.has(key)) {
+          added += 1
+          if (names.length < 3 && name.length > 0) {
+            names.push(name)
+          }
+        }
+      })
+      let removed: number = 0
+      prevKeys.forEach((_v: boolean, key: string) => {
+        if (!nextPoints.has(key)) {
+          removed += 1
+        }
+      })
+      const out: PointDiff = { added: added, removed: removed, names: names }
+      return out
+    } catch (err) {
+      log.w('diff against prev failed: ' + String(err))
+      return null
+    }
+  }
+
+  /**
+   * 读"上一版"数据：优先沙箱里的 cameras.prev.json，没有就回退包内基线。
+   *
+   * 【为什么要回退基线】装机后第一次收到更新时沙箱里还没有 cameras.prev.json，
+   * 若直接放弃，用户看到的仍是"已更新"三个字，而这一次恰恰是新增最多的一次。
+   * 基线就是安装包里那份 rawfile，拿它当"上一版"语义是对的。
+   */
+  private static readPrevText(ctx: common.Context): string | null {
+    const prevPath: string = ctx.filesDir + '/' + DATA_DIR + '/' + PREV_NAME
+    try {
+      if (fileIo.accessSync(prevPath)) {
+        const stat: fileIo.Stat = fileIo.statSync(prevPath)
+        if (stat.size > 0) {
+          const file: fileIo.File = fileIo.openSync(prevPath, fileIo.OpenMode.READ_ONLY)
+          try {
+            const buf: ArrayBuffer = new ArrayBuffer(stat.size)
+            const readLen: number = fileIo.readSync(file.fd, buf)
+            return util.TextDecoder.create('utf-8').decodeToString(new Uint8Array(buf, 0, readLen))
+          } finally {
+            fileIo.closeSync(file)
+          }
+        }
+      }
+    } catch (err) {
+      log.w('read prev failed: ' + String(err))
+    }
+    try {
+      const raw: Uint8Array = ctx.resourceManager.getRawFileContentSync(DATA_NAME)
+      return util.TextDecoder.create('utf-8').decodeToString(raw)
+    } catch (err) {
+      log.w('read baseline rawfile failed: ' + String(err))
+      return null
+    }
+  }
+
+  /** 旧数据只需要"有哪些键"，不关心名字 */
+  private static keysOf(text: string): Map<string, boolean> | null {
+    try {
+      const parsed: object = JSON.parse(text) as object
+      if (!Array.isArray(parsed)) {
+        return null
+      }
+      const keys: Map<string, boolean> = new Map<string, boolean>()
+      const top: Object[] = parsed as Object[]
+      for (let i = 0; i < top.length; i++) {
+        const element: Object = top[i]
+        const list: Object[] = Array.isArray(element) ? element as Object[] : [element]
+        for (let j = 0; j < list.length; j++) {
+          const p: RawPointLite = list[j] as RawPointLite
+          if (typeof p.lat !== 'number' || typeof p.lng !== 'number') {
+            continue
+          }
+          keys.set(p.lng.toFixed(6) + ',' + p.lat.toFixed(6), true)
+        }
+      }
+      return keys
+    } catch (err) {
+      return null
+    }
+  }
+
+  /** 新数据要"键 → 路名"，用来在提示里点名 */
+  private static pointsOf(text: string): Map<string, string> | null {
+    try {
+      const parsed: object = JSON.parse(text) as object
+      if (!Array.isArray(parsed)) {
+        return null
+      }
+      const map: Map<string, string> = new Map<string, string>()
+      const top: Object[] = parsed as Object[]
+      for (let i = 0; i < top.length; i++) {
+        const element: Object = top[i]
+        const list: Object[] = Array.isArray(element) ? element as Object[] : [element]
+        for (let j = 0; j < list.length; j++) {
+          const p: RawPointLite = list[j] as RawPointLite
+          if (typeof p.lat !== 'number' || typeof p.lng !== 'number') {
+            continue
+          }
+          const name: string = typeof p.roadName === 'string' ? p.roadName : ''
+          map.set(p.lng.toFixed(6) + ',' + p.lat.toFixed(6), name)
+        }
+      }
+      return map
+    } catch (err) {
+      return null
+    }
   }
 
   private async getStore(ctx: common.Context): Promise<preferences.Preferences | null> {
