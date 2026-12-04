@@ -525,7 +525,10 @@ export struct MinePage {
     }
     .width(SIZE_AVATAR)
     .height(SIZE_AVATAR)
-    .gesture(LongPressGesture({ duration: 600 }).onAction(() => {
+    // 长按时长取 500ms：《应用 UX 体验标准》2.1.3.2 规定长按接触时长应为 500ms
+    //（400~650 可调）。之前写 600，虽然还在区间内，但自检工具按 500ms 标准去按，
+    // 短了就不触发，"应用使用的典型手势时长合理"因此报警告。
+    .gesture(LongPressGesture({ duration: 500 }).onAction(() => {
       this.copyAccountTag()
     }))
   }
