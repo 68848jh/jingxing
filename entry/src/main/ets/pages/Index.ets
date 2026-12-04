@@ -53,9 +53,15 @@ struct Index {
    * 隐私政策同意状态（源在 PrivacyConsentService）。
    * privacyReady 为 false 时状态还没读盘完成，此时不能判断要不要弹窗，
    * 否则已同意的老用户每次启动都会被闪一下。
+   *
+   * 【@Watch 用来补做点位更新】更新检查会联网，联网会带出 IP，属于个人信息处理，
+   * 必须等用户同意后才做。首次启动时 privacyAgreed 还是 false，1 秒后的定时器
+   * 会跳过；用户点「同意并继续」后由这个 @Watch 把检查补上。
    */
-  @StorageProp('privacyAgreed') privacyAgreed: boolean = false
+  @StorageProp('privacyAgreed') @Watch('onPrivacyAgreedChanged') privacyAgreed: boolean = false
   @StorageProp('privacyReady') privacyReady: boolean = false
+  /** 本次启动是否已经跑过点位更新检查（同意回调与定时器都可能触发，只跑一次） */
+  private dataUpdateChecked: boolean = false
 
   aboutToAppear(): void {
     const ctx: common.Context = this.getUIContext().getHostContext() as common.Context
@@ -92,6 +98,8 @@ struct Index {
     }, 100)
 
     // 更新检查再晚一步，避免与底图、点位首次加载争用网络。
+    // 未同意隐私政策时这里什么都不做，等用户点「同意并继续」后由
+    // onPrivacyAgreedChanged 补跑（同意前不发任何请求）。
     setTimeout((): void => {
       this.checkCameraDataUpdate()
     }, 1000)
@@ -125,6 +133,12 @@ struct Index {
    * 只有真的换成新数据才写，避免无谓的重画。
    */
   private checkCameraDataUpdate(): void {
+    // 【隐私门禁】点位更新要联网，联网会带出 IP；用户同意前一次请求都不发。
+    // 同意后由 onPrivacyAgreedChanged 补跑，所以这里直接返回不算漏检。
+    if (!this.privacyAgreed || this.dataUpdateChecked) {
+      return
+    }
+    this.dataUpdateChecked = true
     const ctx: common.Context = this.getUIContext().getHostContext() as common.Context
     cameraDataUpdater.init(ctx)
     cameraDataUpdater.check()
@@ -162,6 +176,19 @@ struct Index {
     privacyConsentService.agree().catch((err: Object): void => {
       console.error('persist privacy consent failed: ' + String(err))
     })
+  }
+
+  /**
+   * 用户同意隐私政策后补做点位更新检查。
+   *
+   * 【为什么不在 acceptPrivacy 里直接调】privacyAgreed 是 @StorageProp，
+   * 状态由 PrivacyConsentService 写 AppStorage，这里只监听结果，
+   * 避免"点同意"和"状态真的落定"两处各触发一次。
+   */
+  private onPrivacyAgreedChanged(): void {
+    if (this.privacyAgreed) {
+      this.checkCameraDataUpdate()
+    }
   }
 
   /** 用户点了「不同意」：核心功能依赖位置，不做降级界面，直接退出。 */
