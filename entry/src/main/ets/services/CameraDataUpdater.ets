@@ -93,6 +93,22 @@ export class CameraUpdateResult {
 }
 
 /**
+ * 启动提示卡要展示的更新内容。
+ * Index 检查完写进 AppStorage，地图页的提示卡读出来渲染——
+ * 两页之间没有直接引用，走和 cameraDataVersion 同一套跨页通信。
+ */
+export interface CameraUpdateNotice {
+  added: number
+  removed: number
+  names: string[]
+}
+
+/** AppStorage 键：更新结果 JSON（空串 = 本次没有新增，不需要提示） */
+export const NOTICE_KEY: string = 'cameraUpdateNotice'
+/** AppStorage 键：检查是否还在进行（true 时提示卡先等一会儿，避免先弹半张卡） */
+export const NOTICE_PENDING_KEY: string = 'cameraUpdatePending'
+
+/**
  * 把"新增了哪些点位"翻成一句人话，如「新增 3 个点位（望京北路…、…） 等」。
  * 没有新增返回空串，调用方据此决定要不要提这句。
  * 放这里而不是各页面各写一份：设置页手动检查和启动自动检查必须说同一句话。

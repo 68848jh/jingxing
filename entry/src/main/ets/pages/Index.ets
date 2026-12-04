@@ -27,7 +27,13 @@ import { routeHistoryService } from '../services/RouteHistoryService'
 import { routeSnapshotService } from '../services/RouteSnapshotService'
 import { onboardingTipService } from '../services/OnboardingTipService'
 import { huaweiAccountService } from '../services/HuaweiAccountService'
-import { cameraDataUpdater, CameraUpdateResult, describeAddedPoints } from '../services/CameraDataUpdater'
+import {
+  cameraDataUpdater,
+  CameraUpdateResult,
+  CameraUpdateNotice,
+  NOTICE_KEY,
+  NOTICE_PENDING_KEY
+} from '../services/CameraDataUpdater'
 
 const TAB_MAP: number = 0
 const TAB_FAVORITES: number = 1
@@ -139,6 +145,8 @@ struct Index {
       return
     }
     this.dataUpdateChecked = true
+    // 提示卡会等这个标记落定再弹，避免"先弹一张只有首用提示的卡，更新结果后到又弹一次"
+    AppStorage.setOrCreate(NOTICE_PENDING_KEY, true)
     const ctx: common.Context = this.getUIContext().getHostContext() as common.Context
     cameraDataUpdater.init(ctx)
     cameraDataUpdater.check()
@@ -146,22 +154,21 @@ struct Index {
         if (result.updated) {
           AppStorage.setOrCreate('cameraDataVersion', result.version)
         }
-        // 有新增点位就明说多了哪几个：静默换数据会让用户觉得"地图自己变了"。
-        // 没有新增（纯订正/删除）保持静默，不打扰。
-        const added: string = describeAddedPoints(result)
-        if (added.length > 0) {
-          try {
-            this.getUIContext().getPromptAction().showToast({
-              message: '点位数据已更新：' + added,
-              duration: 3000
-            })
-          } catch (err) {
-            console.error('toast added points failed: ' + String(err))
+        // 有新增才写内容；纯订正/删除不打扰用户。
+        // 展示交给地图页的启动提示卡，这里不再弹 toast——3 秒就消失，看不全。
+        if (result.addedCount > 0) {
+          const notice: CameraUpdateNotice = {
+            added: result.addedCount,
+            removed: result.removedCount,
+            names: result.addedNames
           }
+          AppStorage.setOrCreate(NOTICE_KEY, JSON.stringify(notice))
         }
+        AppStorage.setOrCreate(NOTICE_PENDING_KEY, false)
       })
       .catch((err: Object): void => {
         console.error('camera data update failed: ' + String(err))
+        AppStorage.setOrCreate(NOTICE_PENDING_KEY, false)
       })
   }
 

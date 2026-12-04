@@ -36,8 +36,8 @@ export interface MapPageBindingHost extends MarkerSelectionState, MapLifecycleHo
   closeRouteMode(): void
   /** 刷新 lastKnownPosition：原生定位按钮点击后由引擎回调，需要页面拿一次当前位置 */
   refreshLastKnownPosition(): Promise<void>
-  /** 首次使用提示：地图就绪后问一次要不要弹（看过就不再弹） */
-  maybeShowFirstUseTip(): void
+  /** 启动提示卡（点位更新 + 首用提示）：地图就绪后问一次要不要弹 */
+  maybeShowStartupNotice(): void
 }
 
 export function bindEngineCallbacks(page: MapPageBindingHost): void {
@@ -66,7 +66,7 @@ export function bindEngineCallbacks(page: MapPageBindingHost): void {
       })
       // 首次使用提示：讲清"规划失败还能自己加途经点，成功走法下次会被参考"。
       // 放在就绪之后，卡片浮在底图上而不是压在加载态上。
-      page.maybeShowFirstUseTip()
+      page.maybeShowStartupNotice()
     }
   }
 

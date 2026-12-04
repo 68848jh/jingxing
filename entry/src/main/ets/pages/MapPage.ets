@@ -48,8 +48,9 @@ import { yieldToUi as yieldFrame, resetYieldClock } from '../utils/CoopYield'
 import { image } from '@kit.ImageKit'
 import { SearchBar } from '../components/SearchBar'
 import { ToastTip } from '../components/ToastTip'
-import { FirstUseTip } from '../components/FirstUseTip'
+import { StartupNoticeCard } from '../components/StartupNoticeCard'
 import { onboardingTipService } from '../services/OnboardingTipService'
+import { CameraUpdateNotice, NOTICE_KEY, NOTICE_PENDING_KEY } from '../services/CameraDataUpdater'
 import { MarkerInfoCard } from '../components/MarkerInfoCard'
 import { RoutePanel } from '../components/RoutePanel'
 import { NavPanel } from '../components/NavPanel'
@@ -858,10 +859,20 @@ export struct MapPage {
   private toastTimer: number = -1
 
   /**
-   * 首次使用提示卡（规划失败可手动加途经点）。只在第一次打开时出现一次，
-   * 由 OnboardingTipService 的标记决定要不要弹，见 maybeShowFirstUseTip。
+   * 启动提示卡：点位数据更新 + 首次使用提示合并成一张。
+   * 更新内容由 Index 检查完写进 AppStorage，这里读出来渲染；
+   * 首用提示是否出现由 OnboardingTipService 的标记决定，见 maybeShowStartupNotice。
    */
-  @State viaTipVisible: boolean = false
+  @State startupNoticeVisible: boolean = false
+  /** 新增/移除点位数（0 表示本次没有更新，卡片不渲染更新区块） */
+  @State noticeAddedCount: number = 0
+  @State noticeRemovedCount: number = 0
+  /** 新增点位路名，卡片里最多列 5 条 */
+  @State noticeAddedNames: string[] = []
+  /** 是否展示首用提示区块 */
+  @State noticeShowOnboarding: boolean = true
+  /** 正在等更新检查结果，避免重复起轮询 */
+  private noticePolling: boolean = false
 
   // 今日尾号限行（数据来自交委开放接口，见 TrafficRuleService）
   @State trafficRuleState: TrafficRuleState = TrafficRuleState.LOADING
@@ -1586,19 +1597,74 @@ export struct MapPage {
    * 都再弹一遍——比不提示更烦人。提示的目的是"说过一次"，不是"被确认过"。
    * 落盘失败也只是下次再弹一次，不影响主流程。
    */
-  maybeShowFirstUseTip(): void {
-    if (this.viaTipVisible || !onboardingTipService.shouldShowViaTip()) {
+  maybeShowStartupNotice(): void {
+    if (this.startupNoticeVisible || this.noticePolling) {
       return
     }
-    this.viaTipVisible = true
-    onboardingTipService.markViaTipShown().catch((err: Object): void => {
-      loge('mark via tip shown failed: ' + sv(err))
-    })
+    if (!this.privacyAgreed) {
+      return
+    }
+    this.pollStartupNotice(0)
   }
 
-  /** 关掉首次提示（"已看过"的标记在弹出时就已经写了，这里只收卡片） */
-  private dismissFirstUseTip(): void {
-    this.viaTipVisible = false
+  /**
+   * 组装启动提示卡。
+   *
+   * 【为什么要轮询等更新结果】点位更新要下载 1.6MB，通常比地图就绪晚 1~3 秒。
+   * 不等的话会出现"先弹一张只有首用提示的卡，两秒后更新结果到了又弹一张"，
+   * 比不提示更烦。这里最多等 5 秒（10 次 × 500ms），超时就按当前内容弹，
+   * 宁可少说一句更新，也不让用户对着空屏等。
+   */
+  private pollStartupNotice(tries: number): void {
+    const pendingRaw: boolean | undefined = AppStorage.get<boolean>(NOTICE_PENDING_KEY)
+    const pending: boolean = pendingRaw === true
+    const notice: CameraUpdateNotice | null = this.readUpdateNotice()
+    const hasUpdate: boolean = notice !== null && notice.added > 0
+    if (pending && !hasUpdate && tries < 10) {
+      this.noticePolling = true
+      setTimeout((): void => {
+        this.pollStartupNotice(tries + 1)
+      }, 500)
+      return
+    }
+    this.noticePolling = false
+    const onboarding: boolean = onboardingTipService.shouldShowViaTip()
+    if (!onboarding && !hasUpdate) {
+      return
+    }
+    if (hasUpdate && notice !== null) {
+      this.noticeAddedCount = notice.added
+      this.noticeRemovedCount = notice.removed
+      this.noticeAddedNames = notice.names
+    }
+    this.noticeShowOnboarding = onboarding
+    this.startupNoticeVisible = true
+    if (onboarding) {
+      // 一显示就记"已打过招呼"，不等用户点「知道了」：卡片不遮地图、不吃手势，
+      // 用户完全可以当没看见直接开始用，只认 dismiss 的话每次启动都会再弹一遍。
+      onboardingTipService.markViaTipShown().catch((err: Object): void => {
+        loge('mark via tip shown failed: ' + sv(err))
+      })
+    }
+  }
+
+  /** 读 Index 写进 AppStorage 的更新内容；空串或解析失败返回 null */
+  private readUpdateNotice(): CameraUpdateNotice | null {
+    const raw: string | undefined = AppStorage.get<string>(NOTICE_KEY)
+    const text: string = raw === undefined ? '' : raw
+    if (text === '') {
+      return null
+    }
+    try {
+      return JSON.parse(text) as CameraUpdateNotice
+    } catch (err) {
+      return null
+    }
+  }
+
+  /** 关掉启动提示卡（首用提示的"已看过"标记在弹出时就已经写了，这里只收卡片） */
+  private dismissStartupNotice(): void {
+    this.startupNoticeVisible = false
   }
 
   /** 下发一条地图指令 */
@@ -1825,7 +1891,7 @@ export struct MapPage {
     this.autoLocate(true).catch((err: Object): void => {
       loge('autoLocate after consent threw: ' + sv(err))
     })
-    this.maybeShowFirstUseTip()
+    this.maybeShowStartupNotice()
   }
 
   /** 路线规划登录门槛：未登录就地提示并返回 false，调用方直接 return */
@@ -3407,11 +3473,15 @@ export struct MapPage {
       // "开始规划"按钮。提示本身是"还没开始用路线功能"时才需要看的话，
       // 用户已经开了面板就说明用上了，让开即可（"已看过"在弹出时就写进
       // Preferences，重启不会再回来）。
-      if (this.viaTipVisible && !this.routePanelVisible) {
+      if (this.startupNoticeVisible && !this.routePanelVisible) {
         Column() {
-          FirstUseTip({
+          StartupNoticeCard({
+            addedCount: this.noticeAddedCount,
+            removedCount: this.noticeRemovedCount,
+            addedNames: this.noticeAddedNames,
+            showOnboarding: this.noticeShowOnboarding,
             onDismiss: (): void => {
-              this.dismissFirstUseTip()
+              this.dismissStartupNotice()
             }
           })
         }

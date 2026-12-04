@@ -2,7 +2,7 @@
  * 京行 - 一次性使用提示的开关
  *
  * 只记"这条提示给用户看过没有"，本机 Preferences 存一个布尔值。
- * 提示文案与卡片在页面里（components/FirstUseTip.ets），这里只管开关。
+ * 提示文案与卡片在页面里（components/StartupNoticeCard.ets），这里只管开关。
  *
  * 【为什么不并进 RouteLearningService】提示是"界面有没有打过招呼"，
  * 学习数据是"学到了什么"，两件事。混在一起会让一次 UI 操作改写学习记录。
