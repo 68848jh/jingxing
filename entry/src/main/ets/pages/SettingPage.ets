@@ -4,27 +4,23 @@
  * 「关于我们」与「用户协议」共用这一页：两者都是"标题 + 若干区块"的只读文字，
  * 分两套模板只会让排版越改越不一致。
  *
- * 关于我们额外有两块东西：应用信息卡（版本 / 备案号）和底部的诊断日志入口。
+ * 关于我们额外有两块东西：应用信息卡（版本号，长按复制含构建号）和底部的诊断日志入口。
  * 这两个都只对 about 生效，用户协议不显示——协议页不该混进工具入口。
  */
 
-import { bundleManager, common } from '@kit.AbilityKit'
+import { bundleManager } from '@kit.AbilityKit'
 import { BusinessError, pasteboard } from '@kit.BasicServicesKit'
 import { SettingBlock, SettingSection } from '../config/LegalBlocks'
-import { FixedConfig } from '../config/FixedConfig'
-import { REMOTE_CONFIG_VERSION_KEY, remoteConfigService } from '../services/RemoteConfigService'
 import { PageTopBar } from '../components/PageTopBar'
 import { makeLogger } from '../utils/AppLog'
 import {
   COLOR_ACCENT,
   COLOR_CARD_BACKGROUND,
-  COLOR_DIVIDER,
   COLOR_PAGE_BACKGROUND,
   COLOR_TEXT_MUTED,
   COLOR_TEXT_PRIMARY,
   COLOR_TEXT_SECONDARY,
   SIZE_CARD_RADIUS,
-  SIZE_ICON_TOUCH,
   SPACE_PAGE_PADDING,
   TEXT_BODY,
   TEXT_CAPTION_SMALL
@@ -97,18 +93,6 @@ struct SettingPage {
   /** 复制后的提示文案，空串表示不显示 */
   @State private copyHint: string = ''
 
-  @StorageProp(REMOTE_CONFIG_VERSION_KEY)
-  private remoteConfigVersion: number = 0
-
-  private icpLicense(): string {
-    // App 备案号走编译期常量。网站备案是 -2 后缀，App 是 -3A，别混用
-    return FixedConfig.ICP_LICENSE
-  }
-
-  private icpLicenseUrl(): string {
-    return FixedConfig.ICP_LICENSE_URL
-  }
-
   aboutToAppear(): void {
     this.params = resolveParams(this.getUIContext().getRouter().getParams())
     if (this.params.key === 'about') {
@@ -157,18 +141,6 @@ struct SettingPage {
     setTimeout(() => {
       this.copyHint = ''
     }, 2000)
-  }
-
-  /** 点备案号跳工信部备案查询 */
-  private openIcp(): void {
-    const context: common.UIAbilityContext | undefined =
-      this.getUIContext().getHostContext() as common.UIAbilityContext
-    if (context === undefined) {
-      return
-    }
-    context.openLink(this.icpLicenseUrl()).catch((err: BusinessError) => {
-      log.e('open icp link failed: ' + JSON.stringify(err))
-    })
   }
 
   private openDiagnostic(): void {
@@ -224,42 +196,10 @@ struct SettingPage {
       Scroll() {
         Column() {
           // ==================== 应用信息卡（仅关于我们） ====================
-          // 版本号是最常被问的信息，单独一张卡比埋在正文里更好找；
-          // 备案号有就显示，没有就不占位。
-          if (this.params.key === 'about'
-            && (this.versionText.length > 0 || this.icpLicense().length > 0)) {
+          // 版本号是最常被问的信息，单独一张卡比埋在正文里更好找（备案号只在设置页页脚展示）。
+          if (this.params.key === 'about' && this.versionText.length > 0) {
             Column() {
-              if (this.versionText.length > 0) {
-                this.InfoRow('版本', this.versionText)
-              }
-
-              if (this.icpLicense().length > 0) {
-                Divider()
-                  .strokeWidth(1)
-                  .color(COLOR_DIVIDER)
-                  .margin({ top: 12, bottom: 12 })
-
-                Row() {
-                  Text('备案号')
-                    .fontSize(TEXT_CAPTION_SMALL + 1)
-                    .fontColor(COLOR_TEXT_SECONDARY)
-
-                  Blank()
-
-                  Text(this.icpLicense())
-                    .fontSize(TEXT_CAPTION_SMALL + 1)
-                    .fontColor(COLOR_TEXT_PRIMARY)
-                    .fontWeight(FontWeight.Medium)
-                }
-                .width('100%')
-                // 整行可点（跳工信部备案系统），热区按 40vp 下限给
-                .height(SIZE_ICON_TOUCH)
-                .alignItems(VerticalAlign.Center)
-                .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
-                .onClick(() => {
-                  this.openIcp()
-                })
-              }
+              this.InfoRow('版本', this.versionText)
 
               if (this.copyHint.length > 0) {
                 Text(this.copyHint)
