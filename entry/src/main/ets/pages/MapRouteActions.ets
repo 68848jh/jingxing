@@ -4,7 +4,7 @@ import { mapCommon } from '@kit.MapKit'
 import { ROUTE_PANEL_MAX_HEIGHT_RATIO } from '../components/RoutePanel'
 import { CameraPointStatus, CoordSystem, GeoPoint, MapMarkerData, MapMarkerProvider, MarkerFetchResult, MarkerKind, isRegionHint } from '../models/MapDataSource'
 import { VerifyStatus } from '../models/RoadModel'
-import { AvoidFailedCluster, AvoidPlanOutcome, CameraCandidate, MatchedCamera, RoutePlanItem, RouteService, ROUTE_CAMERA_THRESHOLD_M } from '../services/RouteService'
+import { AvoidFailedCluster, AvoidPlanOutcome, CameraCandidate, MatchedCamera, RouteCameraSummary, RoutePlanItem, RouteService, ROUTE_CAMERA_THRESHOLD_M } from '../services/RouteService'
 import { RouteModeSpec } from '../services/RoutePlanModeService'
 import { cameraJsonService } from '../services/CameraJsonService'
 import { permitStatusService, isPeakHoursNow } from '../services/PermitStatusService'
@@ -194,9 +194,14 @@ interface BaseScore {
  * 一次排序是 O(n log n) 次"整条折线 × 池子"的全量比对（3 条备选就要跑十几次，
  * 几十到几百毫秒的同步块）。每条只算一次再排，结果完全一致（计数是确定值），
  * 计算量从十几次降到 3 次，中间还能让帧。
+ *
+ * 【为什么要能复用已有计数】页面在第 5 步已经为每条方案算过一次命中点位，
+ * 池子没变时（没有避让点）那些结果就是这里要的值——再扫一遍纯属重复。
+ * 38km 路线 × 6300 点位一遍约 500ms，两次基准就是 1 秒主线程时间。
  */
 export async function pickAvoidBases(routeItems: Array<RoutePlanItem>,
-  routeCameraPool: Array<CameraCandidate>): Promise<Array<RoutePlanItem>> {
+  routeCameraPool: Array<CameraCandidate>,
+  cached?: Map<RoutePlanItem, RouteCameraSummary>): Promise<Array<RoutePlanItem>> {
   const bases: Array<RoutePlanItem> = [routeItems[0]]
   const rest: Array<RoutePlanItem> = []
   for (let i = 1; i < routeItems.length && i < AVOID_MAX_BASES; i++) {
@@ -204,6 +209,11 @@ export async function pickAvoidBases(routeItems: Array<RoutePlanItem>,
   }
   const scored: Array<BaseScore> = []
   for (let i = 0; i < rest.length; i++) {
+    const known: RouteCameraSummary | undefined = cached === undefined ? undefined : cached.get(rest[i])
+    if (known !== undefined) {
+      scored.push({ route: rest[i], remaining: known.count })
+      continue
+    }
     await yieldToUiIfDue('pick-bases')
     scored.push({
       route: rest[i],
@@ -247,6 +257,17 @@ export function describeSelectedRoute(routeItems: Array<RoutePlanItem>, index: n
   const route: RoutePlanItem = routeItems[index]
   const active: number = RouteService.countRemainingActiveOnRoute(route.polyline, routeCameraPool,
     route.roadSegments)
+  return describeSelectedRouteByCount(route, active)
+}
+
+/**
+ * 同上，但直接吃已经算好的"剩余在拍点位数"。
+ *
+ * 【为什么要有这个重载】点击切换方案时，页面已经为这条路线跑过一次 summarizeRoute
+ * （命中点位就在手上），再为了生成一句文案全量扫一遍，等于把点击响应时间翻倍。
+ * 点击响应时延是上架自检的性能项，这条同步块直接算在"抬手→首帧"里。
+ */
+export function describeSelectedRouteByCount(route: RoutePlanItem, active: number): string {
   if (route.isAvoiding && active === 0) {
     return '已选择规避路线：全程不经过在拍点位'
   }

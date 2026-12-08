@@ -153,7 +153,7 @@ export struct StartupNoticeCard {
         this.UpdateBlock()
       }
 
-      // 两块都显示时才需要分隔线；只有一块时留白就够了
+      // 仅当有其他内容且也有首用提示时才画分隔线
       if (this.addedCount > 0 && this.showOnboarding) {
         Divider()
           .strokeWidth(0.5)

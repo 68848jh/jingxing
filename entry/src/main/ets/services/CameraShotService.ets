@@ -23,15 +23,8 @@ import { fileIo } from '@kit.CoreFileKit'
 import { http } from '@kit.NetworkKit'
 import { hilog } from '@kit.PerformanceAnalysisKit'
 import { image } from '@kit.ImageKit'
-import {
-  SHOT_BASE_URL,
-  SHOT_CACHE_MAX_COUNT,
-  SHOT_ENABLED,
-  SHOT_EXT,
-  SHOT_REMOTE_DIR,
-  SHOT_TIMEOUT_MS,
-  SHOT_TTL_MS
-} from '../config/ShotConfig'
+import { SHOT_EXT, SHOT_REMOTE_DIR } from '../config/ShotConfig'
+import { remoteConfigService } from './RemoteConfigService'
 
 const DOMAIN: number = 0x0001
 const TAG: string = 'CameraShotService'
@@ -84,7 +77,7 @@ export class CameraShotService {
    * 卡片该正常弹出，只是不显示缩略图。
    */
   async ensureShot(pointKey: string): Promise<boolean> {
-    if (!this.ready || pointKey === '') {
+    if (!this.ready || pointKey === '' || !remoteConfigService.isShotEnabled()) {
       return false
     }
     if (this.missing.has(pointKey)) {
@@ -93,10 +86,6 @@ export class CameraShotService {
     const local: boolean = this.hasShot(pointKey)
     if (local && !this.isStale(pointKey)) {
       return true
-    }
-    if (!SHOT_ENABLED) {
-      // 没配服务端就只能用已有的本地图
-      return local
     }
     const data: ArrayBuffer | null = await this.download(pointKey)
     if (data === null) {
@@ -128,7 +117,7 @@ export class CameraShotService {
     try {
       const stat: fileIo.Stat = fileIo.statSync(path)
       // stat.mtime 单位是秒
-      return Date.now() - stat.mtime * 1000 > SHOT_TTL_MS
+      return Date.now() - stat.mtime * 1000 > remoteConfigService.get().shot.ttlMs
     } catch (err) {
       return false
     }
@@ -268,14 +257,18 @@ export class CameraShotService {
    * 排查"为什么这张图 404"时多一层干扰。服务端按原样命名。
    */
   private async download(pointKey: string): Promise<ArrayBuffer | null> {
-    const url: string = SHOT_BASE_URL + '/' + SHOT_REMOTE_DIR + '/' + pointKey + SHOT_EXT
+    const shotCfg = remoteConfigService.get().shot
+    if (!remoteConfigService.isShotEnabled()) {
+      return null
+    }
+    const url: string = shotCfg.baseUrl + '/' + SHOT_REMOTE_DIR + '/' + pointKey + SHOT_EXT
     const request: http.HttpRequest = http.createHttp()
     try {
       const resp: http.HttpResponse = await request.request(url, {
         method: http.RequestMethod.GET,
         expectDataType: http.HttpDataType.ARRAY_BUFFER,
-        connectTimeout: SHOT_TIMEOUT_MS,
-        readTimeout: SHOT_TIMEOUT_MS,
+        connectTimeout: shotCfg.timeoutMs,
+        readTimeout: shotCfg.timeoutMs,
         usingCache: false,
         // 和点位数据同样的理由：开 gzip 后拿到的字节数取决于 HTTP 层是否自动解压，
         // 大小校验永远对不上。图片本身已压缩，再套一层没有收益。
@@ -380,11 +373,12 @@ export class CameraShotService {
           // 单条 stat 失败就跳过，不因为一个坏文件放弃整轮清理
         }
       }
-      if (entries.length <= SHOT_CACHE_MAX_COUNT) {
+      const maxCount: number = remoteConfigService.get().shot.cacheMaxCount
+      if (entries.length <= maxCount) {
         return
       }
       entries.sort((a: CacheEntry, b: CacheEntry): number => a.mtime - b.mtime)
-      const removeCount: number = entries.length - SHOT_CACHE_MAX_COUNT
+      const removeCount: number = entries.length - maxCount
       for (let i = 0; i < removeCount; i++) {
         try {
           fileIo.unlinkSync(entries[i].path)

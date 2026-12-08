@@ -181,6 +181,9 @@ export struct MarkerInfoCard {
   /** 当前点位的评论条数。0 表示还没有评论（或还没加载到） */
   @Prop commentCount: number = 0
 
+  /** 评论功能是否启用（远程配置可关闭） */
+  @Prop commentEnabled: boolean = true
+
   /**
    * 搜索结果精简模式：只显示名称、地址、来源与坐标（父页面按结果来源指定）。
    *
@@ -511,7 +514,7 @@ export struct MarkerInfoCard {
       // 评论存了也没人能看到第二次，直接不给入口。
       if (this.data.kind === MarkerKind.CAMERA && !this.routePickMode) {
         Row({ space: 16 }) {
-          if (this.data.pointKey !== undefined && this.data.pointKey !== '') {
+          if (this.commentEnabled && this.data.pointKey !== undefined && this.data.pointKey !== '') {
             Text(this.commentLabel())
               .fontSize(TEXT_CAPTION_SMALL - 1)
               .fontColor(this.commentCount > 0 ? COLOR_ACCENT : COLOR_TEXT_SECONDARY)

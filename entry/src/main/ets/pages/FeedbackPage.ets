@@ -18,19 +18,16 @@
 import { bundleManager, common, Want } from '@kit.AbilityKit'
 import { BusinessError, deviceInfo, pasteboard } from '@kit.BasicServicesKit'
 import {
-  FEEDBACK_DESC_MAX,
-  FEEDBACK_EMAIL,
-  FEEDBACK_SUBJECT_PREFIX,
-  FEEDBACK_TYPES,
   FeedbackPointContext,
-  FeedbackType,
-  feedbackTypeLabel
+  FeedbackType
 } from '../config/FeedbackConfig'
+import { WECHAT_GROUP_QR_READY } from '../config/CommunityConfig'
 import {
-  COMMUNITY_NOTES,
-  QQ_GROUP_NUMBER,
-  WECHAT_GROUP_QR_READY
-} from '../config/CommunityConfig'
+  REMOTE_CONFIG_VERSION_KEY,
+  RemoteCommunityConfig,
+  RemoteFeedbackConfig,
+  remoteConfigService
+} from '../services/RemoteConfigService'
 import { DIAG_SUMMARY_LINES } from '../config/DiagnosticConfig'
 import { diagSnapshot } from '../utils/DiagnosticLog'
 import { makeLogger } from '../utils/AppLog'
@@ -143,6 +140,17 @@ struct FeedbackPage {
   private versionText: string = ''
   private deviceText: string = ''
 
+  @StorageProp(REMOTE_CONFIG_VERSION_KEY)
+  private remoteConfigVersion: number = 0
+
+  private feedbackCfg(): RemoteFeedbackConfig {
+    return remoteConfigService.get().feedback
+  }
+
+  private communityCfg(): RemoteCommunityConfig {
+    return remoteConfigService.get().community
+  }
+
   aboutToAppear(): void {
     this.point = parsePointContext(this.getUIContext().getRouter().getParams())
     this.loadEnvInfo()
@@ -172,11 +180,12 @@ struct FeedbackPage {
 
   /** 邮件主题：类型 + 路名，收件箱列表里就能看出是哪个点位 */
   private buildSubject(): string {
-    const typeLabel: string = feedbackTypeLabel(this.selectedType)
+    const cfg: RemoteFeedbackConfig = this.feedbackCfg()
+    const typeLabel: string = remoteConfigService.feedbackTypeLabel(this.selectedType)
     if (this.point !== null) {
-      return FEEDBACK_SUBJECT_PREFIX + ' ' + typeLabel + ' · ' + this.point.name
+      return cfg.subjectPrefix + ' ' + typeLabel + ' · ' + this.point.name
     }
-    return FEEDBACK_SUBJECT_PREFIX + ' ' + typeLabel
+    return cfg.subjectPrefix + ' ' + typeLabel
   }
 
   /**
@@ -186,7 +195,7 @@ struct FeedbackPage {
    */
   private buildBody(): string {
     const lines: string[] = []
-    lines.push('反馈类型：' + feedbackTypeLabel(this.selectedType))
+    lines.push('反馈类型：' + remoteConfigService.feedbackTypeLabel(this.selectedType))
 
     if (this.point !== null) {
       lines.push('点位：' + this.point.name)
@@ -273,9 +282,10 @@ struct FeedbackPage {
       const body: string = this.buildBody()
       const copied: boolean = await this.copyToClipboard(body)
 
+      const mailEmail: string = this.feedbackCfg().email
       const want: Want = {
         action: 'ohos.want.action.sendToData',
-        uri: 'mailto:' + FEEDBACK_EMAIL,
+        uri: 'mailto:' + mailEmail,
         type: 'text/plain'
       }
 
@@ -287,15 +297,15 @@ struct FeedbackPage {
         }).catch((err: BusinessError) => {
           log.e('start mail ability failed: ' + err.code + ' ' + err.message)
           this.toast(copied
-            ? '未找到邮件应用，内容已复制，请发送至 ' + FEEDBACK_EMAIL
-            : '未找到邮件应用，请手动记录后发送至 ' + FEEDBACK_EMAIL)
+            ? '未找到邮件应用，内容已复制，请发送至 ' + mailEmail
+            : '未找到邮件应用，请手动记录后发送至 ' + mailEmail)
         })
       } catch (err) {
         const e = err as BusinessError
         log.e('start mail ability threw: ' + e.code + ' ' + e.message)
         this.toast(copied
-          ? '内容已复制，请发送至 ' + FEEDBACK_EMAIL
-          : '请手动记录后发送至 ' + FEEDBACK_EMAIL)
+          ? '内容已复制，请发送至 ' + mailEmail
+          : '请手动记录后发送至 ' + mailEmail)
       }
     } finally {
       this.sending = false
@@ -313,12 +323,13 @@ struct FeedbackPage {
 
   /** 复制群号 */
   private copyGroupNumber(): void {
-    if (QQ_GROUP_NUMBER === '') {
+    const qq: string = this.communityCfg().qqGroupNumber
+    if (qq === '') {
       return
     }
     try {
       const data: pasteboard.PasteData =
-        pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, QQ_GROUP_NUMBER)
+        pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, qq)
       // 异步写剪贴板：setDataSync 是主线程同步 IPC，点击响应不该为它排队
       pasteboard.getSystemPasteboard().setData(data)
         .then(() => {
@@ -386,8 +397,8 @@ struct FeedbackPage {
           .fontColor(COLOR_TEXT_MUTED)
           .width('100%')
 
-        if (QQ_GROUP_NUMBER !== '') {
-          Text(QQ_GROUP_NUMBER)
+        if (this.communityCfg().qqGroupNumber !== '') {
+          Text(this.communityCfg().qqGroupNumber)
             .fontSize(28)
             .fontWeight(FontWeight.Bold)
             .fontColor(COLOR_TEXT_PRIMARY)
@@ -465,7 +476,7 @@ struct FeedbackPage {
       }
 
       Column() {
-        ForEach(COMMUNITY_NOTES, (note: string) => {
+        ForEach(this.communityCfg().notes, (note: string) => {
           Row() {
             Text('·')
               .fontSize(TEXT_CAPTION_SMALL + 1)
@@ -508,7 +519,7 @@ struct FeedbackPage {
             this.FieldLabel('反馈类型')
 
             Flex({ wrap: FlexWrap.Wrap }) {
-              ForEach(FEEDBACK_TYPES, (item: FeedbackType) => {
+              ForEach(this.feedbackCfg().types, (item: FeedbackType) => {
                 Text(item.label)
                   .fontSize(TEXT_CAPTION_SMALL + 1)
                   .fontColor(this.selectedType === item.key ? COLOR_TEXT_ON_COLOR : COLOR_TEXT_PRIMARY)
@@ -524,7 +535,7 @@ struct FeedbackPage {
                   .onClick(() => {
                     this.selectedType = item.key
                   })
-              }, (item: FeedbackType) => item.key)
+              }, (item: FeedbackType) => item.key + '-' + item.label)
             }
             .width('100%')
             .margin({ bottom: 8 })
@@ -588,12 +599,12 @@ struct FeedbackPage {
               .padding(12)
               .backgroundColor(COLOR_CARD_BACKGROUND)
               .borderRadius(SIZE_CARD_RADIUS)
-              .maxLength(FEEDBACK_DESC_MAX)
+              .maxLength(this.feedbackCfg().descMax)
               .onChange((value: string) => {
                 this.desc = value
               })
 
-            Text(String(this.desc.length) + ' / ' + String(FEEDBACK_DESC_MAX))
+            Text(String(this.desc.length) + ' / ' + String(this.feedbackCfg().descMax))
               .fontSize(TEXT_CAPTION_SMALL - 1)
               .fontColor(COLOR_TEXT_MUTED)
               .width('100%')
@@ -663,7 +674,7 @@ struct FeedbackPage {
             .borderRadius(SIZE_CARD_RADIUS)
             .margin({ bottom: 8 })
 
-            Text('收件邮箱 ' + FEEDBACK_EMAIL)
+            Text('收件邮箱 ' + this.feedbackCfg().email)
               .fontSize(TEXT_CAPTION_SMALL - 1)
               .fontColor(COLOR_TEXT_MUTED)
               .width('100%')

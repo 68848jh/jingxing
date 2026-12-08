@@ -18,6 +18,7 @@
 import { http } from '@kit.NetworkKit'
 import { BusinessError } from '@kit.BasicServicesKit'
 import { makeLogger } from '../utils/AppLog'
+import { FixedConfig } from '../config/FixedConfig'
 import {
   COLOR_ACCENT,
   COLOR_STATUS_WARNING,
@@ -28,12 +29,6 @@ import {
 } from '../utils/AppTheme'
 
 const log = makeLogger('TrafficRule')
-
-/** 限行规则接口（仅 GET） */
-const RULE_URL: string = 'https://ssp.jtgl.beijing.gov.cn/system/open/api/getRuleWithWeek'
-
-/** 请求超时（毫秒）。限行提示属于锦上添花，不能拖住页面，5 秒拿不到就放弃 */
-const RULE_TIMEOUT_MS: number = 5000
 
 /** 接口成功码 */
 const CODE_OK: number = 200
@@ -74,14 +69,17 @@ export enum TrafficRuleState {
  */
 export class TrafficRuleService {
   async fetchToday(): Promise<TrafficRuleData> {
+    if (!FixedConfig.TRAFFIC_RULE_ENABLED || FixedConfig.TRAFFIC_RULE_URL === '') {
+      return TrafficRuleData.failed()
+    }
     const request: http.HttpRequest = http.createHttp()
     try {
-      const resp: http.HttpResponse = await request.request(RULE_URL, {
+      const resp: http.HttpResponse = await request.request(FixedConfig.TRAFFIC_RULE_URL, {
         method: http.RequestMethod.GET,
         expectDataType: http.HttpDataType.STRING,
-        connectTimeout: RULE_TIMEOUT_MS,
+        connectTimeout: FixedConfig.TRAFFIC_RULE_TIMEOUT_MS,
         // 只有 connectTimeout 时，连接成功后读取可以无限挂起，必须补读超时
-        readTimeout: RULE_TIMEOUT_MS,
+        readTimeout: FixedConfig.TRAFFIC_RULE_TIMEOUT_MS,
         // 接口是实时数据，允许走系统 HTTP 缓存反而会拿到过期规则
         usingCache: false
       })

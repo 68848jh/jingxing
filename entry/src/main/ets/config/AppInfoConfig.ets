@@ -10,7 +10,7 @@
 export const APP_DISPLAY_NAME: string = '京行'
 
 /** 一句话定位：设置页应用卡副标题，替代原来散落各处的功能描述 */
-export const APP_TAGLINE: string = '北京出行辅助工具'
+export const APP_TAGLINE: string = '外地车在京出行辅助工具'
 
 /**
  * ICP 备案号。

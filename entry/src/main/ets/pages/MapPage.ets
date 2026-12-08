@@ -47,6 +47,7 @@ import { makeLogger } from '../utils/AppLog'
 import { yieldToUi as yieldFrame, resetYieldClock } from '../utils/CoopYield'
 import { image } from '@kit.ImageKit'
 import { SearchBar } from '../components/SearchBar'
+import { FixedConfig } from '../config/FixedConfig'
 import { ToastTip } from '../components/ToastTip'
 import { StartupNoticeCard } from '../components/StartupNoticeCard'
 import { onboardingTipService } from '../services/OnboardingTipService'
@@ -123,6 +124,7 @@ import {
   buildRouteCameraPool as buildRouteCameraPoolAction,
   describeAvoidSuccess,
   describeSelectedRoute,
+  describeSelectedRouteByCount,
   pickAvoidBases
 } from './MapRouteActions'
 import { navTickFlow, startNavFlow } from './MapNavFlow'
@@ -176,7 +178,7 @@ import {
   AUTO_DETOUR_MAX_DISTANCE_M,
   CameraCandidate,
   MatchedCamera,
-  ROUTE_CAMERA_THRESHOLD_M,
+  RouteCameraSummary,
   RoutePlanItem,
   RoutePlanResult,
   RouteService,
@@ -199,7 +201,11 @@ import {
   commentService,
   formatCommentTime
 } from '../services/CommentService'
-import { COMMENT_CACHE_TTL_MS, COMMENT_MAX_LEN, COMMENT_PAGE_SIZE } from '../config/CommentConfig'
+import {
+  REMOTE_CONFIG_VERSION_KEY,
+  RemoteNoticeConfig,
+  remoteConfigService
+} from '../services/RemoteConfigService'
 import { MODE_NORMAL, RouteModeSpec, routeModeSpec } from '../services/RoutePlanModeService'
 import { permitStatusService, permitStatusSpec } from '../services/PermitStatusService'
 import {
@@ -284,6 +290,22 @@ const LOCATE_ZOOM: number = 16
  */
 const TOP_BAR_RESERVED: number = 54
 /**
+ * 顶部常驻公告条的高度与它跟顶栏之间的间距（vp）。
+ *
+ * 【为什么布局高度仍是 40】关闭按钮的热区要过应用市场的 UX 检测（≥40vp），
+ * 条子比按钮矮就会被判成"点击区域过小"。所以布局容器保持 40，
+ * 只把看得见的底色块缩到 NOTICE_BAR_VISUAL_HEIGHT 并居中，视觉上下留白变小，
+ * 热区不打折。容器上下各有 5vp 透明边，故与顶栏的间距取 0。
+ *
+ * 【只在有公告时占位】见 MapPage.topReserved()：没公告时这块高度要还给地图，
+ * 不能常驻留白——顶部本来就挤。
+ */
+const NOTICE_BAR_HEIGHT: number = 40
+const NOTICE_BAR_VISUAL_HEIGHT: number = 30
+const NOTICE_BAR_GAP: number = 0
+/** 公告条的层级：压过限行(12)与顶栏(20)，低于路线面板(30) */
+const Z_NOTICE_BAR: number = 22
+/**
  * 缩放按钮在顶栏让位之外再往下沉的量（vp）。
  * 顶栏和地图现在不重叠了，按钮贴着地图上沿会显得挤在搜索框正下方，
  * 往下推一点让它在视觉上"落进地图里"。
@@ -300,11 +322,15 @@ const RELOAD_GAP_MS: number = 150
  */
 const MAP_LOCATE_BTN_RESERVED: number = 36
 /**
- * 色标卡内容宽度（vp）。两列各占 50%，最长一项是"高峰期限行"4 个字，
- * 11 号字约 44vp + 圆点 14vp = 58，取 132 让两列各 66、左右各留 10 内边距，
- * 卡片总宽约 152 —— 刚好贴住内容，不会被拉成一条通栏。
+ * 色标卡内容宽度（vp）。两列各占 50%，最长一项是"高峰期限行"5 个字。
+ *
+ * 【为什么是 148】两列各 74，减去圆点 12 + 间距 4，留给文字 58；
+ * 11 号字 5 个字是 55，还剩 3vp 余量。原来是 132（每列 66、留给文字 50），
+ * 5 个字的说明被硬切掉末尾——应用市场 UX 自检（2026-12-04）报的
+ * "文字内容截断"就落在底部色标卡这一片。卡片总宽 148 + 左右内边距 20 = 168，
+ * 屏幕 387.7 减去页面边距 32 与定位按钮让位 36 仍有 319，不会顶到右边。
  */
-const LEGEND_CARD_WIDTH: number = 132
+const LEGEND_CARD_WIDTH: number = 148
 /**
  * 底部色标卡占用的高度（vp），供其他浮层让位。
  *
@@ -465,7 +491,12 @@ const MAP_TYPE_OPTIONS: MapTypeOption[] = [
  * （+/−/图层 各 40，间距 8×2）+ 与图层按钮之间留 10 呼吸。
  * 面板浮在图层按钮正下方，位置随按钮列固定。
  */
-const LAYER_PANEL_TOP: number = TOP_BAR_RESERVED + ZOOM_BUTTON_EXTRA_TOP + 40 * 3 + 8 * 2 + 10
+/**
+ * 图层面板的顶部偏移：缩放按钮列（3×40 + 2×8）再往下 10。
+ *
+ * 【原本是常量，现在是方法】顶部常驻公告条出现后，顶部预留会随"有没有公告"变，
+ * 固定值算不准。改成 MapPage.layerPanelTop() 运行时算，见该方法注释。
+ */
 /**
  * 图层面板展开时右侧浮层 Stack 需要的额外高度（vp）。
  * 面板本体（底图类型 + 路况开关）约 180 + 顶部让位 208 ≈ 390，
@@ -737,6 +768,10 @@ export struct MapPage {
   pendingRouteNav: string = ''
   private lastConsumedNav: string = ''
 
+  @StorageProp(REMOTE_CONFIG_VERSION_KEY)
+  @Watch('onRemoteConfigChanged')
+  remoteConfigVersion: number = 0
+
   /** 当前这条路线是否已收藏（面板按钮文案用） */
   @State routeFavorited: boolean = false
 
@@ -885,6 +920,26 @@ export struct MapPage {
   @State noticeShowOnboarding: boolean = true
   /** 正在等更新检查结果，避免重复起轮询 */
   private noticePolling: boolean = false
+
+  /**
+   * 顶部条状公告（贴在搜索栏下方、限行上方）。
+   *
+   * 【与底部启动卡的分工】底部 StartupNoticeCard 只放"点位更新名单 + 首用提示"，
+   * 云端运营公告一律走这条常驻条——它要一直挂着直到用户主动关，而底部卡是
+   * 看一次就散的，两者的生命周期不同，不能塞在一张卡里。
+   *
+   * 【为什么是数组】运营可能同时挂着好几条（活动预告 + 系统维护 + 新功能）。
+   * 条子只有一条高，所以多条走轮播：一次显示一条，5 秒自动切下一条，
+   * 右侧页码点可以直接点到某条。
+   */
+  @State noticeBarItems: Array<RemoteNoticeConfig> = []
+  @State noticeBarIndex: number = 0
+  /** 详情弹窗当前展开的公告，null 表示没开 */
+  @State noticeBarDetail: RemoteNoticeConfig | null = null
+  /** 轮播定时器 id；-1 表示没在跑 */
+  private noticeBarTimer: number = -1
+  /** 关闭按钮刚点过，吞掉随后冒泡上来的"开详情"。见 NoticeBar 注释 */
+  private noticeBarCloseGuard: boolean = false
 
   // 今日尾号限行（数据来自交委开放接口，见 TrafficRuleService）
   @State trafficRuleState: TrafficRuleState = TrafficRuleState.LOADING
@@ -1077,6 +1132,14 @@ export struct MapPage {
    * 缓存只按点位键存一份（人一次只看一个点位），过期即失效。
    */
   private prefetchComments(marker: MapMarkerData): void {
+    if (!remoteConfigService.isCommentEnabled()) {
+      this.commentKey = ''
+      this.commentCacheTs = 0
+      this.comments = []
+      this.commentCount = 0
+      return
+    }
+    const commentCfg = remoteConfigService.get().comment
     const key: string = marker.pointKey !== undefined ? marker.pointKey : ''
     if (key === '') {
       // 没有稳定键就不可能有评论，清空避免把上一个点位的条数带过来
@@ -1087,7 +1150,7 @@ export struct MapPage {
       return
     }
     if (this.commentKey === key && this.commentCacheTs > 0
-      && Date.now() - this.commentCacheTs < COMMENT_CACHE_TTL_MS) {
+      && Date.now() - this.commentCacheTs < commentCfg.cacheTtlMs) {
       return
     }
     this.commentKey = key
@@ -1105,7 +1168,7 @@ export struct MapPage {
         }
         this.comments = res.items
         this.commentCount = res.total
-        this.commentHasMore = res.items.length >= COMMENT_PAGE_SIZE
+        this.commentHasMore = res.items.length >= commentCfg.pageSize
         this.commentCacheTs = Date.now()
       })
       .catch((err: Object): void => {
@@ -1151,7 +1214,7 @@ export struct MapPage {
         }
         this.comments = res.items
         this.commentCount = res.total
-        this.commentHasMore = res.items.length >= COMMENT_PAGE_SIZE
+        this.commentHasMore = res.items.length >= remoteConfigService.get().comment.pageSize
         this.commentCacheTs = Date.now()
       })
       .catch((err: Object): void => {
@@ -1200,7 +1263,7 @@ export struct MapPage {
           }
         }
         this.comments = merged
-        this.commentHasMore = res.items.length >= COMMENT_PAGE_SIZE
+        this.commentHasMore = res.items.length >= remoteConfigService.get().comment.pageSize
       })
       .catch((err: Object): void => {
         this.commentLoadingMore = false
@@ -1226,8 +1289,9 @@ export struct MapPage {
       this.commentError = '写点什么再发'
       return
     }
-    if (text.length > COMMENT_MAX_LEN) {
-      this.commentError = '最多 ' + COMMENT_MAX_LEN + ' 字'
+    const maxLen: number = remoteConfigService.get().comment.maxLen
+    if (text.length > maxLen) {
+      this.commentError = '最多 ' + maxLen + ' 字'
       return
     }
     if (!requireLoginForComment(false)) {
@@ -1328,6 +1392,11 @@ export struct MapPage {
     const appContext: common.Context = this.getUIContext().getHostContext() as common.Context
     prepareMapLifecycle(this, appContext)
     this.loadTrafficRule()
+    // 顶部公告条要立刻就绪。@Watch 不在 @StorageProp 初始同步时触发：
+    // 重启后如果远程配置已经刷新完（version 已经是最终值），onRemoteConfigChanged
+    // 不会被叫醒，公告条就一直是空的——所以这里主动拉一次当前状态。
+    this.refreshNoticeBar()
+    this.maybeShowStartupNotice()
   }
 
   /**
@@ -1515,6 +1584,8 @@ export struct MapPage {
       clearTimeout(this.toastTimer)
       this.toastTimer = -1
     }
+    // 公告轮播定时器跟着停：页面销毁后回调还跑会碰已销毁的状态
+    this.stopNoticeBarTimer()
     // 页面销毁：进行中的规划/导航回调一律作废，不得再碰已销毁的状态
     this.routePlanSeq += 1
     this.pageDisposed = true
@@ -1640,14 +1711,14 @@ export struct MapPage {
       return
     }
     this.noticePolling = false
-    // 【只在点位数据确实有更新时才弹】没有更新就什么都不显示，首用提示也不单独出现。
-    // 关键是这里**不写**"已看过"标记——否则一次没更新的启动就把提示消耗掉了，
-    // 等哪天真有更新，用户反而看不到那句"规划失败可以自己加途经点"。
+    // 云端公告走顶部常驻条，不进底部卡——两者生命周期不同（常驻 vs 看完就散）
+    this.refreshNoticeBar()
     if (!hasUpdate) {
       return
     }
+    // 只有点位更新时才展示并消耗首用提示
     const onboarding: boolean = onboardingTipService.shouldShowViaTip()
-    if (hasUpdate && notice !== null) {
+    if (notice !== null) {
       this.noticeAddedCount = notice.added
       this.noticeRemovedCount = notice.removed
       this.noticeAddedNames = notice.names
@@ -1660,6 +1731,141 @@ export struct MapPage {
       onboardingTipService.markViaTipShown().catch((err: Object): void => {
         loge('mark via tip shown failed: ' + sv(err))
       })
+    }
+  }
+
+  /**
+   * 顶部总预留高度：顶栏 +（有公告时）公告条与间距。
+   *
+   * 限行、缩放按钮、图层面板全按它对齐。没公告时退回 TOP_BAR_RESERVED，
+   * 那 46vp 还给地图——顶部本来就挤，不能让没用到的公告条常驻占位。
+   */
+  private topReserved(): number {
+    return TOP_BAR_RESERVED + (this.noticeBarItems.length > 0
+      ? NOTICE_BAR_HEIGHT + NOTICE_BAR_GAP : 0)
+  }
+
+  /** 图层面板顶部偏移：缩放按钮列（3×40 + 2×8）再往下 10 */
+  private layerPanelTop(): number {
+    return this.topReserved() + ZOOM_BUTTON_EXTRA_TOP + 40 * 3 + 8 * 2 + 10
+  }
+
+  /**
+   * 刷新顶部公告条。
+   *
+   * 【为什么每次配置刷新都要重算】公告的有效期是配置里写死的，到点要自动消失；
+   * 同时用户关掉的、配置里删掉的也都要立刻从条子上走掉。
+   * 所以不能只在启动时拉一次，配置一变就重算。
+   */
+  private refreshNoticeBar(): void {
+    const items: Array<RemoteNoticeConfig> = remoteConfigService.getPendingNotices()
+    this.noticeBarItems = items
+    if (items.length === 0) {
+      this.noticeBarIndex = 0
+      this.stopNoticeBarTimer()
+      return
+    }
+    if (this.noticeBarIndex >= items.length) {
+      this.noticeBarIndex = 0
+    }
+    this.startNoticeBarTimer()
+  }
+
+  /** 多条公告时每 5 秒自动切下一条；单条不跑定时器 */
+  private startNoticeBarTimer(): void {
+    this.stopNoticeBarTimer()
+    if (this.noticeBarItems.length <= 1) {
+      return
+    }
+    this.noticeBarTimer = setInterval((): void => {
+      if (this.noticeBarItems.length <= 1) {
+        this.stopNoticeBarTimer()
+        return
+      }
+      this.noticeBarIndex = (this.noticeBarIndex + 1) % this.noticeBarItems.length
+    }, 5000)
+  }
+
+  private stopNoticeBarTimer(): void {
+    if (this.noticeBarTimer !== -1) {
+      clearInterval(this.noticeBarTimer)
+      this.noticeBarTimer = -1
+    }
+  }
+
+  /** 云端配置刷新后：关了限行就立刻隐藏；公告条跟着重算（有效期到期要消失） */
+  private onRemoteConfigChanged(): void {
+    if (!FixedConfig.TRAFFIC_RULE_ENABLED) {
+      this.trafficRuleState = TrafficRuleState.FAILED
+    }
+    this.refreshNoticeBar()
+  }
+
+  /** 当前那条公告在条子上显示的文案：有标题用标题，否则退到正文 */
+  private noticeBarText(): string {
+    const items: Array<RemoteNoticeConfig> = this.noticeBarItems
+    if (items.length === 0) {
+      return ''
+    }
+    const idx: number = this.noticeBarIndex < items.length ? this.noticeBarIndex : 0
+    const n: RemoteNoticeConfig = items[idx]
+    return n.title !== '' ? n.title : n.content
+  }
+
+  private detailTitle(): string {
+    return this.noticeBarDetail === null ? '' : this.noticeBarDetail.title
+  }
+
+  private detailContent(): string {
+    return this.noticeBarDetail === null ? '' : this.noticeBarDetail.content
+  }
+
+  /**
+   * 关闭当前那条公告。
+   *
+   * 【本地先移除】立刻从条子上拿掉，同时记进服务的内存列表：本次使用期间
+   * 配置刷新也不会再冒出来；下次启动 App 列表清空，公告会重新显示。
+   */
+  private onNoticeBarClose(): void {
+    const items: Array<RemoteNoticeConfig> = this.noticeBarItems
+    if (items.length === 0) {
+      return
+    }
+    const idx: number = this.noticeBarIndex < items.length ? this.noticeBarIndex : 0
+    const current: RemoteNoticeConfig = items[idx]
+    remoteConfigService.markNoticeDismissed(current.id).catch((err: Object): void => {
+      loge('mark notice dismissed failed: ' + sv(err))
+    })
+    const next: Array<RemoteNoticeConfig> = []
+    for (let i = 0; i < items.length; i++) {
+      if (items[i].id !== current.id) {
+        next.push(items[i])
+      }
+    }
+    this.noticeBarItems = next
+    if (this.noticeBarIndex >= next.length) {
+      this.noticeBarIndex = 0
+    }
+    if (next.length === 0) {
+      this.stopNoticeBarTimer()
+    }
+  }
+
+  /** 点整条开详情。看详情时暂停轮播，免得正文看着看着就换了一条 */
+  private onNoticeBarOpen(): void {
+    const items: Array<RemoteNoticeConfig> = this.noticeBarItems
+    if (items.length === 0) {
+      return
+    }
+    const idx: number = this.noticeBarIndex < items.length ? this.noticeBarIndex : 0
+    this.noticeBarDetail = items[idx]
+    this.stopNoticeBarTimer()
+  }
+
+  private onNoticeDetailClose(): void {
+    this.noticeBarDetail = null
+    if (this.noticeBarItems.length > 1) {
+      this.startNoticeBarTimer()
     }
   }
 
@@ -2281,6 +2487,24 @@ export struct MapPage {
   }
 
   /**
+   * 自动规避是否按精简预算跑（判据在 RouteService.AVOID_SPREAD_*）。
+   *
+   * 【优先复用已有命中】第 5 步已经为每条方案扫过一次点位，命中数组还在手上；
+   * 池子没变（没有避让点）时直接拿它判簇数，不再全量重扫。
+   * 池子变了（并入避让点伪候选）就必须重算——那批伪候选也参与簇数统计。
+   */
+  private reducedBudgetFor(route: RoutePlanItem, pool: Array<CameraCandidate>,
+    cached: Map<RoutePlanItem, RouteCameraSummary> | undefined): boolean {
+    if (cached !== undefined) {
+      const summary: RouteCameraSummary | undefined = cached.get(route)
+      if (summary !== undefined) {
+        return RouteService.autoBudgetReducedFromHits(summary.hits, summary.polylineLength)
+      }
+    }
+    return RouteService.autoBudgetReduced(route, pool)
+  }
+
+  /**
    * 信息卡"路线"按钮入口：对当前选中点位做应用内驾车路线规划。
    * 流程：起点定位（失败回退地图中心，如实标注）→ 起终点对齐底图坐标系 →
    * navi 规划（最多 3 方案）→ 摄像头数据集批量对齐 → 画折线 + 途经比对 →
@@ -2492,16 +2716,21 @@ export struct MapPage {
       // 5. 每条方案预比对途经摄像头数（面板徽标展示"途经 N 点/无拍摄点"）
       //    口径与交付判据、失败红圈一致：只算"拍向与行进方向不冲突"的在拍点位，
       //    否则会出现徽标显示 3 处、地图上一个红圈都没有的矛盾。
+      //
+      // 【一条方案只扫一遍】这里原先调两次（matchCamerasOnRoute + countRemainingActiveOnRoute），
+      // 其中前者只喂给下面那行日志。一次全量比对在 38km 路线 × 6300 点位上约 500ms，
+      // 三条方案就是多付 1.5 秒主线程时间——2026-12-04 上架自检的 THREAD_BLOCK_6S
+      // 就是这么攒出来的。现在一次 summarizeRoute 同时给出命中点位与计数，
+      // 命中点位留着给自动规避（精简预算）和失败红圈复用，不再重复扫描。
+      const routeSummaries: Map<RoutePlanItem, RouteCameraSummary> =
+        new Map<RoutePlanItem, RouteCameraSummary>()
       for (let i = 0; i < this.routeItems.length; i++) {
-        const perRoute: Array<MatchedCamera> = RouteService.matchCamerasOnRoute(
-          this.routeItems[i].polyline, this.routeCameraPool, ROUTE_CAMERA_THRESHOLD_M)
-        const relevant: number = RouteService.countRemainingActiveOnRoute(
-          this.routeItems[i].polyline, this.routeCameraPool, this.routeItems[i].roadSegments)
-        this.routeItems[i].cameraCount = relevant
-        // 计数与列表现在同源（都走 isDirectionRelevant），两个数应当相等；
-        // 打出来是为了万一又不一致能立刻看见，而不是等用户发现"卡片 3 个 / 清单 0 条"
-        logi('route[' + i + '] cameraCount=' + relevant
-          + ' (list ' + perRoute.length + ')')
+        const summary: RouteCameraSummary = RouteService.summarizeRoute(
+          this.routeItems[i], this.routeCameraPool)
+        routeSummaries.set(this.routeItems[i], summary)
+        this.routeItems[i].cameraCount = summary.count
+        logi('route[' + i + '] cameraCount=' + summary.count
+          + ' clusters=' + summary.clusterCount)
         // 每条方案比对完让出一帧：3 条方案 × 数百 ms 同步几何计算，
         // 中间一次不让出，转圈图标会连续冻住一两秒（用户反馈的"卡顿"）。
         await this.yieldToUi('match-route')
@@ -2549,12 +2778,13 @@ export struct MapPage {
         if (fresh.length > 0) {
           const merged: Array<RoutePlanItem> = this.routeItems.slice()
           for (let i = 0; i < fresh.length; i++) {
-            const relevant: number = RouteService.countRemainingActiveOnRoute(
-              fresh[i].polyline, this.routeCameraPool, fresh[i].roadSegments)
-            fresh[i].cameraCount = relevant
+            const variantSummary: RouteCameraSummary = RouteService.summarizeRoute(
+              fresh[i], this.routeCameraPool)
+            routeSummaries.set(fresh[i], variantSummary)
+            fresh[i].cameraCount = variantSummary.count
             merged.push(fresh[i])
             logi('variant route[' + i + '] +' + Math.round(fresh[i].distanceMeters)
-              + 'm cameraCount=' + relevant)
+              + 'm cameraCount=' + variantSummary.count)
             await this.yieldToUi('match-variant')
             if (planSeq !== this.routePlanSeq) {
               return
@@ -2582,12 +2812,16 @@ export struct MapPage {
       // 否则文案里的模式名和实际参与运算的模式可能对不上
       const spec: RouteModeSpec = routeModeSpec(this.routePlanMode)
       this.lastPlanMode = spec.value
-      // 基准排序：pickAvoidBases 内部对每条备选只算一次"剩余在拍点位"，再排序
+      // 基准排序：pickAvoidBases 内部对每条备选只算一次"剩余在拍点位"，再排序。
+      // 有避让点时比对池是副本（多了伪候选），计数不能沿用上面的结果；
+      // 没有避让点时池子就是同一个对象，直接把第 5 步的命中点位传下去复用。
       await this.yieldToUi('before-bases')
       if (planSeq !== this.routePlanSeq) {
         return
       }
-      const baseOrder: Array<RoutePlanItem> = await this.pickAvoidBases(poolWithAvoid)
+      const samePool: boolean = poolWithAvoid === this.routeCameraPool
+      const baseOrder: Array<RoutePlanItem> = await this.pickAvoidBases(
+        poolWithAvoid, samePool ? routeSummaries : undefined)
       markPlan('bases')
       this.planStageText = '正在尝试规避绕行…'
       let outcome: AvoidPlanOutcome | null = null
@@ -2613,7 +2847,8 @@ export struct MapPage {
       }
       const reducedBudget: boolean = !manualDetour && baseOrder.length > 0
         && baseOrder[0].cameraCount > 0
-        && RouteService.autoBudgetReduced(baseOrder[0], poolWithAvoid)
+        && this.reducedBudgetFor(baseOrder[0], poolWithAvoid,
+          samePool ? routeSummaries : undefined)
       const baseLimit: number = reducedBudget ? 1 : baseOrder.length
       log.evt('avoid_budget', 'reduced=' + reducedBudget + ' bases=' + baseLimit + '/'
         + baseOrder.length + ' hits=' + (baseOrder.length > 0 ? baseOrder[0].cameraCount : 0))
@@ -2732,9 +2967,16 @@ export struct MapPage {
           (this.routeSelectedIndex >= 0 && this.routeSelectedIndex < this.routeItems.length)
             ? this.routeItems[this.routeSelectedIndex]
             : evalRoute
-        this.routeFailedClusters = RouteService.collectFailedClusters(shownRoute, poolWithAvoid)
-        const remaining: number = RouteService.countRemainingActiveOnRoute(
-          shownRoute.polyline, poolWithAvoid, shownRoute.roadSegments)
+        // 【红圈与"还剩几处"必须同源且只算一遍】两者都是从同一批命中点位派生的：
+        // 红圈取每个命中的位置，计数取命中个数。原先分别调 collectFailedClusters 与
+        // countRemainingActiveOnRoute，同一条路线被完整扫了两遍（38km 路线约 1 秒）。
+        // 池子没变时第 5 步的命中点位可以直接复用，这里一次扫描都不用付。
+        const cachedShown: RouteCameraSummary | undefined =
+          samePool ? routeSummaries.get(shownRoute) : undefined
+        const shownSummary: RouteCameraSummary = cachedShown !== undefined
+          ? cachedShown : RouteService.summarizeRoute(shownRoute, poolWithAvoid)
+        this.routeFailedClusters = RouteService.failedClustersFromHits(shownSummary.hits)
+        const remaining: number = shownSummary.count
         // 能走到这里只有一个原因：评估路线仍然"经过"若干点位（命中口径内）。
         // 净空不足不再算失败——那只是"离得不够远"，不是"走了那条路"，
         // 用户看不出区别，却会看到"规划成功"旁边的红圈，反而更困惑。
@@ -3217,8 +3459,9 @@ export struct MapPage {
    * 规避重规划的基准方案候选顺序：最快方案优先，其次按"在拍点位数少的优先、
    * 时长短的优先"排其它备选方案。
    */
-  private async pickAvoidBases(pool: Array<CameraCandidate>): Promise<Array<RoutePlanItem>> {
-    return await pickAvoidBases(this.routeItems, pool)
+  private async pickAvoidBases(pool: Array<CameraCandidate>,
+    cached?: Map<RoutePlanItem, RouteCameraSummary>): Promise<Array<RoutePlanItem>> {
+    return await pickAvoidBases(this.routeItems, pool, cached)
   }
 
   /** 路线面板：切换主选方案（重画折线 + 重新比对 + 视野适配） */
@@ -3229,10 +3472,11 @@ export struct MapPage {
     const planSeq: number = ++this.routePlanSeq
     this.routeSelectedIndex = index
     const route: RoutePlanItem = this.routeItems[index]
-    const active: number = RouteService.countRemainingActiveOnRoute(route.polyline,
-      this.routeCameraPool, route.roadSegments)
-    this.routeResultText = describeSelectedRoute(this.routeItems, index, this.routeCameraPool)
-    this.routeResultOk = active === 0
+    // 一次扫描同时给出"还剩几处"和命中点位：文案与成功标记都从它派生，
+    // 不再为了一句文案把同一条路线重扫一遍（点击响应时延直接吃这段）。
+    const summary: RouteCameraSummary = RouteService.summarizeRoute(route, this.routeCameraPool)
+    this.routeResultText = describeSelectedRouteByCount(route, summary.count)
+    this.routeResultOk = summary.count === 0
     this.applyRouteSelection(true, planSeq).catch((err: Object): void => {
       loge('apply route selection threw: ' + sv(err))
     })
@@ -3290,14 +3534,15 @@ export struct MapPage {
    * 切换进京证持证状态。
    *
    * 【分两种情况】
-   *   ① 还没有任何规划结果（面板刚打开、用户还没点"开始规划"）：
+   *   ① 还没有任何规划结果（面板刚打开、用户还没点"开始规划"，且未在规划中）：
    *      只切状态、丢弃点位池，**不提示**——用户本来就没规划过，
    *      让他"重新规划"是无中生有的打扰。
-   *   ② 已有规划结果（含失败结果）：证类型决定"哪些执法点位参与比对"，
-   *      池子范围变了，旧路线是拿旧池子算出来的——继续显示"无拍摄点/途经 N 个"
-   *      会误导用户。比如从"未办理"切到"六环外"，六环外点位被剔除，
-   *      旧结论可能从"有风险"变成看起来"很安全"，但实际路线根本没按新口径
-   *      重新规划过。所以一律清空并提示重新规划，不做"看起来对但没重算"的静默切换。
+   *   ② 已有规划结果（含失败结果、或正在规划中、或已在待重新规划态）：
+   *      证类型决定"哪些执法点位参与比对"，池子范围变了，旧路线是拿旧池子
+   *      算出来的——继续显示"无拍摄点/途经 N 个"会误导用户。比如从"未办理"
+   *      切到"六环外"，六环外点位被剔除，旧结论可能从"有风险"变成看起来"很安全"，
+   *      但实际路线根本没按新口径重新规划过。所以清空旧结果与折线，并置
+   *      routeStale = true，让面板底部切到「重新规划」按钮等待用户触发。
    */
   onSelectPermitStatus(status: string): void {
     if (status === this.permitStatus) {
@@ -3306,20 +3551,30 @@ export struct MapPage {
     permitStatusService.setStatus(status)
     // 点位池必须丢弃：下次规划按新状态重建
     this.routeCameraPool = []
-    const hadResult: boolean = this.routeItems.length > 0
-      || this.routeMessage !== '' || this.routeResultText !== ''
+    const wasLoading: boolean = this.routeLoading
+    const hadResult: boolean = wasLoading || this.routeStale
+      || this.routeItems.length > 0 || this.routeMessage !== '' || this.routeResultText !== ''
     if (!hadResult) {
       // 还没规划过：静默切换，不弹"请重新规划"
       return
     }
+    if (wasLoading) {
+      // 取消正在进行的旧规划，避免旧池子/旧结果迟到回写
+      ++this.routePlanSeq
+      this.routeLoading = false
+      this.planStageText = ''
+    }
     this.routeItems = []
+    this.routeSelectedIndex = 0
     this.routeCameras = []
     this.routeFailedClusters = []
     this.routeMessage = ''
     this.routeResultText = ''
     this.routeResultOk = false
+    this.routeManualDetourAvailable = false
     this.routeSearchNote = ''
-    this.routeStale = false
+    this.routeAwaitingConfirm = false
+    this.routeStale = true
     this.engine.clearRouteLines()
     this.engine.clearAvoidFailureCircles()
     this.showToast('进京证状态已改为「' + permitStatusSpec(status).label
@@ -3488,6 +3743,14 @@ export struct MapPage {
       // "开始规划"按钮。提示本身是"还没开始用路线功能"时才需要看的话，
       // 用户已经开了面板就说明用上了，让开即可（"已看过"在弹出时就写进
       // Preferences，重启不会再回来）。
+      // 顶部常驻公告条：贴在搜索栏下方，限行/缩放按钮会自动让它（见 topReserved）。
+      // 路线面板展开时收起——面板占到下半屏，公告条的"常驻"没必要跟面板抢注意力。
+      if (!this.routePanelVisible) {
+        this.NoticeBar()
+      }
+      // 公告详情弹窗：点整条打开，覆盖一切
+      this.NoticeDetailDialog()
+
       if (this.startupNoticeVisible && !this.routePanelVisible) {
         Column() {
           StartupNoticeCard({
@@ -3898,13 +4161,161 @@ export struct MapPage {
         .fontSize(TEXT_DOT)
         .margin({ right: 4 })
 
+      // 【不许截断】说明文字是"这个颜色代表什么"的唯一解释，被切掉尾字就失去意义。
+      // 半宽格子本来就紧，系统字号放大后更容易溢出，所以给字号一个可收缩区间：
+      // 放不下时先缩字号（最低 9），而不是裁字。
       Text(label)
         .fontSize(TEXT_NAV)
-        .fontColor(COLOR_BORDER_TEXT)
         .maxLines(1)
+        .minFontSize(9)
+        .maxFontSize(TEXT_NAV)
+        .heightAdaptivePolicy(TextHeightAdaptivePolicy.MIN_FONT_SIZE_FIRST)
+        .fontColor(COLOR_BORDER_TEXT)
     }
     .width('50%')
     .margin({ bottom: 3 })
+  }
+
+  /**
+   * 顶部常驻公告条：贴在搜索栏下方、限行上方，通栏。
+   *
+   * 【为什么通栏】公告是运营喊话，要一眼看见；半宽条会跟右侧缩放按钮抢位置，
+   * 还得让出缺口，看着像没对齐。
+   *
+   * 【热区】关闭按钮 40×40（UX 检测下限），条本身整条可点开详情。
+   * 【冒泡】关闭按钮在条内，点击会冒泡到条的 onClick——用 guard 吞掉，
+   * 否则关完立刻又弹出详情。不用 stopPropagation，那个 API 在不同版本行为不一。
+   */
+  @Builder
+  NoticeBar() {
+    if (this.noticeBarItems.length > 0) {
+      Row() {
+        Stack({ alignContent: Alignment.Center }) {
+          // 可见底色块：比布局容器矮，缩小视觉上下留白（见 NOTICE_BAR_VISUAL_HEIGHT）
+          Row()
+            .width('100%')
+            .height(NOTICE_BAR_VISUAL_HEIGHT)
+            .backgroundColor(COLOR_PAGE_BACKGROUND)
+            .borderRadius(6)
+            .hitTestBehavior(HitTestMode.Transparent)
+
+          Row() {
+            Text('公告')
+              .fontSize(TEXT_CAPTION_SMALL)
+              .fontColor(Color.White)
+              .backgroundColor(COLOR_ACCENT)
+              .borderRadius(3)
+              .padding({ left: 5, right: 5, top: 1, bottom: 1 })
+
+            Text(this.noticeBarText())
+              .fontSize(TEXT_CAPTION_SMALL)
+              .fontColor(COLOR_TEXT_PRIMARY)
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .layoutWeight(1)
+              .margin({ left: 6 })
+
+            if (this.noticeBarItems.length > 1) {
+              Text((this.noticeBarIndex + 1) + '/' + this.noticeBarItems.length)
+                .fontSize(TEXT_CAPTION_SMALL)
+                .fontColor(COLOR_TEXT_MUTED)
+                .margin({ left: 6 })
+            }
+
+            Text('✕')
+              .fontSize(TEXT_BODY)
+              .fontColor(COLOR_TEXT_SECONDARY)
+              .width(40)
+              .height(40)
+              .textAlign(TextAlign.Center)
+              .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.92 })
+              .onClick((): void => {
+                this.noticeBarCloseGuard = true
+                this.onNoticeBarClose()
+              })
+          }
+          .width('100%')
+          .height(NOTICE_BAR_HEIGHT)
+          .padding({ left: 12, right: 4 })
+        }
+        .width('100%')
+        .height(NOTICE_BAR_HEIGHT)
+        .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.98 })
+        .onClick((): void => {
+          // 关闭按钮点过就吞掉这次冒泡，别再弹详情
+          const guard: boolean = this.noticeBarCloseGuard
+          this.noticeBarCloseGuard = false
+          if (guard) {
+            return
+          }
+          this.onNoticeBarOpen()
+        })
+      }
+      .width('100%')
+      .padding({ left: SPACE_PAGE_PADDING, right: SPACE_PAGE_PADDING })
+      .margin({ top: TOP_BAR_RESERVED + NOTICE_BAR_GAP })
+      .zIndex(Z_NOTICE_BAR)
+    }
+  }
+
+  /**
+   * 公告详情弹窗：点整条打开。条子只够放一行字，长公告的正文在这里看全。
+   */
+  @Builder
+  NoticeDetailDialog() {
+    if (this.noticeBarDetail !== null) {
+      Stack({ alignContent: Alignment.Center }) {
+        Column()
+          .width('100%')
+          .height('100%')
+          .backgroundColor('#66000000')
+          // no-feedback: 全屏半透明遮罩，点空白收起弹窗不需要缩放反馈
+          .onClick((): void => {
+            this.onNoticeDetailClose()
+          })
+        Column() {
+          Text(this.detailTitle())
+            .fontSize(TEXT_BODY)
+            .fontWeight(FontWeight.Medium)
+            .maxLines(2)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .width('100%')
+          Text(this.detailContent())
+            .fontSize(TEXT_CAPTION_SMALL)
+            .fontColor(COLOR_TEXT_SECONDARY)
+            .maxLines(8)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .width('100%')
+            .margin({ top: 10 })
+          Text('知道了')
+            .fontSize(TEXT_BODY)
+            .fontColor(Color.White)
+            .backgroundColor(COLOR_ACCENT)
+            .borderRadius(6)
+            .constraintSize({ minHeight: 40 })
+            .padding({ left: 28, right: 28, top: 9, bottom: 9 })
+            .textAlign(TextAlign.Center)
+            .margin({ top: 16 })
+            .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.95 })
+            .onClick((): void => {
+              this.onNoticeDetailClose()
+            })
+        }
+        .width('78%')
+        .padding({ left: 18, right: 18, top: 20, bottom: 18 })
+        .backgroundColor(COLOR_PAGE_BACKGROUND)
+        .borderRadius(12)
+        .alignItems(HorizontalAlign.Start)
+        // no-feedback: 弹窗本体拦截遮罩点击，非可交互按钮
+        .onClick((): void => {
+          // 挡住遮罩：点卡片本体不关弹窗，只有「知道了」和遮罩能关
+        })
+      }
+      .width('100%')
+      .height('100%')
+      .position({ left: 0, right: 0, top: 0, bottom: 0 })
+      .zIndex(Z_TOAST + 1)
+    }
   }
 
   /** 地图浮层：状态角标、缩放按钮、加载/失败态 */
@@ -3934,7 +4345,7 @@ export struct MapPage {
             week: this.trafficRuleWeek
           })
             // 顶对齐：提示只有一行字，跟着角标第一块色块的上沿走
-            .margin({ top: TOP_BAR_RESERVED + ZOOM_BUTTON_EXTRA_TOP })
+            .margin({ top: this.topReserved() + ZOOM_BUTTON_EXTRA_TOP })
         }
       }
       .alignItems(VerticalAlign.Top)
@@ -4009,7 +4420,7 @@ export struct MapPage {
                 this.layerPanelVisible = !this.layerPanelVisible
               })
           }
-          .margin({ top: TOP_BAR_RESERVED + ZOOM_BUTTON_EXTRA_TOP, right: 10 })
+          .margin({ top: this.topReserved() + ZOOM_BUTTON_EXTRA_TOP, right: 10 })
 
           // "地图图层"面板：浮在图层按钮正下方（TopEnd 对齐，右侧与按钮齐平）
           if (this.layerPanelVisible) {
@@ -4021,7 +4432,7 @@ export struct MapPage {
         // 所以高度收到内容高度 + 顶部让位，宽度保持满宽（否则 TopEnd 无法把按钮推到右边）。
         // 图层面板展开时按它的高度扩容，保证面板落在可命中区域内。
         .width('100%')
-        .height(TOP_BAR_RESERVED + ZOOM_BUTTON_EXTRA_TOP
+        .height(this.topReserved() + ZOOM_BUTTON_EXTRA_TOP
           + (this.layerPanelVisible ? LAYER_PANEL_EXTRA_HEIGHT : 180))
         .hitTestBehavior(HitTestMode.Transparent)
       }
@@ -4175,7 +4586,7 @@ export struct MapPage {
     .backgroundColor(COLOR_CARD_BACKGROUND)
     .borderRadius(SIZE_CARD_RADIUS)
     .opacity(0.96)
-    .margin({ top: LAYER_PANEL_TOP, right: 10 })
+    .margin({ top: this.layerPanelTop(), right: 10 })
   }
 
   /**
@@ -4250,6 +4661,7 @@ export struct MapPage {
           placeFavorite: this.selectedMarkerFavorited,
           hasShot: this.selectedMarkerHasShot,
           commentCount: this.commentCount,
+          commentEnabled: this.remoteConfigVersion >= 0 && remoteConfigService.isCommentEnabled(),
           // 路线面板打开时，底图要素/长按选点卡切换成"路线选点"形态：
           // 隐藏"路线/收藏"，改出「设为起点/终点/途经点/避让点」四个动作
           routePickMode: this.routePanelVisible,
@@ -4535,7 +4947,7 @@ export struct MapPage {
           TextInput({ text: $$this.commentText, placeholder: '说说这个点位的实际情况…' })
             .layoutWeight(1)
             .fontSize(TEXT_CAPTION_SMALL)
-            .maxLength(COMMENT_MAX_LEN)
+            .maxLength(remoteConfigService.get().comment.maxLen)
             .backgroundColor(COLOR_BUTTON_BACKGROUND)
             .borderRadius(SIZE_BUTTON_RADIUS)
 

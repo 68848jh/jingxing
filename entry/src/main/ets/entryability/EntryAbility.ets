@@ -3,6 +3,7 @@ import { window } from '@kit.ArkUI'
 import { makeLogger } from '../utils/AppLog'
 import { diagFlush, initDiag } from '../utils/DiagnosticLog'
 import { startCrashWatch } from '../utils/CrashGuard'
+import { remoteConfigService } from '../services/RemoteConfigService'
 
 const log = makeLogger('EntryAbility')
 
@@ -55,6 +56,14 @@ export default class EntryAbility extends UIAbility {
     log.i('onForeground')
     // 回前台：恢复地图的连续定位图层（退后台时被关掉）
     AppStorage.setOrCreate('appForeground', true)
+    // 已同意隐私政策后，回前台按 ttlSeconds 冷却静默刷新远程配置
+    if (AppStorage.get<boolean>('privacyAgreed') === true) {
+      remoteConfigService.init(this.context)
+        .then((): Promise<boolean> => remoteConfigService.refresh(false))
+        .catch((err: Object): void => {
+          log.w('foreground remote config refresh failed: ' + String(err))
+        })
+    }
   }
 
   onBackground(): void {

@@ -279,6 +279,99 @@ function clipPolylineToPool(polyline: Array<mapCommon.LatLng>,
   // 裁剪后必须有至少 2 个点才能继续比对；否则视为"路线不经过任何点位覆盖区"
   return out.length >= 2 ? out : []
 }
+
+/**
+ * 折线的分块包围盒索引（点位比对用的粗筛结构）。
+ *
+ * 【为什么需要】比对是"每个点位 × 折线每一段"的二维乘积：一条 38km 的城区路线
+ * 抽稀后仍有 1500 个点，池子 6300 个点位里有两三千个落在这条路线的包围盒内，
+ * 单次比对就是 300 万次线段投影。一次规划要跑十来次比对，主线程连续占用 6 秒，
+ * 看门狗直接判 THREAD_BLOCK_6S（2026-12-04 上架自检就是这条）。
+ *
+ * 【怎么省】把折线按弧长切成若干块，每块记一个包围盒。点位先跟"块包围盒"比一次
+ * （4 次比较），距离超过判定半径的块整块跳过——城区路线上一个点位通常只挨着
+ * 一两块，真正参与投影的线段从 1500 段降到几十段。粗筛是**保守**的：
+ * 只有"整块都在半径外"才跳过，临界点位一个都不会漏。
+ */
+interface PolylineChunks {
+  /** 已抽稀的折线（与 cum 同源） */
+  line: Array<mapCommon.LatLng>
+  /** cum[i] = 第 i 个顶点处的累计弧长（米），命中点弧长直接查表 */
+  cum: Array<number>
+  /** 每块的起始顶点下标（含） */
+  starts: Array<number>
+  /** 每块的结束顶点下标（含），最后一段是 line[ends] 到 line[ends+1] */
+  ends: Array<number>
+  minLat: Array<number>
+  maxLat: Array<number>
+  minLon: Array<number>
+  maxLon: Array<number>
+}
+
+/** 单块的线段数：块越碎，块级粗筛越狠，但块数与内存也线性上升。
+ *  64 段在 1500 点的折线上是 24 块、单块约 1.6km，足够把"离路线很远"的点位整块排除。 */
+const LINE_CHUNK_SEGMENTS: number = 64
+/** 分块上限：块数过多时块级循环本身就成了开销 */
+const LINE_CHUNK_MAX: number = 48
+
+/** 按弧长把折线切块并算好累计弧长。折线少于 2 个点时返回空块表，调用方按"无命中"处理。 */
+function buildPolylineChunks(line: Array<mapCommon.LatLng>): PolylineChunks {
+  const cum: Array<number> = []
+  const starts: Array<number> = []
+  const ends: Array<number> = []
+  const minLat: Array<number> = []
+  const maxLat: Array<number> = []
+  const minLon: Array<number> = []
+  const maxLon: Array<number> = []
+  const chunks: PolylineChunks = {
+    line: line, cum: cum, starts: starts, ends: ends,
+    minLat: minLat, maxLat: maxLat, minLon: minLon, maxLon: maxLon
+  }
+  if (line.length < 2) {
+    return chunks
+  }
+  let total: number = 0
+  cum.push(0)
+  for (let i = 1; i < line.length; i++) {
+    total += distanceBetweenM(line[i - 1], line[i])
+    cum.push(total)
+  }
+  const segCount: number = line.length - 1
+  const chunkCount: number = Math.min(LINE_CHUNK_MAX,
+    Math.max(1, Math.ceil(segCount / LINE_CHUNK_SEGMENTS)))
+  for (let c = 0; c < chunkCount; c++) {
+    const from: number = Math.floor(segCount * c / chunkCount)
+    const to: number = c === chunkCount - 1
+      ? segCount : Math.floor(segCount * (c + 1) / chunkCount)
+    starts.push(from)
+    ends.push(to)
+    let la: number = Number.MAX_VALUE
+    let lb: number = -Number.MAX_VALUE
+    let oa: number = Number.MAX_VALUE
+    let ob: number = -Number.MAX_VALUE
+    for (let i = from; i <= to; i++) {
+      const p: mapCommon.LatLng = line[i]
+      if (p.latitude < la) {
+        la = p.latitude
+      }
+      if (p.latitude > lb) {
+        lb = p.latitude
+      }
+      if (p.longitude < oa) {
+        oa = p.longitude
+      }
+      if (p.longitude > ob) {
+        ob = p.longitude
+      }
+    }
+    minLat.push(la)
+    maxLat.push(lb)
+    minLon.push(oa)
+    maxLon.push(ob)
+  }
+  return chunks
+}
+
 // 沿线聚类间距已改为动态阈值，见 RiskAnalyzer（原来固定 2500 米）。
 // 固定值的教训：1200 会拆成 3 簇把路线推进支路网，2500 又密疏不分——
 // 现在按每簇自身的间距中位数推阈值，密处早拆、疏处晚拆。
@@ -823,7 +916,7 @@ export interface CameraCandidate {
 }
 
 /** 折线命中信息：最近点位置、从折线起点起的近似弧长（米）、命中段行进方向单位向量（东/北分量） */
-interface RouteHit {
+export interface RouteHit {
   point: mapCommon.LatLng
   arclenM: number
   dirEast: number
@@ -966,6 +1059,24 @@ export interface AvoidPlanOutcome {
   farDetour?: boolean
   /** 比基准路线多走的里程比例（0.5 = 多走一半）；farDetour 为 true 时有值 */
   extraRatio?: number
+}
+
+/**
+ * 一条路线的点位结论（一次扫描产出，见 RouteService.summarizeRoute）。
+ *
+ * 页面"途经拍摄点"徽标、自动规避的精简预算判据、失败红圈三处要的都是同一批
+ * 命中点位，只是聚合方式不同。分开调会把同一条路线扫三四遍——
+ * 38km 路线 × 6300 点位一遍就是 500ms，叠加起来就是主线程 6 秒冻结。
+ */
+export interface RouteCameraSummary {
+  /** 会被拍到的在拍点位（按弧长升序）。同一条路线的红圈、徽标、精简预算都从它派生 */
+  hits: Array<RouteHit>
+  /** 会被拍到的在拍点位数（= hits.length，与 countRemainingActiveOnRoute 同口径） */
+  count: number
+  /** 命中点位分成的簇数（自动规避"精简预算"判据用） */
+  clusterCount: number
+  /** 折线总长（米），避免调用方再算一遍 */
+  polylineLength: number
 }
 
 export class RouteService {
@@ -1308,6 +1419,8 @@ export class RouteService {
       ? MATCH_POLYLINE_LONG_HAUL_POINTS : MATCH_POLYLINE_MAX_POINTS
     const line: Array<mapCommon.LatLng> = decimatePolyline(clipped, maxPts)
     const bbox: PolylineBBox | null = RouteService.bboxOf(line)
+    // 分块粗筛：单次比对从"每个点位扫完整条折线"降到"只扫挨着的那一两块"
+    const chunks: PolylineChunks = buildPolylineChunks(line)
     for (let i = 0; i < candidates.length; i++) {
       const aligned: mapCommon.LatLng | null = candidates[i].aligned
       if (aligned === null) {
@@ -1318,8 +1431,8 @@ export class RouteService {
       if (bbox !== null && !RouteService.withinExpandedBBox(aligned, bbox, reachM)) {
         continue
       }
-      const hit: RouteHit | null = RouteService.closestOnPolyline(
-        aligned, line, aligned, undefined, dirText)
+      const hit: RouteHit | null = RouteService.closestOnPolylineWithin(
+        aligned, chunks, reachM, dirText)
       if (hit === null || hit.cameraOffsetM > reachM) {
         continue
       }
@@ -3270,7 +3383,19 @@ export class RouteService {
     if (pool.length === 0 || base.polyline.length < 2) {
       return false
     }
-    const hits: Array<RouteHit> = RouteService.activeHitsOnRoute(base, pool)
+    return RouteService.autoBudgetReducedFromHits(
+      RouteService.activeHitsOnRoute(base, pool), base.polyline.length)
+  }
+
+  /**
+   * 同上，但直接吃**已经算好的命中数组**。
+   *
+   * 【为什么要有这个重载】页面在"途经点位比对"那一步已经为每条方案跑过一次
+   * summarizeRoute（命中数组就在手上），这里再全量扫一遍纯属重复计算。
+   * 一次 38km 路线 × 6300 点位的全量比对在主线程要 500ms 上下，
+   * 一次规划里省下的这几百毫秒，正是 2026-12-04 那次 THREAD_BLOCK_6S 的组成。
+   */
+  static autoBudgetReducedFromHits(hits: Array<RouteHit>, polylineLength: number): boolean {
     if (hits.length === 0) {
       return false
     }
@@ -3278,9 +3403,31 @@ export class RouteService {
     const reduced: boolean = hits.length >= AVOID_SPREAD_HITS && clusters >= AVOID_SPREAD_CLUSTERS
     // 这个判定决定要不要把预算砍掉 2/3，落一条诊断：模拟器上 0x0100 域 hilog 抓不到
     diagEvent(TAG, 'avoid-budget', 'hits=' + hits.length + ' clusters=' + clusters
-      + ' reduced=' + reduced + ' len=' + Math.round(RouteService.polylineLengthM(base.polyline)) + 'm')
+      + ' reduced=' + reduced + ' len=' + Math.round(polylineLength) + 'm')
     return reduced
   }
+
+  /**
+   * 一次扫描产出"这条路线要用的全部点位结论"：命中点位、命中数、命中簇数。
+   *
+   * 【为什么合并】这几个值原先各自调用一次 activeHitsOnRoute / evaluateAvoidMetrics，
+   * 同一条路线、同一个池子被完整扫了三遍。判定口径完全一致（都走 collectHits 的
+   * 12 米 + 拍向 + 主辅路三关），差别只在聚合方式，所以一次扫描就能全给出来，
+   * 结果与分别调用逐位相同。
+   *
+   * 红圈（failedClustersFromHits）不在这里算：它会给每个命中打一行诊断日志，
+   * 三条候选各打一遍只是噪声，等真要画圈时再聚合。
+   */
+  static summarizeRoute(route: RoutePlanItem, pool: Array<CameraCandidate>): RouteCameraSummary {
+    const hits: Array<RouteHit> = RouteService.activeHitsOnRoute(route, pool)
+    return {
+      hits: hits,
+      count: hits.length,
+      clusterCount: hits.length === 0 ? 0 : analyzeRiskClusters(hits).length,
+      polylineLength: RouteService.polylineLengthM(route.polyline)
+    }
+  }
+
 
   /** 手动途经点是硬约束：只改变方向或仍吸附在主路上的折线都不算经过。 */
   static polylinePassesWaypoints(polyline: Array<mapCommon.LatLng>,
@@ -3398,6 +3545,8 @@ export class RouteService {
       ? MATCH_POLYLINE_LONG_HAUL_POINTS : MATCH_POLYLINE_MAX_POINTS
     const line: Array<mapCommon.LatLng> = decimatePolyline(clipped, maxPts)
     const bbox: PolylineBBox | null = RouteService.bboxOf(line)
+    // 分块粗筛（见 buildPolylineChunks）：单次比对不再对每个点位扫完整条折线
+    const chunks: PolylineChunks = buildPolylineChunks(line)
     for (let i = 0; i < pool.length; i++) {
       const aligned: mapCommon.LatLng | null = pool[i].aligned
       if (aligned === null) {
@@ -3410,9 +3559,11 @@ export class RouteService {
       if (bbox !== null && !RouteService.withinExpandedBBox(aligned, bbox, AVOID_CLEAR_MAX_RADIUS_M)) {
         continue
       }
-      // 一次投影同时得到"距离 + 行进方向"：三个指标全从它派生，不再各扫一遍
-      const hit: RouteHit | null = RouteService.closestOnPolyline(aligned, line,
-        aligned, undefined, pool[i].data.captureDirection)
+      // 一次投影同时得到"距离 + 行进方向"：三个指标全从它派生，不再各扫一遍。
+      // 判定半径固定取交付口径：nearestClearM 只在通过方向关之后才更新，
+      // 而方向关本身就是 12 米口径（见 inCaptureZone），半径外的点一概用不到。
+      const hit: RouteHit | null = RouteService.closestOnPolylineWithin(
+        aligned, chunks, ROUTE_CAMERA_THRESHOLD_M, pool[i].data.captureDirection)
       if (hit === null) {
         continue
       }
@@ -3536,6 +3687,8 @@ export class RouteService {
     // 一趟完成"包围盒粗筛 + 投影"：原来先 matchCamerasOnRoute 全池算一遍距离、
     // 再对命中点逐个重新投影一遍，每个点位两趟全折线扫描，现在只扫一趟。
     const bbox: PolylineBBox | null = RouteService.bboxOf(polyline)
+    // 分块粗筛（见 buildPolylineChunks）：点位只扫挨着的那一两块折线
+    const chunks: PolylineChunks = buildPolylineChunks(polyline)
     for (let i = 0; i < pool.length; i++) {
       const aligned: mapCommon.LatLng | null = pool[i].aligned
       if (aligned === null) {
@@ -3545,15 +3698,15 @@ export class RouteService {
       if (!shouldAvoidCamera(status)) {
         continue
       }
-      if (bbox !== null && !RouteService.withinExpandedBBox(aligned, bbox,
-        CameraDirectionEngine.captureReachM(pool[i].data.captureDirection, radiusM))) {
+      const dirText: string | undefined = pool[i].data.captureDirection
+      const reachM: number = CameraDirectionEngine.captureReachM(dirText, radiusM)
+      if (bbox !== null && !RouteService.withinExpandedBBox(aligned, bbox, reachM)) {
         continue
       }
-      const hit: RouteHit | null = RouteService.closestOnPolyline(
-        aligned, polyline, aligned, undefined, pool[i].data.captureDirection)
+      const hit: RouteHit | null = RouteService.closestOnPolylineWithin(
+        aligned, chunks, reachM, dirText)
       // 粗筛半径按各自的可拍区域取（引擎统一给同一个值），不在这里判成败
-      if (hit === null || hit.cameraOffsetM
-        > CameraDirectionEngine.captureReachM(pool[i].data.captureDirection, radiusM)) {
+      if (hit === null || hit.cameraOffsetM > reachM) {
         continue
       }
       if (!RouteService.isDirectionRelevant(hit)) {
@@ -3711,7 +3864,14 @@ export class RouteService {
     if (roadSegments !== undefined) {
       route.roadSegments = roadSegments
     }
-    const hits: Array<RouteHit> = RouteService.activeHitsOnRoute(route, pool)
+    return RouteService.failedClustersFromHits(RouteService.activeHitsOnRoute(route, pool))
+  }
+
+  /**
+   * 命中点位 → 红圈位置。拆出来是为了让 summarizeRoute 复用同一批命中，
+   * 不必为了画圈再把整条路线扫一遍。
+   */
+  static failedClustersFromHits(hits: Array<RouteHit>): Array<AvoidFailedCluster> {
     const all: Array<AvoidFailedCluster> = []
     for (let i = 0; i < hits.length; i++) {
       const radiusM: number = Math.min(AVOID_FAIL_CIRCLE_MAX_M,
@@ -4459,6 +4619,118 @@ export class RouteService {
       }
     }
     return nearest
+  }
+
+  /**
+   * 折线上**判定半径内**距 p 最近的点（点位比对专用，走分块粗筛）。
+   *
+   * 【与 closestOnPolyline 的分工】后者要返回"哪怕很远也最近的几何点"（途经点吸附、
+   * 净空查询要用），所以必须扫完整条折线。点位比对不需要那个语义：三个比对入口
+   * （matchCamerasOnRoute / collectHits / evaluateAvoidMetrics）拿到结果后第一件事
+   * 就是判 `offsetM > ROUTE_CAMERA_THRESHOLD_M` 并丢弃，而方向关本身也是同一个
+   * 12 米口径（CameraDirectionEngine.inCaptureZone 内部再卡一次 12）。
+   * 所以"半径外"等价于"不算命中"，可以放心地整块跳过。
+   *
+   * 【为什么这不改判定】粗筛只跳过"整块都在半径外"的线段，半径内的线段一段不少地
+   * 参与投影，返回的仍是被拍区域内离镜头最近的那个点；结果与全量扫描逐位相同。
+   *
+   * @param reachM 判定半径（米），传 ROUTE_CAMERA_THRESHOLD_M
+   * @param direction 拍向文字：有值时同时找"可拍区域内"的最近点（扇形侧方经过的场景）
+   */
+  private static closestOnPolylineWithin(p: mapCommon.LatLng, chunks: PolylineChunks,
+    reachM: number, direction: string | undefined): RouteHit | null {
+    const line: Array<mapCommon.LatLng> = chunks.line
+    if (line.length < 2 || chunks.starts.length === 0) {
+      return null
+    }
+    const kLat: number = DEG_TO_RAD * EARTH_RADIUS_M
+    const kLon: number = Math.cos(p.latitude * DEG_TO_RAD) * DEG_TO_RAD * EARTH_RADIUS_M
+    if (!(kLon > 0) || !(reachM > 0)) {
+      return null
+    }
+    const reach2: number = reachM * reachM
+    // 块包围盒外扩量（度）：与投影用的是同一套局部平面换算，保证"半径内必被收进"
+    const dLat: number = reachM / kLat
+    const dLon: number = reachM / kLon
+    let best: RouteHit | null = null
+    let bestDist2: number = Number.MAX_VALUE
+    let bestZone: RouteHit | null = null
+    let bestZoneDist2: number = Number.MAX_VALUE
+    // 起点就按判定半径排斥：半径外的线段既不可能更近、也不可能在可拍区域内
+    const skip2: number = reach2
+    for (let c = 0; c < chunks.starts.length; c++) {
+      if (p.latitude < chunks.minLat[c] - dLat || p.latitude > chunks.maxLat[c] + dLat
+        || p.longitude < chunks.minLon[c] - dLon || p.longitude > chunks.maxLon[c] + dLon) {
+        continue
+      }
+      const from: number = chunks.starts[c]
+      const to: number = chunks.ends[c]
+      for (let i = from; i < to; i++) {
+        const ax: number = (line[i].longitude - p.longitude) * kLon
+        const ay: number = (line[i].latitude - p.latitude) * kLat
+        const dx: number = (line[i + 1].longitude - line[i].longitude) * kLon
+        const dy: number = (line[i + 1].latitude - line[i].latitude) * kLat
+        const len2: number = dx * dx + dy * dy
+        if (len2 === 0) {
+          continue
+        }
+        // 线段包围盒快速排斥（与 closestOnPolyline 同一判据）
+        const ax2: number = ax + dx
+        const ay2: number = ay + dy
+        const bx0: number = ax < ax2 ? ax : ax2
+        const bx1: number = ax < ax2 ? ax2 : ax
+        const by0: number = ay < ay2 ? ay : ay2
+        const by1: number = ay < ay2 ? ay2 : ay
+        const ex: number = bx0 > 0 ? bx0 : (bx1 < 0 ? -bx1 : 0)
+        const ey: number = by0 > 0 ? by0 : (by1 < 0 ? -by1 : 0)
+        if (ex * ex + ey * ey > skip2) {
+          continue
+        }
+        const len: number = Math.sqrt(len2)
+        let t: number = -(ax * dx + ay * dy) / len2
+        if (t < 0) {
+          t = 0
+        } else if (t > 1) {
+          t = 1
+        }
+        const cx: number = ax + t * dx
+        const cy: number = ay + t * dy
+        const dist2: number = cx * cx + cy * cy
+        if (dist2 <= reach2 && dist2 < bestDist2) {
+          bestDist2 = dist2
+          best = RouteService.buildRouteHit(p, p, -1, direction, kLat, kLon,
+            chunks.cum[i] + t * len, len, cx, cy, dist2, dx, dy)
+        }
+        // 可拍区域找点：只有离镜头够近的段才做（绝大多数段很远，不付这份代价）
+        if (direction !== undefined && dist2 <= reach2) {
+          const off: number = Math.sqrt(dist2)
+          const inv: number = off > 0 ? 1 / off : 0
+          let zx: number = cx
+          let zy: number = cy
+          let zt: number = t
+          if (!CameraDirectionEngine.inCaptureZone(direction, cx * inv, cy * inv, off,
+            ROUTE_CAMERA_THRESHOLD_M)) {
+            zt = RouteEvaluationEngine.nearestZoneTOnSegment(ax, ay, dx, dy, direction,
+              ROUTE_CAMERA_THRESHOLD_M)
+            if (zt < 0) {
+              continue
+            }
+            zx = ax + zt * dx
+            zy = ay + zt * dy
+          }
+          const zd2: number = zx * zx + zy * zy
+          if (zd2 < bestZoneDist2) {
+            bestZoneDist2 = zd2
+            bestZone = RouteService.buildRouteHit(p, p, -1, direction, kLat, kLon,
+              chunks.cum[i] + zt * len, len, zx, zy, zd2, dx, dy)
+          }
+        }
+      }
+    }
+    if (bestZone !== null) {
+      return bestZone
+    }
+    return best
   }
 
   /**

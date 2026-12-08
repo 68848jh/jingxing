@@ -138,9 +138,9 @@ export struct RoutePanel {
   @Prop @Watch('onLayoutInputChanged') awaitingConfirm: boolean = false
 
   /**
-   * 路线已过期：途经点/避让点改了但还没重算。
+   * 路线已过期：途经点/避让点/起终点调换/进京证状态改了但还没重算。
    * true 时底部换成「重新规划」，两种导航入口都不给——过期路线与列表已经对不上，
-   * 这时候导航等于按错的途经点走。
+   * 这时候导航等于按旧条件走。
    */
   @Prop @Watch('onLayoutInputChanged') stale: boolean = false
 
@@ -1250,19 +1250,7 @@ export struct RoutePanel {
         })
 
         // 选中标记：实心圆 + 白勾
-        Text('✓')
-          .fontSize(SIZE_ICON)
-          .fontWeight(FontWeight.Bold)
-          .fontColor(selected ? COLOR_TEXT_ON_COLOR : Color.Transparent)
-          .width(SIZE_ICON)
-          .height(SIZE_ICON)
-          .textAlign(TextAlign.Center)
-          .borderRadius(SIZE_ICON / 2)
-          .backgroundColor(selected ? COLOR_ACCENT : Color.Transparent)
-          .border({
-            width: 1,
-            color: selected ? COLOR_ACCENT : COLOR_BORDER_TEXT
-          })
+        this.SelectedMark(selected)
       }
       .width('100%')
       .alignItems(VerticalAlign.Center)
@@ -1331,6 +1319,36 @@ export struct RoutePanel {
   }
 
   /**
+   * 方案卡选中标记：实心圆 + 白勾（未选中时只留空心圆框）。
+   *
+   * 【为什么不再用 Text('✓') 自己当圆】字号和圆一样大（都是 SIZE_ICON）时，
+   * 字形的行高与基线偏移会把勾挤出圆外，再叠上 1vp 边框只会更偏。
+   * 改成固定尺寸的圆形容器 + 居中的矢量勾，和 MinePage 协议勾选框同一写法。
+   */
+  @Builder
+  SelectedMark(selected: boolean) {
+    Row() {
+      if (selected) {
+        SymbolGlyph($r('sys.symbol.checkmark'))
+          .fontSize(14)
+          .fontWeight(FontWeight.Bold)
+          .fontColor([COLOR_TEXT_ON_COLOR])
+      }
+    }
+    .width(SIZE_ICON)
+    .height(SIZE_ICON)
+    .borderRadius(SIZE_ICON / 2)
+    .backgroundColor(selected ? COLOR_ACCENT : Color.Transparent)
+    .border({
+      width: 1,
+      color: selected ? COLOR_ACCENT : COLOR_BORDER_TEXT
+    })
+    .justifyContent(FlexAlign.Center)
+    .alignItems(VerticalAlign.Center)
+    .flexShrink(0)
+  }
+
+  /**
    * 并排方案卡（宽度约半屏）：两条成功路线对比时用。
    *
    * 窄卡片放不下"时长 + 标签"横排，改成纵向堆叠：
@@ -1350,19 +1368,7 @@ export struct RoutePanel {
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
 
-        Text('✓')
-          .fontSize(SIZE_ICON)
-          .fontWeight(FontWeight.Bold)
-          .fontColor(selected ? COLOR_TEXT_ON_COLOR : Color.Transparent)
-          .width(SIZE_ICON)
-          .height(SIZE_ICON)
-          .textAlign(TextAlign.Center)
-          .borderRadius(SIZE_ICON / 2)
-          .backgroundColor(selected ? COLOR_ACCENT : Color.Transparent)
-          .border({
-            width: 1,
-            color: selected ? COLOR_ACCENT : COLOR_BORDER_TEXT
-          })
+        this.SelectedMark(selected)
       }
       .width('100%')
       .alignItems(VerticalAlign.Center)
@@ -1528,6 +1534,14 @@ export struct RoutePanel {
             .fontColor(COLOR_STATUS_ERROR)
             .width('100%')
             .margin({ top: 12 })
+        } else if (this.routes.length === 0) {
+          // 切换进京证状态会清空旧路线并置 stale=true，避免展示基于旧点位池的误导性结论。
+          // 此时没有可展示的方案卡，直接给出明确引导，不能落入下方空列表兜底显示"途经拍摄点：无"。
+          Text(this.stale ? '规划条件已变更，请点击下方按钮重新规划路线' : '暂无路线方案，请重新规划')
+            .fontSize(TEXT_CAPTION_SMALL)
+            .fontColor(COLOR_TEXT_MUTED)
+            .width('100%')
+            .margin({ top: 12, bottom: 4 })
         } else {
           // 方案展示：只列"值得看"的方案（详见 displayRoutes 的展示策略）。
           //   2 条 → 并排对比（宽度各半，用 compact 卡）
@@ -1744,10 +1758,10 @@ export struct RoutePanel {
     // 表现就是"滑不动"。改成绝对上限：面板上限 − 头 − 底，滚动区拿到确定约束。
     // 内容少时 maxHeight 不生效，滚动区仍按内容收缩，面板照旧贴合内容、不留白。
     .constraintSize({ maxHeight: this.bodyMaxHeightVp() })
-    // 非滚动态（收起档 / 等待确认 / loading / 报错）不需要吃掉剩余空间：
+    // 非滚动态（收起档 / 等待确认 / loading / 报错 / 无方案）不需要吃掉剩余空间：
     // 收起档面板只有 70vp，这里若撑开会把头部挤变形。
     .flexShrink(this.panelLevel === 0 || this.awaitingConfirm
-      || this.loading || this.message !== '' ? 0 : 1)
+      || this.loading || this.message !== '' || this.routes.length === 0 ? 0 : 1)
     .scrollBar(BarState.Off)
     .align(Alignment.Top)
     // 内容不足一屏时也能拉出回弹：边界反馈是上架 UX 检测项
@@ -1779,13 +1793,13 @@ export struct RoutePanel {
           .onClick(() => {
             this.onStartPlan()
           })
-      } else if (!this.loading && this.stale && this.routes.length > 0) {
-        // 过期态：起终点/途经点/避让点改过但没重算。导航入口必须让位——
-        // 这时地图上的线还是旧的，按它导航等于无视刚改的条件。
+      } else if (!this.loading && this.stale) {
+        // 过期态：起终点/途经点/避让点/进京证改过但没重算。导航入口必须让位——
+        // 这时地图上的线还是旧的（或已因进京证口径变化而清空），按它导航等于无视刚改的条件。
         // 提示行说清"为什么按钮变了"，否则用户会以为导航功能消失了。
         //
-        // 【文案不枚举具体改了什么】stale 的来源有四种（加/删途经点、加/删避让点、
-        // 起终点调换），逐个列会变成 20 多字的长句，且以后加第五种又要改文案。
+        // 【文案不枚举具体改了什么】stale 的来源有多种（加/删途经点、加/删避让点、
+        // 起终点调换、进京证状态切换），逐个列会变成 20 多字的长句，且以后再加又要改文案。
         // 统一说"规划条件"，语义准、字数少。
         Column() {
           Text('规划条件已变更，需重新规划')
@@ -1823,10 +1837,10 @@ export struct RoutePanel {
           .onClick(() => {
             this.onRetryDetour()
           })
-      } else if (!this.loading && this.message !== '' && this.routes.length === 0) {
-        // 规划失败态：失败原因已在上方 message 区展示，但底部必须留一个
-        // 「重新规划」出口——失败后底部完全空白，用户只能退出面板重进，
-        // 弱网场景下这个死胡同会被反复踩到。
+      } else if (!this.loading && this.routes.length === 0) {
+        // 规划失败态或空方案兜底态：失败原因已在上方 message/body 区展示，底部必须留一个
+        // 「重新规划」出口——否则底部完全空白，用户只能退出面板重进，
+        // 弱网或状态异常场景下这个死胡同会被反复踩到。
         Text('重新规划')
           .fontSize(TEXT_BUTTON)
           .fontColor(COLOR_TEXT_BRAND_BUTTON)

@@ -21,13 +21,12 @@ import { bundleManager, common } from '@kit.AbilityKit'
 import { BusinessError } from '@kit.BasicServicesKit'
 import { hilog } from '@kit.PerformanceAnalysisKit'
 import {
-  APP_DISPLAY_NAME,
-  APP_TAGLINE,
-  COPYRIGHT_YEAR,
-  ICP_LICENSE,
-  ICP_LICENSE_URL
-} from '../config/AppInfoConfig'
+  REMOTE_CONFIG_VERSION_KEY,
+  RemoteAppConfig,
+  remoteConfigService
+} from '../services/RemoteConfigService'
 import { SETTING_ENTRIES, SettingEntry } from '../config/Settings'
+import { FixedConfig } from '../config/FixedConfig'
 import { cameraDataUpdater, CameraUpdateResult, describeAddedPoints } from '../services/CameraDataUpdater'
 import { PageTopBar } from '../components/PageTopBar'
 import { SettingItem } from '../components/SettingItem'
@@ -115,6 +114,20 @@ struct SettingsMenuPage {
   /** 版本号（只显示 versionName） */
   @State private versionText: string = ''
 
+  @StorageProp(REMOTE_CONFIG_VERSION_KEY)
+  private remoteConfigVersion: number = 0
+
+  private appCfg(): RemoteAppConfig {
+    // 应用信息已挪到编译期常量（见 FixedConfig），不再随远程配置变化
+    return {
+      displayName: FixedConfig.APP_NAME,
+      tagline: FixedConfig.APP_TAGLINE,
+      copyrightYear: FixedConfig.COPYRIGHT_YEAR,
+      icpLicense: FixedConfig.ICP_LICENSE,
+      icpLicenseUrl: FixedConfig.ICP_LICENSE_URL
+    }
+  }
+
   aboutToAppear(): void {
     this.loadVersion()
   }
@@ -180,8 +193,13 @@ struct SettingsMenuPage {
     this.checking = true
     this.toast('正在检查…')
     const ctx: common.Context = this.getUIContext().getHostContext() as common.Context
-    cameraDataUpdater.init(ctx)
-    cameraDataUpdater.check()
+    remoteConfigService.init(ctx)
+      .then((): Promise<boolean> => remoteConfigService.refresh(true))
+      .catch((): boolean => false)
+      .then((): Promise<CameraUpdateResult> => {
+        cameraDataUpdater.init(ctx)
+        return cameraDataUpdater.check()
+      })
       .then((result: CameraUpdateResult): void => {
         this.checking = false
         if (result.updated) {
@@ -214,7 +232,7 @@ struct SettingsMenuPage {
     if (context === undefined) {
       return
     }
-    context.openLink(ICP_LICENSE_URL).catch((err: BusinessError) => {
+    context.openLink(this.appCfg().icpLicenseUrl).catch((err: BusinessError) => {
       hilog.error(DOMAIN, TAG, 'open icp link failed: %{public}s', JSON.stringify(err))
     })
   }
@@ -262,7 +280,7 @@ struct SettingsMenuPage {
   AppCard() {
     Row() {
       Row() {
-        Text(APP_DISPLAY_NAME.substring(0, 1))
+        Text(this.appCfg().displayName.substring(0, 1))
           .fontSize(24)
           .fontWeight(FontWeight.Bold)
           .fontColor(Color.White)
@@ -275,12 +293,12 @@ struct SettingsMenuPage {
       .borderRadius(16)
 
       Column() {
-        Text(APP_DISPLAY_NAME)
+        Text(this.appCfg().displayName)
           .fontSize(19)
           .fontWeight(FontWeight.Bold)
           .fontColor(COLOR_TEXT_PRIMARY)
 
-        Text(APP_TAGLINE)
+        Text(this.appCfg().tagline)
           .fontSize(TEXT_CAPTION_SMALL)
           .fontColor(COLOR_TEXT_SECONDARY)
           .margin({ top: 4 })
@@ -350,10 +368,10 @@ struct SettingsMenuPage {
 
           // 页脚：备案号（未取得时不渲染）+ 版权
           Column() {
-            if (ICP_LICENSE.length > 0) {
+            if (this.appCfg().icpLicense.length > 0) {
               // 备案号可点（跳工信部备案系统），热区按 40vp 下限给，
               // 不能让一行 11fp 的文字充当点击目标
-              Text(ICP_LICENSE)
+              Text(this.appCfg().icpLicense)
                 .fontSize(TEXT_CAPTION_SMALL - 1)
                 .fontColor(COLOR_TEXT_MUTED)
                 .height(SIZE_ICON_TOUCH)
@@ -364,7 +382,7 @@ struct SettingsMenuPage {
                 })
             }
 
-            Text('© ' + COPYRIGHT_YEAR + ' ' + APP_DISPLAY_NAME)
+            Text('© ' + this.appCfg().copyrightYear + ' ' + this.appCfg().displayName)
               .fontSize(TEXT_CAPTION_SMALL - 1)
               .fontColor(COLOR_TEXT_MUTED)
           }

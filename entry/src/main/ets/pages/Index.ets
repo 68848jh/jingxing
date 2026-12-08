@@ -27,6 +27,7 @@ import { routeHistoryService } from '../services/RouteHistoryService'
 import { routeSnapshotService } from '../services/RouteSnapshotService'
 import { onboardingTipService } from '../services/OnboardingTipService'
 import { huaweiAccountService } from '../services/HuaweiAccountService'
+import { remoteConfigService } from '../services/RemoteConfigService'
 import {
   cameraDataUpdater,
   CameraUpdateResult,
@@ -79,6 +80,10 @@ struct Index {
     // 地图就绪前只保留首屏直接依赖的三项轻量状态。
     routePlanModeService.init(ctx)
     permitStatusService.init(ctx)
+    remoteConfigService.init(ctx)
+      .catch((err: Object): void => {
+        console.error('remote config init failed: ' + String(err))
+      })
     onboardingTipService.init(ctx)
       .catch((err: Object): void => {
         console.error('onboarding tip init failed: ' + String(err))
@@ -148,8 +153,16 @@ struct Index {
     // 提示卡会等这个标记落定再弹，避免"先弹一张只有首用提示的卡，更新结果后到又弹一次"
     AppStorage.setOrCreate(NOTICE_PENDING_KEY, true)
     const ctx: common.Context = this.getUIContext().getHostContext() as common.Context
-    cameraDataUpdater.init(ctx)
-    cameraDataUpdater.check()
+    remoteConfigService.init(ctx)
+      .then((): Promise<boolean> => remoteConfigService.refresh(true))
+      .catch((err: Object): boolean => {
+        console.error('remote config refresh failed: ' + String(err))
+        return false
+      })
+      .then((): Promise<CameraUpdateResult> => {
+        cameraDataUpdater.init(ctx)
+        return cameraDataUpdater.check()
+      })
       .then((result: CameraUpdateResult): void => {
         if (result.updated) {
           AppStorage.setOrCreate('cameraDataVersion', result.version)

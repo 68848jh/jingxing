@@ -10,12 +10,7 @@
 
 import { http } from '@kit.NetworkKit'
 import { BusinessError } from '@kit.BasicServicesKit'
-import {
-  COMMENT_BASE_URL,
-  COMMENT_ENABLED,
-  COMMENT_PAGE_SIZE,
-  COMMENT_TIMEOUT_MS
-} from '../config/CommentConfig'
+import { remoteConfigService } from './RemoteConfigService'
 import { makeLogger } from '../utils/AppLog'
 
 const log = makeLogger('CommentService')
@@ -97,12 +92,13 @@ export class CommentService {
    */
   async list(pointKey: string, before: number = 0, unionId: string = ''): Promise<CommentListResult> {
     const result: CommentListResult = new CommentListResult()
-    if (!COMMENT_ENABLED || pointKey === '') {
+    const cfg = remoteConfigService.get().comment
+    if (!remoteConfigService.isCommentEnabled() || pointKey === '') {
       result.error = '评论未开启'
       return result
     }
-    const url: string = COMMENT_BASE_URL + '/api/comments?key=' + pointKey +
-      '&limit=' + COMMENT_PAGE_SIZE + '&before=' + before
+    const url: string = cfg.baseUrl + '/api/comments?key=' + pointKey +
+      '&limit=' + cfg.pageSize + '&before=' + before
     const body: string = await this.get(url, unionId)
     if (body === '') {
       result.error = '网络不可用'
@@ -134,7 +130,8 @@ export class CommentService {
    */
   async post(pointKey: string, content: string, unionId: string): Promise<CommentPostResult> {
     const result: CommentPostResult = new CommentPostResult()
-    if (!COMMENT_ENABLED) {
+    const cfg = remoteConfigService.get().comment
+    if (!remoteConfigService.isCommentEnabled()) {
       result.error = '评论未开启'
       return result
     }
@@ -147,7 +144,7 @@ export class CommentService {
       uid: unionId,
       content: content
     }
-    const body: string = await this.postJson(COMMENT_BASE_URL + '/api/comments', JSON.stringify(payload))
+    const body: string = await this.postJson(cfg.baseUrl + '/api/comments', JSON.stringify(payload))
     if (body === '') {
       result.error = '网络不可用，请稍后再试'
       return result
@@ -170,11 +167,12 @@ export class CommentService {
 
   /** 举报一条评论。返回是否提交成功（是否隐藏由服务端判定，客户端不猜） */
   async report(id: number): Promise<boolean> {
-    if (!COMMENT_ENABLED || id <= 0) {
+    const cfg = remoteConfigService.get().comment
+    if (!remoteConfigService.isCommentEnabled() || id <= 0) {
       return false
     }
     const payload: ReportPayload = { id: id }
-    const body: string = await this.postJson(COMMENT_BASE_URL + '/api/comments/report',
+    const body: string = await this.postJson(cfg.baseUrl + '/api/comments/report',
       JSON.stringify(payload))
     return body !== ''
   }
@@ -208,13 +206,14 @@ export class CommentService {
 
   /** GET 返回字符串；任何失败返回空串 */
   private async get(url: string, unionId: string): Promise<string> {
+    const timeoutMs: number = remoteConfigService.get().comment.timeoutMs
     const request: http.HttpRequest = http.createHttp()
     try {
       const resp: http.HttpResponse = await request.request(url, {
         method: http.RequestMethod.GET,
         expectDataType: http.HttpDataType.STRING,
-        connectTimeout: COMMENT_TIMEOUT_MS,
-        readTimeout: COMMENT_TIMEOUT_MS,
+        connectTimeout: timeoutMs,
+        readTimeout: timeoutMs,
         // 评论必须实时：缓存住旧列表会让用户以为自己的评论没发出去
         usingCache: false,
         // 未登录时传空串，服务端按"匿名读者"处理（只看已公开的）
@@ -236,6 +235,7 @@ export class CommentService {
 
   /** POST JSON 返回字符串；任何失败返回空串 */
   private async postJson(url: string, payload: string): Promise<string> {
+    const timeoutMs: number = remoteConfigService.get().comment.timeoutMs
     const request: http.HttpRequest = http.createHttp()
     try {
       const resp: http.HttpResponse = await request.request(url, {
@@ -243,8 +243,8 @@ export class CommentService {
         header: { 'Content-Type': 'application/json' },
         extraData: payload,
         expectDataType: http.HttpDataType.STRING,
-        connectTimeout: COMMENT_TIMEOUT_MS,
-        readTimeout: COMMENT_TIMEOUT_MS,
+        connectTimeout: timeoutMs,
+        readTimeout: timeoutMs,
         usingCache: false
       })
       // 4xx 也带 JSON 错误体（如"一小时内最多发 5 条"），必须读出来给用户看，

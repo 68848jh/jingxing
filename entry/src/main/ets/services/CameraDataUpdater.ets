@@ -20,12 +20,7 @@ import { preferences } from '@kit.ArkData'
 import { cryptoFramework } from '@kit.CryptoArchitectureKit'
 import { util } from '@kit.ArkTS'
 import { makeLogger } from '../utils/AppLog'
-import {
-  ALLOW_CELLULAR_DOWNLOAD,
-  CAMERA_DATA_BASE_URL,
-  CHECK_TIMEOUT_MS,
-  DOWNLOAD_TIMEOUT_MS
-} from '../config/UpdateConfig'
+import { remoteConfigService } from './RemoteConfigService'
 
 const log = makeLogger('CameraDataUpdater')
 
@@ -175,7 +170,8 @@ export class CameraDataUpdater {
   }
 
   private async doCheck(): Promise<CameraUpdateResult> {
-    if (CAMERA_DATA_BASE_URL === '') {
+    const updateCfg = remoteConfigService.get().update
+    if (updateCfg.baseUrl === '') {
       return CameraUpdateResult.skipped('数据服务地址未配置')
     }
     const ctx: common.Context | null = this.ctx
@@ -205,7 +201,7 @@ export class CameraDataUpdater {
     }
 
     // 2) 网络类型检查（默认不限制，仅配置关闭移动网络下载时生效）
-    if (!ALLOW_CELLULAR_DOWNLOAD && await CameraDataUpdater.isCellular()) {
+    if (!updateCfg.allowCellular && await CameraDataUpdater.isCellular()) {
       result.reason = '当前为移动网络，按配置跳过下载'
       return result
     }
@@ -435,14 +431,15 @@ export class CameraDataUpdater {
 
   /** 拉 latest.json。任何异常都折成 null */
   private async fetchLatest(): Promise<LatestMeta | null> {
+    const timeoutMs: number = remoteConfigService.get().update.checkTimeoutMs
     const url: string = this.resolveUrl('latest.json')
     const request: http.HttpRequest = http.createHttp()
     try {
       const resp: http.HttpResponse = await request.request(url, {
         method: http.RequestMethod.GET,
         expectDataType: http.HttpDataType.STRING,
-        connectTimeout: CHECK_TIMEOUT_MS,
-        readTimeout: CHECK_TIMEOUT_MS,
+        connectTimeout: timeoutMs,
+        readTimeout: timeoutMs,
         // 清单必须实时，走系统缓存会一直拿到旧版本号
         usingCache: false
       })
@@ -478,13 +475,14 @@ export class CameraDataUpdater {
 
   /** 下载全量数据，返回二进制；失败返回 null */
   private async download(url: string): Promise<ArrayBuffer | null> {
+    const updateCfg = remoteConfigService.get().update
     const request: http.HttpRequest = http.createHttp()
     try {
       const resp: http.HttpResponse = await request.request(url, {
         method: http.RequestMethod.GET,
         expectDataType: http.HttpDataType.ARRAY_BUFFER,
-        connectTimeout: CHECK_TIMEOUT_MS,
-        readTimeout: DOWNLOAD_TIMEOUT_MS,
+        connectTimeout: updateCfg.checkTimeoutMs,
+        readTimeout: updateCfg.downloadTimeoutMs,
         usingCache: false,
         // 【必须要求不压缩】服务端若对 cameras.json 开 gzip，客户端拿到的
         // 字节数取决于 HTTP 层是否自动解压——不解压时 byteLength 是压缩后大小，
@@ -557,9 +555,10 @@ export class CameraDataUpdater {
     if (url.indexOf('http://') === 0 || url.indexOf('https://') === 0) {
       return url
     }
-    const base: string = CAMERA_DATA_BASE_URL.endsWith('/')
-      ? CAMERA_DATA_BASE_URL.substring(0, CAMERA_DATA_BASE_URL.length - 1)
-      : CAMERA_DATA_BASE_URL
+    const baseUrl: string = remoteConfigService.get().update.baseUrl
+    const base: string = baseUrl.endsWith('/')
+      ? baseUrl.substring(0, baseUrl.length - 1)
+      : baseUrl
     return url.startsWith('/') ? base + url : base + '/' + url
   }
 

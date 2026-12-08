@@ -92,8 +92,8 @@ export interface RoutePanelState extends MarkerSelectionState {
    */
   routeAvoidPoints: Array<mapCommon.LatLng>
   /**
-   * 当前显示的路线是否已"过期"：用户改了规划条件（增删途经点/避让点、起终点调换），
-   * 但还没重算。
+   * 当前显示的路线是否已"过期"：用户改了规划条件（增删途经点/避让点、起终点调换、
+   * 切换进京证状态），但还没重算。
    *
    * 【为什么不直接自动重算】一次规划动辄几秒到几十秒（长路线 avoid 阶段实测 48s），
    * 加一个点就整算一遍，连加三个要等三遍。改成攒着：列表立刻更新，路线保持原样，

@@ -36,6 +36,8 @@ import {
   TEXT_INPUT
 } from '../utils/AppTheme'
 import { SearchHistoryItem } from '../services/SearchHistoryService'
+import { BusinessError, pasteboard } from '@kit.BasicServicesKit'
+import { hilog } from '@kit.PerformanceAnalysisKit'
 
 /** 下拉面板最多显示几条：再多就要滚动，反而不好点 */
 const HISTORY_VISIBLE_MAX: number = 8
@@ -105,6 +107,10 @@ export struct SearchBar {
   /** 展开后自动抢焦点，避免"点了图标还得再点一次输入框" */
   private inputKey: string = 'jingxing_search_input'
 
+  /** 长按回执文案：临时顶掉 placeholder，2.6 秒后还原（见 hint） */
+  @State private hintPlaceholder: string = ''
+  private hintTimer: number = -1
+
   private focusInput(): void {
     // 焦点必须在输入框挂载完成后再要，否则 requestFocus 落在不存在的节点上被丢弃
     setTimeout(() => {
@@ -163,6 +169,65 @@ export struct SearchBar {
 
   private submit(): void {
     this.onSubmit(this.text.trim())
+  }
+
+  /**
+   * 长按回执：把提示写进**输入框的占位文案**，2.6 秒后还原。
+   *
+   * 【为什么不用 Toast】长按输入框必然先把它聚焦、键盘必然弹出，
+   * 页面底部的 Toast（ToastTip 挂在地图底部）正好被键盘整个盖住——
+   * 实测回执调了、屏幕上什么都没有，等于还是"按了没反应"。
+   * 占位文案就写在输入框里，键盘再高也盖不住，而且就在用户手指旁边。
+   */
+  private hint(message: string): void {
+    this.hintPlaceholder = message
+    if (this.hintTimer !== -1) {
+      clearTimeout(this.hintTimer)
+    }
+    this.hintTimer = setTimeout((): void => {
+      this.hintPlaceholder = ''
+      this.hintTimer = -1
+    }, 2600)
+  }
+
+  /**
+   * 长按空输入框 = 粘贴剪贴板里的文字。
+   *
+   * 【为什么必须有这个响应】应用市场 UX 自检（2026-12-04）报了
+   * "长按存在长按属性的控件超过 800ms，长按手势无对应事件响应"。
+   * TextInput 默认带长按属性，但**输入框为空时系统没有可选内容，
+   * 连选择菜单都不弹**——长按看起来就是按了个空。
+   * 其他平台的长按空输入框会弹"粘贴"气泡，这里补上同样的语义：
+   * 有文字就填进来（搜索框最需要的就是粘贴地址），没有就在输入框里
+   * 给一句回执（见 hint）。
+   *
+   * 输入框有内容时不走这里：系统自带的选择/复制菜单已经接管，不能再叠一层。
+   */
+  private pasteIntoEmptyInput(): void {
+    hilog.info(0x0100, 'SearchBar', 'longpress fired, textLen=%{public}s', String(this.text.length))
+    try {
+      const board: pasteboard.SystemPasteboard = pasteboard.getSystemPasteboard()
+      board.getData().then((data: pasteboard.PasteData): void => {
+        let text: string = ''
+        try {
+          text = data.getPrimaryText()
+        } catch (err) {
+          text = ''
+        }
+        const trimmed: string = text.trim()
+        if (trimmed.length > 0) {
+          // 赋值会触发 @Watch → onTextChange，父页面的受控值同步更新
+          this.text = trimmed
+          this.openHistoryIfAny()
+        } else {
+          this.hint('剪贴板里没有文字')
+        }
+      }).catch((err: BusinessError): void => {
+        this.hint('剪贴板暂不可用')
+      })
+    } catch (err) {
+      this.hint('请直接输入地点名称')
+    }
   }
 
   onTextChanged(): void {
@@ -332,7 +397,7 @@ export struct SearchBar {
           })
 
           TextInput({
-            placeholder: this.placeholder,
+            placeholder: this.hintPlaceholder.length > 0 ? this.hintPlaceholder : this.placeholder,
             text: this.text
           })
             .key(this.inputKey)
@@ -411,6 +476,18 @@ export struct SearchBar {
         .onClick(() => {
           this.focusKeepExpanded()
         })
+        // 【长按响应】TextInput 自带长按属性（复制/粘贴），但**输入框为空时系统没有
+        // 可选内容，连选择菜单都不弹**——应用市场 UX 自检（2026-12-04）因此报
+        // "长按存在长按属性的控件超过 800ms，长按手势无对应事件响应"。
+        // 这里在整条框上用 parallelGesture 而不是给 TextInput 加 onLongPress：
+        //   · TextInput 没有 onLongPress 这个属性（编译期就报错）；
+        //   · 并行手势不与输入框内部的选择手势互斥，有文字时系统菜单照常弹出，
+        //     我们只在"空框"这一种情况下补上"粘贴"语义（见 pasteIntoEmptyInput）。
+        .parallelGesture(LongPressGesture({ duration: 500 }).onAction(() => {
+          if (this.text.length === 0) {
+            this.pasteIntoEmptyInput()
+          }
+        }))
         // 【双击不用在这里拦】地图 SDK 自带双击放大且无关闭开关，早先靠父页面叠一层
         // 全屏透明屏蔽层把触摸挡在地图之外，但遮罩同时吃掉了那一片的地图拖动。
         // 现在地图已从顶部栏下方开始铺（两者不再重叠），双击输入框的第二下

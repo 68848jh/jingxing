@@ -11,7 +11,8 @@
 import { bundleManager, common } from '@kit.AbilityKit'
 import { BusinessError, pasteboard } from '@kit.BasicServicesKit'
 import { SettingBlock, SettingSection } from '../config/LegalBlocks'
-import { ICP_LICENSE, ICP_LICENSE_URL } from '../config/AppInfoConfig'
+import { FixedConfig } from '../config/FixedConfig'
+import { REMOTE_CONFIG_VERSION_KEY, remoteConfigService } from '../services/RemoteConfigService'
 import { PageTopBar } from '../components/PageTopBar'
 import { makeLogger } from '../utils/AppLog'
 import {
@@ -96,6 +97,18 @@ struct SettingPage {
   /** 复制后的提示文案，空串表示不显示 */
   @State private copyHint: string = ''
 
+  @StorageProp(REMOTE_CONFIG_VERSION_KEY)
+  private remoteConfigVersion: number = 0
+
+  private icpLicense(): string {
+    // App 备案号走编译期常量。网站备案是 -2 后缀，App 是 -3A，别混用
+    return FixedConfig.ICP_LICENSE
+  }
+
+  private icpLicenseUrl(): string {
+    return FixedConfig.ICP_LICENSE_URL
+  }
+
   aboutToAppear(): void {
     this.params = resolveParams(this.getUIContext().getRouter().getParams())
     if (this.params.key === 'about') {
@@ -153,7 +166,7 @@ struct SettingPage {
     if (context === undefined) {
       return
     }
-    context.openLink(ICP_LICENSE_URL).catch((err: BusinessError) => {
+    context.openLink(this.icpLicenseUrl()).catch((err: BusinessError) => {
       log.e('open icp link failed: ' + JSON.stringify(err))
     })
   }
@@ -214,13 +227,13 @@ struct SettingPage {
           // 版本号是最常被问的信息，单独一张卡比埋在正文里更好找；
           // 备案号有就显示，没有就不占位。
           if (this.params.key === 'about'
-            && (this.versionText.length > 0 || ICP_LICENSE.length > 0)) {
+            && (this.versionText.length > 0 || this.icpLicense().length > 0)) {
             Column() {
               if (this.versionText.length > 0) {
                 this.InfoRow('版本', this.versionText)
               }
 
-              if (ICP_LICENSE.length > 0) {
+              if (this.icpLicense().length > 0) {
                 Divider()
                   .strokeWidth(1)
                   .color(COLOR_DIVIDER)
@@ -233,7 +246,7 @@ struct SettingPage {
 
                   Blank()
 
-                  Text(ICP_LICENSE)
+                  Text(this.icpLicense())
                     .fontSize(TEXT_CAPTION_SMALL + 1)
                     .fontColor(COLOR_TEXT_PRIMARY)
                     .fontWeight(FontWeight.Medium)

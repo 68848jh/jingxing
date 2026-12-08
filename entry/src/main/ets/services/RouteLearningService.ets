@@ -22,7 +22,8 @@ import { preferences } from '@kit.ArkData'
 import { hilog } from '@kit.PerformanceAnalysisKit'
 import { http } from '@kit.NetworkKit'
 import { util } from '@kit.ArkTS'
-import { CAMERA_DATA_BASE_URL } from '../config/UpdateConfig'
+import { remoteConfigService } from './RemoteConfigService'
+import { FixedConfig } from '../config/FixedConfig'
 import { diagEvent } from '../utils/DiagnosticLog'
 
 const DOMAIN: number = 0x0100
@@ -30,7 +31,6 @@ const TAG: string = 'RouteLearning'
 const STORE_NAME: string = 'jingxing_route_learning'
 const KEY_ITEMS: string = 'items'
 const KEY_CONTRIBUTOR: string = 'contributor'
-const REMOTE_TIMEOUT_MS: number = 4000
 const MAX_ITEMS: number = 40
 const MAX_ROUTE_POINTS: number = 180
 const MAX_SEGMENTS: number = 80
@@ -344,7 +344,7 @@ export class RouteLearningService {
 
   private async fetchRemote(origin: mapCommon.LatLng,
     destination: mapCommon.LatLng): Promise<Array<LearningCase>> {
-    if (CAMERA_DATA_BASE_URL.length === 0) {
+    if (!remoteConfigService.isRouteLearningRemoteEnabled()) {
       return []
     }
     const payload: RemoteQueryPayload = { origin: origin, destination: destination }
@@ -386,7 +386,7 @@ export class RouteLearningService {
   private async uploadRemote(context: common.Context, item: LearningCase): Promise<void> {
     await this.init(context)
     if (item.key.startsWith('srv-') || this.uploadedKeys.has(item.key)
-      || CAMERA_DATA_BASE_URL.length === 0) {
+      || !remoteConfigService.isRouteLearningRemoteEnabled()) {
       return
     }
     const payload: RemoteContributePayload = { contributor: this.contributorId, item: item }
@@ -408,15 +408,19 @@ export class RouteLearningService {
 
   /** 所有网络错误在内部收口；返回空串时调用方使用本机缓存 */
   private async postRemote(path: string, payload: string): Promise<string> {
+    if (!remoteConfigService.isRouteLearningRemoteEnabled()) {
+      return ''
+    }
     const request: http.HttpRequest = http.createHttp()
     try {
-      const response: http.HttpResponse = await request.request(CAMERA_DATA_BASE_URL + path, {
+      const response: http.HttpResponse = await request.request(
+        FixedConfig.ROUTE_LEARNING_BASE_URL + path, {
         method: http.RequestMethod.POST,
         header: { 'Content-Type': 'application/json' },
         extraData: payload,
         expectDataType: http.HttpDataType.STRING,
-        connectTimeout: REMOTE_TIMEOUT_MS,
-        readTimeout: REMOTE_TIMEOUT_MS,
+        connectTimeout: FixedConfig.ROUTE_LEARNING_TIMEOUT_MS,
+        readTimeout: FixedConfig.ROUTE_LEARNING_TIMEOUT_MS,
         usingCache: false
       })
       if (response.responseCode !== http.ResponseCode.OK) {
