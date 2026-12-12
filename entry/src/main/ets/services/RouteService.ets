@@ -1637,6 +1637,9 @@ export class RouteService {
     })
     const learnedRoutes: Array<LearnedRoute> = routeLearningService.similarRoutes(origin, destination)
     const learningProfile: LearningProfile = routeLearningService.profileFor(origin, destination)
+    // 人工确认可通行路段：与 OD 无关，只要落在本次走廊内就并入（只补候选，不改判定）
+    const confirmedPatches: Array<LearnedRoute> =
+      routeLearningService.confirmedPatches(origin, destination, learnedRoutes)
 
     // 本轮 navi 返回的全部路线（基准 + 备选）：建图的主要数据来源
     const seedRoutes: Array<RoutePlanItem> = [base]
@@ -1651,6 +1654,12 @@ export class RouteService {
     // 它补的正是旧算法最缺的那部分：navi 本轮没返回、但用户已经验证能走通的绕行通道。
     for (let i = 0; i < learnedRoutes.length; i++) {
       seedRoutes.push(RouteService.learnedToPlanItem(learnedRoutes[i]))
+    }
+    for (let i = 0; i < confirmedPatches.length; i++) {
+      seedRoutes.push(RouteService.learnedToPlanItem(confirmedPatches[i]))
+    }
+    if (confirmedPatches.length > 0) {
+      diagEvent(TAG, 'confirmed-patches', 'patches=' + confirmedPatches.length)
     }
     if (learnedRoutes.length > 0 || learningProfile.roadFactors.size > 0
       || learningProfile.riskAreas.length > 0) {

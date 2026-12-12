@@ -394,6 +394,8 @@ export class RouteSearchEngine {
   private readonly edgeSpeed: Array<number>
   /** 图内平均速度（取不到单边速度时的兜底，也是路径时长的重算基准） */
   private readonly avgSpeed: number
+  /** 启发函数缩放（≤1）：保证在道路偏好倍率 <1 时启发值仍不高估 */
+  private readonly heuristicScale: number
   /**
    * 状态键的进制（见 stateKey）：取 edgeCount + 2，保证 (node, viaEdge) 组合
    * 编码成整数后不会撞键。图在一次规划内不变，所以只算一次。
@@ -423,6 +425,7 @@ export class RouteSearchEngine {
     this.index = index
     this.options = options
     this.avgSpeed = RouteSearchEngine.computeAverageSpeed(graph)
+    this.heuristicScale = RouteSearchEngine.minRoadFactor(options)
     this.edgeSpeed = RouteSearchEngine.buildEdgeSpeedTable(graph, this.avgSpeed)
     this.keyStride = graph.edgeCount() + 2
     this.edgeRiskCache = new Array<number>(graph.edgeCount())
@@ -828,7 +831,26 @@ export class RouteSearchEngine {
    */
   private heuristic(nodeId: number, goal: RoadNode): number {
     const n: RoadNode = this.graph.node(nodeId)
-    return RoadNetworkEngine.planeDistM(n.position, goal.position) * COST_PER_M
+    return RoadNetworkEngine.planeDistM(n.position, goal.position) * COST_PER_M * this.heuristicScale
+  }
+
+  /**
+   * 启发函数缩放：道路偏好倍率最低可到 0.78，实际每米代价可低于 COST_PER_M。
+   * 若启发值仍按 1 计，会高估剩余代价（不可采纳），A* 可能错过真正最优。
+   * 没有学习样本或倍率都 ≥ 1 时恒为 1，与旧算法逐值一致。
+   */
+  private static minRoadFactor(options: RouteSearchOptions): number {
+    const learning: LearningProfile | undefined = options.learning
+    if (learning === undefined) {
+      return 1
+    }
+    let m: number = 1
+    learning.roadFactors.forEach((v: number) => {
+      if (v < m) {
+        m = v
+      }
+    })
+    return m > 0 ? m : 1
   }
 
   /** 单条边的总代价（里程 + 时间 + 风险 + 转向）；硬约束下穿越风险区返回 Infinity */
@@ -952,7 +974,16 @@ export class RouteSearchEngine {
       const camToCarN: number = proj.latitude - cam.position.latitude
       const angle: number = RouteSearchEngine.facingAngleForRisk(
         cam.candidate.data.captureDirection, dir[0], dir[1], camToCarE, camToCarN, d)
-      if (angle >= CameraDirectionEngine.FACING_CONE_LIMIT_DEG) {
+      // 按边口径的锥角判定只服务于硬封锁 / 定向禁行（"这条边会不会被拍"）；
+      // 软代价改用弦长归一口径、自己在垂足处判锥角，所以这里不能直接 continue——
+      // 否则远离垂足的边（按边最近点判在镜头身后）整段不计费，真命中只被付一半。
+      const segBlocked: boolean = angle >= CameraDirectionEngine.FACING_CONE_LIMIT_DEG
+      if (segBlocked) {
+        if (this.options.hardAvoid || this.bannedCameras.has(cam.candidate.data.id)) {
+          continue
+        }
+        cost += RouteSearchEngine.softChordCost(cam.position, cam.candidate.data.captureDirection,
+          from, to, dir[0], dir[1], edge.lengthM)
         continue
       }
       if (this.bannedCameras.has(cam.candidate.data.id)) {
@@ -996,12 +1027,60 @@ export class RouteSearchEngine {
         }
         return Number.POSITIVE_INFINITY
       }
-      // 曝光折算：边越长，真正处于风险区内的路程越多，代价越接近满额
-      const exposure: number = Math.min(1, edge.lengthM / 150)
-      cost += RouteSearchEngine.cameraRiskCost(d, angle) * (0.6 + 0.4 * exposure)
+      cost += RouteSearchEngine.softChordCost(cam.position, cam.candidate.data.captureDirection,
+        from, to, dir[0], dir[1], edge.lengthM)
     }
     cost += this.learnedAreaCost(mid)
     return Math.min(cost, COST_RISK_EDGE_CAP)
+  }
+
+  /**
+   * 软代价的"弦长归一"口径：同一台点位整条直路只付一次，与建图时边切多碎无关。
+   *
+   * 【为什么改】旧口径逐边累加 cameraRiskCost × (0.6 + 0.4×min(1, 边长/150))，
+   * 0.6 的下限让每条短边都近乎满额：同一台点位被切成 N 条边就付约 N 倍。
+   * 合成路网回放（tools/bench_avoid_cost.py）里，同一条干净短路在 20m 切碎时
+   * 被多算到 +3000m 的"绕远干净路"反超，50/100/250m 切碎时又选对——
+   * 选路结果取决于折线顶点疏密，而不是几何。
+   *
+   * 【做法】代价取"该直线到点位的垂距"（= 路径级口径的最近距离）算一次，
+   * 再乘 "边落在风险圆内的长度 / 整条弦长"。直路各边分摊之和恰为 1。
+   * 【不能用边到点位的最近距离】远离垂足的边最近距离大，各边相加成了沿路积分，
+   * 会把真命中低估到约一半。锥角也在垂足处判，与 riskCostOfPath 同口径。
+   */
+  private static softChordCost(camPos: mapCommon.LatLng, direction: string | undefined,
+    from: mapCommon.LatLng, to: mapCommon.LatLng,
+    dirEast: number, dirNorth: number, lengthM: number): number {
+    if (lengthM <= 0) {
+      return 0
+    }
+    const kLat: number = Math.PI / 180 * 6371000
+    const kLon: number = Math.cos(camPos.latitude * Math.PI / 180) * kLat
+    // 以摄像头为原点的边起点平面坐标（东/北米）
+    const ax: number = (from.longitude - camPos.longitude) * kLon
+    const ay: number = (from.latitude - camPos.latitude) * kLat
+    // 点位在边起点系下沿边方向的投影 t（米）与垂距
+    const t: number = -(ax * dirEast + ay * dirNorth)
+    const lineD: number = Math.abs(ax * dirNorth - ay * dirEast)
+    if (lineD >= RISK_RADIUS_M) {
+      return 0
+    }
+    const half: number = Math.sqrt(RISK_RADIUS_M * RISK_RADIUS_M - lineD * lineD)
+    const lo: number = Math.max(0, t - half)
+    const hi: number = Math.min(lengthM, t + half)
+    if (hi <= lo) {
+      return 0
+    }
+    const frac: number = Math.min(1, (hi - lo) / (2 * half))
+    // 垂足（相对摄像头的东/北米）→ 与 facingAngleForRisk 同口径的 "镜头→车" 方向
+    const footE: number = ax + dirEast * t
+    const footN: number = ay + dirNorth * t
+    const angle: number = RouteSearchEngine.facingAngleForRisk(
+      direction, dirEast, dirNorth, footE / kLat, footN / kLat, lineD)
+    if (angle >= CameraDirectionEngine.FACING_CONE_LIMIT_DEG) {
+      return 0
+    }
+    return RouteSearchEngine.cameraRiskCost(lineD, angle) * frac
   }
 
   /**

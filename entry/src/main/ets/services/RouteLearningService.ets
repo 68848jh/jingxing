@@ -36,6 +36,14 @@ const MAX_ROUTE_POINTS: number = 180
 const MAX_SEGMENTS: number = 80
 const MAX_SIMILAR_ROUTES: number = 2
 const SIMILAR_OD_M: number = 1800
+/** 「确认路段」截取窗口：途经点前后各多少米（弧长） */
+const PATCH_HALF_M: number = 500
+/** 途经点到本次 OD 连线的最大垂距（米）：超过则与本次行程无关 */
+const PATCH_CORRIDOR_M: number = 2500
+/** 途经点距折线最近顶点的上限（米）；折线抽稀后顶点间距约 100~200m */
+const PATCH_VIA_SNAP_M: number = 250
+/** 一次规划最多并入的确认路段数，防止建图顶点超限触发降预算 */
+const MAX_PATCHES: number = 3
 const KNOWLEDGE_HALF_LIFE_DAYS: number = 45
 const MAX_PROFILE_AREAS: number = 80
 
@@ -143,6 +151,11 @@ interface AreaStat {
   lat: number
   lon: number
   count: number
+}
+
+interface ScoredPatch {
+  patch: LearnedRoute
+  score: number
 }
 
 interface ScoredLearningCase {
@@ -314,6 +327,136 @@ export class RouteLearningService {
       })
     }
     return out
+  }
+
+  /**
+   * 「人工确认可通行路段」：与 OD 无关，只看路段是否在本次行程走廊附近。
+   *
+   * 【为什么需要】similarRoutes 要求起终点都相近（≤ 1.8km），而用户验证过的小路是一个局部事实：
+   * navi 驾车路网对同一条小路常只收录一段（见「手动途经点」的 19m/1m 实测），
+   * 能把车真带进去的那段就是"人类确认这里能走车"——navi 没有、模型也学不出的事实。
+   * 从每条成功案例的途经点附近截取一小段折线（前后各 PATCH_HALF_M），只要落在本次 OD 连线
+   * 走廊 PATCH_CORRIDOR_M 内，就作为"纯建图源"并入路网，让不同 OD 的行程都能用上。
+   *
+   * 【边界】和 similarRoutes 一样只补候选、不冒充已验收路线：本轮仍按当前点位重新评估。
+   * exclude 里已作为整条路线注入的案例（按折线引用判断）不重复截取。
+   */
+  confirmedPatches(origin: mapCommon.LatLng, destination: mapCommon.LatLng,
+    exclude: Array<LearnedRoute>): Array<LearnedRoute> {
+    const cosLat: number = Math.cos(origin.latitude * Math.PI / 180)
+    const kLat: number = Math.PI / 180 * 6371000
+    const kLon: number = cosLat * kLat
+    const dx: number = (destination.longitude - origin.longitude) * kLon
+    const dy: number = (destination.latitude - origin.latitude) * kLat
+    const len2: number = dx * dx + dy * dy
+    const scored: Array<ScoredPatch> = []
+    const seen: Set<string> = new Set<string>()
+    for (let i = 0; i < this.items.length; i++) {
+      const item: LearningCase = this.items[i]
+      if (item.polyline.length < 3 || item.via.length === 0) {
+        continue
+      }
+      let skip: boolean = false
+      for (let e = 0; e < exclude.length; e++) {
+        if (exclude[e].polyline === item.polyline) {
+          skip = true
+          break
+        }
+      }
+      if (skip) {
+        continue
+      }
+      for (let v = 0; v < item.via.length; v++) {
+        const via: mapCommon.LatLng = item.via[v]
+        // 每个点位只判一次走廊距离：途经点到 OD 线段的垂距
+        const px: number = (via.longitude - origin.longitude) * kLon
+        const py: number = (via.latitude - origin.latitude) * kLat
+        let t: number = len2 > 0 ? (px * dx + py * dy) / len2 : 0
+        t = Math.max(0, Math.min(1, t))
+        const off: number = Math.sqrt((px - t * dx) * (px - t * dx) + (py - t * dy) * (py - t * dy))
+        if (off > PATCH_CORRIDOR_M) {
+          continue
+        }
+        const key: string = via.latitude.toFixed(3) + ',' + via.longitude.toFixed(3)
+        if (seen.has(key)) {
+          continue
+        }
+        const patch: LearnedRoute | null = RouteLearningService.cutPatch(item, via)
+        if (patch === null) {
+          continue
+        }
+        seen.add(key)
+        const ageDays: number = Math.max(0, (Date.now() - item.plannedAt) / 86400000)
+        scored.push({
+          patch: patch,
+          score: off + Math.min(200, ageDays * 4) - Math.min(400, (item.support - 1) * 100)
+        })
+      }
+    }
+    scored.sort((a: ScoredPatch, b: ScoredPatch): number => a.score - b.score)
+    const out: Array<LearnedRoute> = []
+    const count: number = Math.min(MAX_PATCHES, scored.length)
+    for (let i = 0; i < count; i++) {
+      out.push(scored[i].patch)
+    }
+    return out
+  }
+
+  /** 在案例折线上以最近顶点为中心，沿弧长向两侧各延伸 PATCH_HALF_M，截出一段局部折线 */
+  private static cutPatch(item: LearningCase, via: mapCommon.LatLng): LearnedRoute | null {
+    const line: Array<mapCommon.LatLng> = item.polyline
+    let center: number = 0
+    let best: number = Number.MAX_VALUE
+    for (let i = 0; i < line.length; i++) {
+      const d: number = RouteLearningService.planeDistM(via, line[i])
+      if (d < best) {
+        best = d
+        center = i
+      }
+    }
+    // 折线已经抽稀，途经点离最近顶点太远说明折线并没真正经过它，不截取
+    if (best > PATCH_VIA_SNAP_M) {
+      return null
+    }
+    let lo: number = center
+    let acc: number = 0
+    while (lo > 0 && acc < PATCH_HALF_M) {
+      acc += RouteLearningService.planeDistM(line[lo - 1], line[lo])
+      lo--
+    }
+    let hi: number = center
+    acc = 0
+    while (hi < line.length - 1 && acc < PATCH_HALF_M) {
+      acc += RouteLearningService.planeDistM(line[hi], line[hi + 1])
+      hi++
+    }
+    if (hi - lo < 1) {
+      return null
+    }
+    const cut: Array<mapCommon.LatLng> = line.slice(lo, hi + 1)
+    let lengthM: number = 0
+    for (let i = 0; i < cut.length - 1; i++) {
+      lengthM += RouteLearningService.planeDistM(cut[i], cut[i + 1])
+    }
+    const segments: Array<LearningSegmentData> = []
+    for (let i = 0; i < item.segments.length; i++) {
+      const s: LearningSegmentData = item.segments[i]
+      // 路名段只保留落在截取窗口内的，否则会把别处的路名带进建图的合并判定
+      if (RouteLearningService.planeDistM(s.start, line[center]) <= PATCH_HALF_M * 1.5) {
+        segments.push(s)
+      }
+    }
+    return {
+      origin: cut[0],
+      destination: cut[cut.length - 1],
+      distanceMeters: Math.round(lengthM),
+      durationSeconds: item.distanceMeters > 0
+        ? Math.round(item.durationSeconds * lengthM / item.distanceMeters) : 0,
+      polyline: cut,
+      segments: segments,
+      via: [via],
+      plannedAt: item.plannedAt
+    }
   }
 
   /** 当前行程使用的学习画像；风险区只取行程附近，避免每条边扫描全城 */
