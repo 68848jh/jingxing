@@ -170,21 +170,6 @@ export struct MarkerInfoCard {
   onFeedback: () => void = () => {}
 
   /**
-   * 打开当前点位的评论列表。
-   *
-   * 【为什么与实景图无关】评论回答的是"这个点位现在什么情况"，
-   * 有没有照片都能说。实景图由运营维护，绝大多数点位一开始就没图，
-   * 若评论要等有图才开放，九成点位永远没有评论入口。
-   */
-  onOpenComments: () => void = () => {}
-
-  /** 当前点位的评论条数。0 表示还没有评论（或还没加载到） */
-  @Prop commentCount: number = 0
-
-  /** 评论功能是否启用（远程配置可关闭） */
-  @Prop commentEnabled: boolean = true
-
-  /**
    * 搜索结果精简模式：只显示名称、地址、来源与坐标（父页面按结果来源指定）。
    *
    * 【必须 @Prop】普通属性只在组件创建时取一次值。父页面切换点位时如果
@@ -505,25 +490,9 @@ export struct MarkerInfoCard {
         }
       }
 
-      // 底部两个轻量入口：评论 + 反馈。
-      //
-      // 【评论为什么不用按钮】这张卡的主操作是"看这个点位"，评论是"看别人怎么说"，
-      // 属于次级动作。做成小字链接既不抢视线，也不会让卡片按钮行变成四个按钮。
-      //
-      // 【评论只对有稳定键的点位开放】底图 POI、长按选点没有 pointKey，
-      // 评论存了也没人能看到第二次，直接不给入口。
+      // 底部轻量入口：反馈。
       if (this.data.kind === MarkerKind.CAMERA && !this.routePickMode) {
         Row({ space: 16 }) {
-          if (this.commentEnabled && this.data.pointKey !== undefined && this.data.pointKey !== '') {
-            Text(this.commentLabel())
-              .fontSize(TEXT_CAPTION_SMALL - 1)
-              .fontColor(this.commentCount > 0 ? COLOR_ACCENT : COLOR_TEXT_SECONDARY)
-              .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.95 })
-              .onClick(() => {
-                this.onOpenComments()
-              })
-          }
-
           Text('信息有误？反馈')
             .fontSize(TEXT_CAPTION_SMALL - 1)
             .fontColor(COLOR_TEXT_MUTED)
@@ -960,16 +929,6 @@ export struct MarkerInfoCard {
         .margin({ top: 4 })
         .width('100%')
     }
-  }
-
-  /**
-   * 评论入口文案。
-   *
-   * 有条数就显示「评论 3」，没有就只显示「评论」——不写「评论 0」，
-   * 那等于在卡片上告诉用户"这儿没人理"，反而劝退第一个想说话的人。
-   */
-  private commentLabel(): string {
-    return this.commentCount > 0 ? '评论 ' + this.commentCount : '评论'
   }
 
   /**

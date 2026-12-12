@@ -73,12 +73,6 @@ import {
   FeedbackType
 } from '../config/FeedbackConfig'
 import {
-  COMMENT_CACHE_TTL_MS,
-  COMMENT_MAX_LEN,
-  COMMENT_PAGE_SIZE,
-  COMMENT_TIMEOUT_MS
-} from '../config/CommentConfig'
-import {
   SHOT_CACHE_MAX_COUNT,
   SHOT_TIMEOUT_MS,
   SHOT_TTL_MS
@@ -154,15 +148,6 @@ export interface RemoteUpdateConfig {
   allowCellular: boolean
 }
 
-export interface RemoteCommentConfig {
-  enabled: boolean
-  baseUrl: string
-  timeoutMs: number
-  maxLen: number
-  pageSize: number
-  cacheTtlMs: number
-}
-
 export interface RemoteShotConfig {
   enabled: boolean
   baseUrl: string
@@ -194,7 +179,6 @@ export interface RemoteConfigData {
   community: RemoteCommunityConfig
   feedback: RemoteFeedbackConfig
   update: RemoteUpdateConfig
-  comment: RemoteCommentConfig
   shot: RemoteShotConfig
   /**
    * 单条公告（旧协议）。
@@ -235,14 +219,6 @@ function buildDefaultConfig(): RemoteConfigData {
       checkTimeoutMs: CHECK_TIMEOUT_MS,
       downloadTimeoutMs: DOWNLOAD_TIMEOUT_MS,
       allowCellular: ALLOW_CELLULAR_DOWNLOAD
-    },
-    comment: {
-      enabled: CAMERA_DATA_BASE_URL !== '',
-      baseUrl: CAMERA_DATA_BASE_URL,
-      timeoutMs: COMMENT_TIMEOUT_MS,
-      maxLen: COMMENT_MAX_LEN,
-      pageSize: COMMENT_PAGE_SIZE,
-      cacheTtlMs: COMMENT_CACHE_TTL_MS
     },
     shot: {
       enabled: CAMERA_DATA_BASE_URL !== '',
@@ -501,11 +477,6 @@ export class RemoteConfigService {
     return '其他'
   }
 
-  /** 评论是否启用（总开关为 true 且服务根地址非空） */
-  isCommentEnabled(): boolean {
-    return this.current.comment.enabled && this.current.comment.baseUrl !== ''
-  }
-
   /** 实景图是否启用（总开关为 true 且服务根地址非空） */
   isShotEnabled(): boolean {
     return this.current.shot.enabled && this.current.shot.baseUrl !== ''
@@ -676,7 +647,6 @@ export class RemoteConfigService {
     }
     this.bumpRevision()
     logi('remote config updated: v' + parsed.configVersion
-      + ' comment=' + String(this.isCommentEnabled())
       + ' shot=' + String(this.isShotEnabled())
       + ' learning=' + String(this.isRouteLearningRemoteEnabled())
       + ' notice=' + (parsed.notice.enabled ? parsed.notice.id : 'off')
@@ -852,8 +822,6 @@ export class RemoteConfigService {
       this.sectionOf(root.feedback, 'feedback', ignored)
     const updateSec: Record<string, Object> | null =
       this.sectionOf(root.update, 'update', off, offBlock('baseUrl', ''))
-    const commentSec: Record<string, Object> | null =
-      this.sectionOf(root.comment, 'comment', off, offBlock('enabled', false))
     const shotSec: Record<string, Object> | null =
       this.sectionOf(root.shot, 'shot', off, offBlock('enabled', false))
     const noticeSec: Record<string, Object> | null =
@@ -870,15 +838,12 @@ export class RemoteConfigService {
       ? readBaseUrl(updateSec.baseUrl, def.update.baseUrl)
       : def.update.baseUrl
 
-    // 评论 / 实景图 / 学习默认复用数据服务的域名，除非在各自区块里显式覆盖。
+    // 实景图默认复用数据服务的域名，除非在区块里显式覆盖。
     //
     // 继承源刻意不用 updateBaseUrl：update 因版本区间不覆盖而被关闭时会置成空串，
-    // 那是"停掉点位数据更新"，不该连带把域名抹掉、把评论和实景图一起关掉。
-    // 空串一律回退编译期常量，三个功能要关就在各自区块写 enabled。
+    // 那是"停掉点位数据更新"，不该连带把域名抹掉、把实景图一起关掉。
+    // 空串一律回退编译期常量，要关就在各自区块写 enabled。
     const inheritBaseUrl: string = updateBaseUrl !== '' ? updateBaseUrl : def.update.baseUrl
-    const commentBaseUrl: string = commentSec !== null
-      ? readBaseUrl(commentSec.baseUrl, inheritBaseUrl)
-      : inheritBaseUrl
     const shotBaseUrl: string = shotSec !== null
       ? readBaseUrl(shotSec.baseUrl, inheritBaseUrl)
       : inheritBaseUrl
@@ -938,24 +903,6 @@ export class RemoteConfigService {
         allowCellular: updateSec !== null
           ? readBool(updateSec.allowCellular, def.update.allowCellular)
           : def.update.allowCellular
-      },
-      comment: {
-        enabled: commentSec !== null
-          ? readBool(commentSec.enabled, commentBaseUrl !== '')
-          : (commentBaseUrl !== ''),
-        baseUrl: commentBaseUrl,
-        timeoutMs: commentSec !== null
-          ? clampInt(commentSec.timeoutMs, def.comment.timeoutMs, 1000, 30000)
-          : def.comment.timeoutMs,
-        maxLen: commentSec !== null
-          ? clampInt(commentSec.maxLen, def.comment.maxLen, 20, 1000)
-          : def.comment.maxLen,
-        pageSize: commentSec !== null
-          ? clampInt(commentSec.pageSize, def.comment.pageSize, 5, 100)
-          : def.comment.pageSize,
-        cacheTtlMs: commentSec !== null
-          ? clampInt(commentSec.cacheTtlMs, def.comment.cacheTtlMs, 0, 3600000)
-          : def.comment.cacheTtlMs
       },
       shot: {
         enabled: shotSec !== null

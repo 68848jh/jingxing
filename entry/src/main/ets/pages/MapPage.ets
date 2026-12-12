@@ -186,21 +186,12 @@ import {
   WalkCorridorBudget
 } from '../services/RouteService'
 import {
-  LOGIN_TIP_COMMENT,
   LOGIN_TIP_NAVI,
   LOGIN_TIP_ROUTE,
   huaweiAccountService,
-  requireLoginForComment,
   requireLoginForNavi,
   requireLoginForRoute
 } from '../services/HuaweiAccountService'
-import {
-  CommentItem,
-  CommentListResult,
-  CommentPostResult,
-  commentService,
-  formatCommentTime
-} from '../services/CommentService'
 import {
   REMOTE_CONFIG_VERSION_KEY,
   RemoteNoticeConfig,
@@ -572,39 +563,6 @@ export struct MapPage {
    */
   @State selectedMarkerHasShot: boolean = false
 
-  // ---------- 点位评论 ----------
-
-  /** 评论半模态是否可见（bindSheet 双向绑定） */
-  @State commentSheetVisible: boolean = false
-  /** 当前点位的评论列表，新的在前 */
-  @State comments: CommentItem[] = []
-  /** 当前点位的评论总数，卡片入口显示「评论 3」用 */
-  @State commentCount: number = 0
-  /** 首次加载中（已有数据时刷新不显示 loading，避免列表闪烁） */
-  @State commentLoading: boolean = false
-  /** 输入框内容 */
-  @State commentText: string = ''
-  /** 发送中：防止连点发出两条 */
-  @State commentSending: boolean = false
-  /** 错误提示（限流、未登录、网络），显示在输入框上方 */
-  @State commentError: string = ''
-  /** 还有更早的评论可以加载 */
-  @State commentHasMore: boolean = false
-  /** 正在加载下一页（底部显示"加载中"） */
-  @State commentLoadingMore: boolean = false
-  /**
-   * 评论列表当前属于哪个点位键。
-   *
-   * 【为什么需要】卡片弹出时预取评论，用户可能马上切到另一个点位。
-   * 请求回来时必须确认"这份数据还是当前这张卡的"，否则会把上个点位的评论
-   * 显示在新卡片上——比不显示更糟。
-   */
-  private commentKey: string = ''
-  /** 列表缓存时间戳，0 表示没有可用缓存 */
-  private commentCacheTs: number = 0
-  /** 本次会话已举报过的评论 id，防止连点把同一条刷到自动隐藏 */
-  private reportedCommentIds: Set<number> = new Set<number>()
-
   /**
    * 全屏实景图查看层是否可见。
    *
@@ -905,6 +863,20 @@ export struct MapPage {
   @State toastIsError: boolean = false
   private toastTimer: number = -1
 
+  // 地图单击即时触点反馈：MapComponent 内部要等 ~200ms 双击缩放窗口才抛 poiClick/mapClick，
+  // 导致抬手后前 200ms 屏幕无变化、点击响应时延踩过 250ms 红线（实测 277ms）。
+  // 在 TouchType.Up 当帧立即渲染轻触点波纹，不拦截地图手势，抬手首帧即可见反馈。
+  @State mapTapRippleVisible: boolean = false
+  @State mapTapRippleX: number = 0
+  @State mapTapRippleY: number = 0
+  @State mapTapRippleScale: number = 0.55
+  @State mapTapRippleOpacity: number = 0
+  private mapTapRippleTimer: number = -1
+  private mapTouchDownX: number = -1
+  private mapTouchDownY: number = -1
+  private mapTouchDownAt: number = 0
+  private mapTouchMulti: boolean = false
+
   /**
    * 启动提示卡：点位数据更新 + 首次使用提示合并成一张。
    * 更新内容由 Index 检查完写进 AppStorage，这里读出来渲染；
@@ -1060,8 +1032,6 @@ export struct MapPage {
     // 摄像头点位：异步加载实景缩略图（解码要点时间，不阻塞卡片弹出）
     if (data.kind === MarkerKind.CAMERA) {
       this.loadCameraShot(data.pointKey !== undefined ? data.pointKey : '', data.id)
-      // 顺便预取评论条数：卡片入口要显示「评论 3」，点开时也不用再等一次请求
-      this.prefetchComments(data)
     }
     if (!placeOnly) {
       // 非底图要素的卡片不显示地址/距离行，清掉上一个 POI 带出来的附加信息避免串味
@@ -1111,242 +1081,6 @@ export struct MapPage {
 
   private closeShotViewer(): void {
     closeShotViewer(this)
-  }
-
-  // --- 点位评论 ---
-
-  /**
-   * 当前登录账号。未登录返回空串。
-   *
-   * 带上它才能看到自己那条"审核中"的评论（服务端只对作者本人返回 pending）。
-   * 未登录时服务端按匿名读者处理，只返回已公开的。
-   */
-  private commentUid(): string {
-    return huaweiAccountService.isLoggedIn() ? huaweiAccountService.getUnionId() : ''
-  }
-
-  /**
-   * 卡片弹出时预取评论，用于入口上的「评论 3」。
-   *
-   * 【缓存 2 分钟】用户会来回点同一个点位好几次，每次都请求既慢又浪费。
-   * 缓存只按点位键存一份（人一次只看一个点位），过期即失效。
-   */
-  private prefetchComments(marker: MapMarkerData): void {
-    if (!remoteConfigService.isCommentEnabled()) {
-      this.commentKey = ''
-      this.commentCacheTs = 0
-      this.comments = []
-      this.commentCount = 0
-      return
-    }
-    const commentCfg = remoteConfigService.get().comment
-    const key: string = marker.pointKey !== undefined ? marker.pointKey : ''
-    if (key === '') {
-      // 没有稳定键就不可能有评论，清空避免把上一个点位的条数带过来
-      this.commentKey = ''
-      this.commentCacheTs = 0
-      this.comments = []
-      this.commentCount = 0
-      return
-    }
-    if (this.commentKey === key && this.commentCacheTs > 0
-      && Date.now() - this.commentCacheTs < commentCfg.cacheTtlMs) {
-      return
-    }
-    this.commentKey = key
-    this.commentCacheTs = 0
-    this.comments = []
-    this.commentCount = 0
-    commentService.list(key, 0, this.commentUid())
-      .then((res: CommentListResult): void => {
-        if (this.pageDisposed || this.commentKey !== key || this.selectedMarker === null) {
-          return
-        }
-        if (!res.ok) {
-          // 拉不到就当作没有：入口显示「评论」，点开时再重试
-          return
-        }
-        this.comments = res.items
-        this.commentCount = res.total
-        this.commentHasMore = res.items.length >= commentCfg.pageSize
-        this.commentCacheTs = Date.now()
-      })
-      .catch((err: Object): void => {
-        loge('prefetch comments failed: ' + sv(err))
-      })
-  }
-
-  /** 卡片「评论」入口 */
-  private openComments(): void {
-    const marker: MapMarkerData | null = this.selectedMarker
-    if (marker === null) {
-      return
-    }
-    const key: string = marker.pointKey !== undefined ? marker.pointKey : ''
-    if (key === '') {
-      return
-    }
-    this.commentKey = key
-    this.commentText = ''
-    this.commentError = ''
-    this.commentSheetVisible = true
-    this.refreshComments()
-  }
-
-  /** 拉一次列表。半模态打开时调用，保证看到的是最新内容 */
-  private refreshComments(): void {
-    const key: string = this.commentKey
-    if (key === '') {
-      return
-    }
-    if (this.comments.length === 0) {
-      this.commentLoading = true
-    }
-    commentService.list(key, 0, this.commentUid())
-      .then((res: CommentListResult): void => {
-        this.commentLoading = false
-        if (this.commentKey !== key) {
-          return
-        }
-        if (!res.ok) {
-          this.commentError = res.error
-          return
-        }
-        this.comments = res.items
-        this.commentCount = res.total
-        this.commentHasMore = res.items.length >= remoteConfigService.get().comment.pageSize
-        this.commentCacheTs = Date.now()
-      })
-      .catch((err: Object): void => {
-        this.commentLoading = false
-        this.commentError = '加载失败'
-        loge('refresh comments failed: ' + sv(err))
-      })
-  }
-
-  /**
-   * 加载更早的评论（列表滑到底触发）。
-   *
-   * 【用 id 游标而不是页码】评论是持续新增的，用 offset 翻页时新评论插进来
-   * 会让第二页重复或漏掉条目。id 游标（before=当前最后一条的 id）不会。
-   */
-  private loadMoreComments(): void {
-    const key: string = this.commentKey
-    if (key === '' || this.commentLoadingMore || !this.commentHasMore || this.comments.length === 0) {
-      return
-    }
-    const lastId: number = this.comments[this.comments.length - 1].id
-    if (lastId <= 0) {
-      return
-    }
-    this.commentLoadingMore = true
-    commentService.list(key, lastId, this.commentUid())
-      .then((res: CommentListResult): void => {
-        this.commentLoadingMore = false
-        if (this.commentKey !== key) {
-          return
-        }
-        if (!res.ok) {
-          // 翻页失败不弹错：用户已经看到第一页了，静默停在这里
-          this.commentHasMore = false
-          return
-        }
-        // 追加去重：服务端两次查询之间若有新评论插入，边界可能重复一条
-        const seen: Set<number> = new Set<number>()
-        for (let i = 0; i < this.comments.length; i++) {
-          seen.add(this.comments[i].id)
-        }
-        const merged: CommentItem[] = this.comments.slice()
-        for (let i = 0; i < res.items.length; i++) {
-          if (!seen.has(res.items[i].id)) {
-            merged.push(res.items[i])
-          }
-        }
-        this.comments = merged
-        this.commentHasMore = res.items.length >= remoteConfigService.get().comment.pageSize
-      })
-      .catch((err: Object): void => {
-        this.commentLoadingMore = false
-        this.commentHasMore = false
-        loge('load more comments failed: ' + sv(err))
-      })
-  }
-
-  /**
-   * 发送评论。
-   *
-   * 【为什么先判登录再判内容】没登录的人写了 200 字才发现要登录，是最差的体验。
-   * 但也不好在输入框上挂"登录后才能写"的禁用态——用户会直接放弃。
-   * 这里选择：让他写，点发送时明确告诉他缺什么。
-   */
-  private submitComment(): void {
-    const key: string = this.commentKey
-    if (key === '' || this.commentSending) {
-      return
-    }
-    const text: string = this.commentText.trim()
-    if (text === '') {
-      this.commentError = '写点什么再发'
-      return
-    }
-    const maxLen: number = remoteConfigService.get().comment.maxLen
-    if (text.length > maxLen) {
-      this.commentError = '最多 ' + maxLen + ' 字'
-      return
-    }
-    if (!requireLoginForComment(false)) {
-      this.commentError = LOGIN_TIP_COMMENT
-      this.showToast(LOGIN_TIP_COMMENT, true)
-      return
-    }
-    const unionId: string = huaweiAccountService.getUnionId()
-    if (unionId === '') {
-      this.commentError = LOGIN_TIP_COMMENT
-      return
-    }
-    this.commentSending = true
-    this.commentError = ''
-    commentService.post(key, text, unionId)
-      .then((res: CommentPostResult): void => {
-        this.commentSending = false
-        if (!res.ok) {
-          this.commentError = res.error
-          return
-        }
-        // 直接把新评论插到列表头（状态是 pending，带"审核中"标记）。
-        // 【不要 +1 条数】卡片上的「评论 3」是给别人看的公开条数，
-        // 自己那条还没过审，算进去会让人以为已经有三个人说过话。
-        if (res.item !== null && this.commentKey === key) {
-          const item: CommentItem = res.item
-          this.comments = [item].concat(this.comments)
-        }
-        this.commentText = ''
-        this.commentError = ''
-        this.commentCacheTs = 0
-        this.showToast('已提交，审核通过后展示', false)
-      })
-      .catch((err: Object): void => {
-        this.commentSending = false
-        this.commentError = '发布失败，请稍后再试'
-        loge('submit comment failed: ' + sv(err))
-      })
-  }
-
-  /** 举报一条评论。同一条本次会话只报一次，避免连点把它直接刷到隐藏 */
-  private reportComment(item: CommentItem): void {
-    if (this.reportedCommentIds.has(item.id)) {
-      this.showToast('已举报过了', false)
-      return
-    }
-    this.reportedCommentIds.add(item.id)
-    commentService.report(item.id)
-      .then((ok: boolean): void => {
-        this.showToast(ok ? '已举报，我们会尽快核实' : '举报失败，请稍后再试', !ok)
-      })
-      .catch((err: Object): void => {
-        this.showToast('举报失败，请稍后再试', true)
-        loge('report comment failed: ' + sv(err))
-      })
   }
 
   /**
@@ -1583,6 +1317,10 @@ export struct MapPage {
     if (this.toastTimer !== -1) {
       clearTimeout(this.toastTimer)
       this.toastTimer = -1
+    }
+    if (this.mapTapRippleTimer !== -1) {
+      clearTimeout(this.mapTapRippleTimer)
+      this.mapTapRippleTimer = -1
     }
     // 公告轮播定时器跟着停：页面销毁后回调还跑会碰已销毁的状态
     this.stopNoticeBarTimer()
@@ -3609,6 +3347,22 @@ export struct MapPage {
         })
           .width('100%')
           .height('100%')
+          .onTouch((e: TouchEvent): void => {
+            this.onMapTouch(e)
+          })
+      }
+
+      if (this.mapTapRippleVisible) {
+        Circle({ width: 36, height: 36 })
+          .fill(COLOR_ACCENT)
+          .fillOpacity(0.28)
+          .stroke(COLOR_ACCENT)
+          .strokeWidth(1.5)
+          .opacity(this.mapTapRippleOpacity)
+          .scale({ x: this.mapTapRippleScale, y: this.mapTapRippleScale })
+          .position({ x: this.mapTapRippleX - 18, y: this.mapTapRippleY - 18 })
+          .hitTestBehavior(HitTestMode.None)
+          .zIndex(Z_OVERLAY - 1)
       }
 
       // 【搜索展开时的"点空白收起"捕获层】
@@ -3784,17 +3538,73 @@ export struct MapPage {
     // 首帧就稳定，不会重新引入之前查过的"尺寸不确定"问题。
     .padding({ bottom: BOTTOM_NAV_RESERVED })
     .backgroundColor(COLOR_PAGE_BACKGROUND)
-    // 评论半模态。挂在根节点上由系统托管：软键盘避让、下滑关闭、遮罩
-    // 都由框架处理，比自己在 Stack 里拼一层浮层可靠得多。
-    // 【为什么用 $$】用户下滑关闭时状态要回写，否则下次点入口打不开。
-    .bindSheet($$this.commentSheetVisible, this.CommentSheet(), {
-      height: SheetSize.MEDIUM,
-      dragBar: true,
-      showClose: false,
-      onDisappear: (): void => {
-        this.commentSheetVisible = false
+  }
+
+  /**
+   * 监听地图原始触摸（不拦截、不 stopPropagation），仅在单指短按单击抬手时
+   * 当帧渲染轻触点波纹，填补 Map Kit 双击判定窗口导致的 ~200ms 空白帧。
+   */
+  private onMapTouch(e: TouchEvent): void {
+    const touch: TouchObject | null = e.touches.length > 0
+      ? e.touches[0]
+      : (e.changedTouches.length > 0 ? e.changedTouches[0] : null)
+    if (touch === null) {
+      return
+    }
+    if (e.type === TouchType.Down) {
+      if (e.touches.length > 1) {
+        this.mapTouchMulti = true
+      } else {
+        this.mapTouchDownX = touch.x
+        this.mapTouchDownY = touch.y
+        this.mapTouchDownAt = Date.now()
+        this.mapTouchMulti = false
       }
+      return
+    }
+    if (e.type === TouchType.Move) {
+      if (e.touches.length > 1) {
+        this.mapTouchMulti = true
+      }
+      return
+    }
+    if (e.type === TouchType.Cancel) {
+      this.mapTouchDownAt = 0
+      return
+    }
+    if (e.type === TouchType.Up) {
+      const downAt: number = this.mapTouchDownAt
+      this.mapTouchDownAt = 0
+      if (this.mapTouchMulti || downAt <= 0 || e.touches.length > 1) {
+        return
+      }
+      const dt: number = Date.now() - downAt
+      const dx: number = touch.x - this.mapTouchDownX
+      const dy: number = touch.y - this.mapTouchDownY
+      if (dt <= 300 && (dx * dx + dy * dy) <= 100) {
+        this.triggerMapTapFeedback(touch.x, touch.y)
+      }
+    }
+  }
+
+  private triggerMapTapFeedback(x: number, y: number): void {
+    if (this.mapTapRippleTimer !== -1) {
+      clearTimeout(this.mapTapRippleTimer)
+      this.mapTapRippleTimer = -1
+    }
+    this.mapTapRippleX = x
+    this.mapTapRippleY = y
+    this.mapTapRippleScale = 0.55
+    this.mapTapRippleOpacity = 0.45
+    this.mapTapRippleVisible = true
+    this.getUIContext().animateTo({ duration: 220, curve: Curve.EaseOut }, () => {
+      this.mapTapRippleScale = 1.35
+      this.mapTapRippleOpacity = 0
     })
+    this.mapTapRippleTimer = setTimeout(() => {
+      this.mapTapRippleVisible = false
+      this.mapTapRippleTimer = -1
+    }, 240)
   }
 
   /**
@@ -4660,8 +4470,6 @@ export struct MapPage {
           placeDistanceM: this.selectedMarkerDistanceM,
           placeFavorite: this.selectedMarkerFavorited,
           hasShot: this.selectedMarkerHasShot,
-          commentCount: this.commentCount,
-          commentEnabled: this.remoteConfigVersion >= 0 && remoteConfigService.isCommentEnabled(),
           // 路线面板打开时，底图要素/长按选点卡切换成"路线选点"形态：
           // 隐藏"路线/收藏"，改出「设为起点/终点/途经点/避让点」四个动作
           routePickMode: this.routePanelVisible,
@@ -4706,9 +4514,6 @@ export struct MapPage {
           },
           onFeedback: () => {
             this.onCardFeedback()
-          },
-          onOpenComments: () => {
-            this.openComments()
           },
           onClose: () => {
             dismissSelectedMarkerState(this)
@@ -4803,11 +4608,7 @@ export struct MapPage {
         this.closeShotViewer()
       })
 
-      // 底部：点位名 + 评论入口。
-      //
-      // 【评论入口为什么放在这儿】用户看实景图时最想知道的正是"别人说这根杆子
-      // 现在什么情况"。退回卡片再点评论多一步，而且卡片可能已经被关掉了。
-      // 评论不区分"点位评论 / 实景图评论"，这里打开的就是同一份列表。
+      // 底部：点位名
       Column({ space: 10 }) {
         Text(this.shotViewerTitle)
           .fontSize(TEXT_CAPTION_SMALL)
@@ -4818,20 +4619,6 @@ export struct MapPage {
           .padding({ left: 16, right: 16, top: 8, bottom: 8 })
           .backgroundColor(COLOR_SCRIM_LIGHT)
           .borderRadius(SIZE_BUTTON_RADIUS)
-
-        if (this.selectedMarker !== null && this.selectedMarker.pointKey !== undefined
-          && this.selectedMarker.pointKey !== '') {
-          Text(this.commentCount > 0 ? '查看评论 ' + this.commentCount : '查看评论')
-            .fontSize(TEXT_CAPTION_SMALL)
-            .fontColor(Color.White)
-            .padding({ left: 16, right: 16, top: 8, bottom: 8 })
-            .backgroundColor(COLOR_SCRIM_LIGHT)
-            .borderRadius(SIZE_BUTTON_RADIUS)
-            .clickEffect({ level: ClickEffectLevel.LIGHT })
-            .onClick(() => {
-              this.openComments()
-            })
-        }
       }
       .alignItems(HorizontalAlign.Center)
       .margin({ bottom: 28, left: 16, right: 16 })
@@ -4840,187 +4627,5 @@ export struct MapPage {
     .height('100%')
     .backgroundColor(Color.Black)
     .zIndex(Z_SHOT_VIEWER)
-  }
-
-  /**
-   * 点位评论半模态。
-   *
-   * 版式（自上而下）：标题 + 关闭 / 列表（占满中间）/ 错误提示 + 输入行。
-   *
-   * 【为什么用半模态而不是独立页】评论是"就地看着这个点位说句话"的轻交互，
-   * 跳走会丢地图上下文，用户看完评论还得回来重新找点位。半模态贴着底边升起，
-   * 关掉之后地图状态原样还在。
-   *
-   * 【为什么列表区用 List 而不是 Column + Scroll】评论可能几十条，
-   * List 的复用能省掉大量节点创建；Column 一次性铺完在低端机上会明显卡顿。
-   */
-  @Builder
-  CommentSheet() {
-    Column() {
-      Row({ space: 6 }) {
-        Text('点位评论')
-          .fontSize(TEXT_BODY)
-          .fontWeight(FontWeight.Medium)
-          .fontColor(COLOR_TEXT_PRIMARY)
-
-        if (this.commentCount > 0) {
-          Text(String(this.commentCount))
-            .fontSize(TEXT_CAPTION_SMALL - 1)
-            .fontColor(COLOR_TEXT_MUTED)
-        }
-
-        Blank()
-
-        Text('✕')
-          .fontSize(SIZE_ICON)
-          .fontColor(COLOR_TEXT_MUTED)
-          .width(SIZE_ICON_TOUCH)
-          .height(SIZE_ICON_TOUCH)
-          .textAlign(TextAlign.Center)
-          .clickEffect({ level: ClickEffectLevel.LIGHT })
-          .onClick(() => {
-            this.commentSheetVisible = false
-          })
-      }
-      .width('100%')
-      .padding({ left: 16, right: 16, top: 2, bottom: 10 })
-
-      if (this.commentLoading && this.comments.length === 0) {
-        Text('正在加载…')
-          .fontSize(TEXT_CAPTION_SMALL)
-          .fontColor(COLOR_TEXT_MUTED)
-          .width('100%')
-          .textAlign(TextAlign.Center)
-          .padding({ top: 36 })
-      } else if (this.comments.length === 0) {
-        Column({ space: 6 }) {
-          Text('还没有人评论')
-            .fontSize(TEXT_CAPTION_SMALL)
-            .fontColor(COLOR_TEXT_SECONDARY)
-          Text('说点你知道的，帮到下一个人')
-            .fontSize(TEXT_CAPTION_SMALL - 1)
-            .fontColor(COLOR_TEXT_MUTED)
-        }
-        .width('100%')
-        .padding({ top: 36 })
-      } else {
-        List({ space: 14 }) {
-          ForEach(this.comments, (item: CommentItem) => {
-            ListItem() {
-              this.CommentRow(item)
-            }
-          }, (item: CommentItem) => String(item.id))
-
-          if (this.commentHasMore || this.commentLoadingMore) {
-            ListItem() {
-              Text(this.commentLoadingMore ? '加载中…' : '上拉加载更多')
-                .fontSize(TEXT_CAPTION_SMALL - 1)
-                .fontColor(COLOR_TEXT_MUTED)
-                .width('100%')
-                .textAlign(TextAlign.Center)
-                .padding({ top: 6, bottom: 10 })
-            }
-          }
-        }
-        .layoutWeight(1)
-        .width('100%')
-        .padding({ left: 16, right: 16 })
-        .scrollBar(BarState.Off)
-        // 评论少于一屏时也能拉出回弹：边界反馈是上架 UX 检测项
-        .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true })
-        // 滑到底自动续一页。用 id 游标，新评论插进来也不会重复或漏条
-        .onReachEnd(() => {
-          this.loadMoreComments()
-        })
-      }
-
-      Column({ space: 6 }) {
-        if (this.commentError !== '') {
-          Text(this.commentError)
-            .fontSize(TEXT_CAPTION_SMALL - 1)
-            .fontColor(COLOR_STATUS_ERROR)
-            .width('100%')
-        }
-
-        Row({ space: 8 }) {
-          // text 用 $$ 双向绑定：发送成功后把 commentText 置空，输入框才会真的清掉
-          TextInput({ text: $$this.commentText, placeholder: '说说这个点位的实际情况…' })
-            .layoutWeight(1)
-            .fontSize(TEXT_CAPTION_SMALL)
-            .maxLength(remoteConfigService.get().comment.maxLen)
-            .backgroundColor(COLOR_BUTTON_BACKGROUND)
-            .borderRadius(SIZE_BUTTON_RADIUS)
-
-          Text(this.commentSending ? '发送中' : '发送')
-            .fontSize(TEXT_CAPTION_SMALL)
-            .fontColor(Color.White)
-            .padding({ left: 14, right: 14, top: 8, bottom: 8 })
-            .borderRadius(SIZE_BUTTON_RADIUS)
-            .backgroundColor(this.commentSending ? COLOR_TEXT_MUTED : COLOR_ACCENT)
-            .clickEffect({ level: ClickEffectLevel.LIGHT })
-            .onClick(() => {
-              this.submitComment()
-            })
-        }
-        .width('100%')
-
-        Text('请只谈这个点位的情况，勿发广告、辱骂或无关内容')
-          .fontSize(TEXT_CAPTION_SMALL - 1)
-          .fontColor(COLOR_TEXT_MUTED)
-          .width('100%')
-      }
-      .width('100%')
-      .padding({ left: 16, right: 16, top: 10, bottom: 10 })
-    }
-    .width('100%')
-    .height('100%')
-  }
-
-  /** 单条评论：昵称 + 时间 + 正文 + 举报 */
-  @Builder
-  CommentRow(item: CommentItem) {
-    Column({ space: 4 }) {
-      Row({ space: 6 }) {
-        Text(item.nickname)
-          .fontSize(TEXT_CAPTION_SMALL - 1)
-          .fontColor(COLOR_TEXT_SECONDARY)
-
-        // 只有作者本人能看到自己那条待审的，所以要明确标出来，
-        // 否则用户会以为"发出去了但别人看不到"是 bug
-        if (item.status === 'pending') {
-          Text('审核中')
-            .fontSize(TEXT_CAPTION_SMALL - 1)
-            .fontColor(COLOR_STATUS_WARNING)
-            .padding({ left: 5, right: 5, top: 1, bottom: 1 })
-            .borderRadius(4)
-            .border({ width: 0.5, color: COLOR_STATUS_WARNING })
-        }
-
-        Blank()
-
-        Text(formatCommentTime(item.createdMs))
-          .fontSize(TEXT_CAPTION_SMALL - 1)
-          .fontColor(COLOR_TEXT_MUTED)
-      }
-      .width('100%')
-
-      Text(item.content)
-        .fontSize(TEXT_CAPTION_SMALL)
-        .fontColor(item.status === 'pending' ? COLOR_TEXT_SECONDARY : COLOR_TEXT_PRIMARY)
-        .width('100%')
-
-      // 待审的评论别人还看不到，举报它没有意义
-      if (item.status !== 'pending') {
-        Text('举报')
-          .fontSize(TEXT_CAPTION_SMALL - 1)
-          .fontColor(COLOR_TEXT_MUTED)
-          .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
-          .onClick(() => {
-            this.reportComment(item)
-          })
-      }
-    }
-    .width('100%')
-    .alignItems(HorizontalAlign.Start)
   }
 }

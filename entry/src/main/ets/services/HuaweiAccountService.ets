@@ -658,7 +658,6 @@ const TAB_MINE: number = 2
 export const LOGIN_TIP_ROUTE: string = '路线规划需登录华为账号，请先完成登录'
 export const LOGIN_TIP_NAVI: string = '导航需登录华为账号，请先完成登录'
 export const LOGIN_TIP_FAVORITE: string = '收藏需登录华为账号，请先完成登录'
-export const LOGIN_TIP_COMMENT: string = '评论需登录华为账号，请先完成登录'
 
 /**
  * 登录门槛：路线规划/导航这类功能未登录时拦截。
@@ -704,16 +703,6 @@ export function requireLoginForNavi(switchToMinePage: boolean): boolean {
  */
 export function requireLoginForFavorite(switchToMinePage: boolean): boolean {
   return requireLogin(LOGIN_TIP_FAVORITE, switchToMinePage)
-}
-
-/**
- * 评论登录门槛。
- *
- * 【只拦"发布"，不拦"查看"】读评论不该要登录——用户来看这个路口的情况，
- * 先逼他登录只会把人赶走。发评论才需要账号标识，因为要限流、要能追责。
- */
-export function requireLoginForComment(switchToMinePage: boolean): boolean {
-  return requireLogin(LOGIN_TIP_COMMENT, switchToMinePage)
 }
 
 /**
