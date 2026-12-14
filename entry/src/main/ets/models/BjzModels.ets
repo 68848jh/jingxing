@@ -14,7 +14,9 @@ export enum BjzPermitType {
   /** 六环内（每年 12 次，提交即占用） */
   INNER = 'inner',
   /** 六环外（不限次数） */
-  OUTER = 'outer'
+  OUTER = 'outer',
+  /** 官方返回未知或缺失的类型。自动办理必须跳过。 */
+  UNKNOWN = 'unknown'
 }
 
 /** 车辆 */
@@ -29,6 +31,8 @@ export interface BjzVehicle {
   innerRemain: number
   /** 六环外剩余次数（不限次，官方一般给 -1） */
   outerRemain: number
+  /** 缺失的列表不能作为首次申请依据。 */
+  listsComplete: boolean
 }
 
 /** 一条证件记录 */
@@ -97,30 +101,49 @@ export interface BjzApplyResult {
 
 /** 类型码 → 枚举 */
 export function permitTypeOf(jjzzl: string): BjzPermitType {
-  return jjzzl === '01' ? BjzPermitType.INNER : BjzPermitType.OUTER
+  if (jjzzl === '01') {
+    return BjzPermitType.INNER
+  }
+  if (jjzzl === '02') {
+    return BjzPermitType.OUTER
+  }
+  return BjzPermitType.UNKNOWN
 }
 
 /** 枚举 → 类型码 */
 export function permitTypeCode(type: BjzPermitType): string {
-  return type === BjzPermitType.INNER ? '01' : '02'
+  if (type === BjzPermitType.INNER) {
+    return '01'
+  }
+  return type === BjzPermitType.OUTER ? '02' : ''
 }
 
 /** 枚举 → 展示名 */
 export function permitTypeLabel(type: BjzPermitType): string {
-  return type === BjzPermitType.INNER ? '六环内' : '六环外'
+  if (type === BjzPermitType.INNER) {
+    return '六环内'
+  }
+  return type === BjzPermitType.OUTER ? '六环外' : '类型未知'
 }
 
-/** 状态里是否含"生效中" */
+/** 只接受明确状态，避免把“即将过期”等文案当成已过期。 */
+function matchesStatus(record: BjzPermitRecord, value: string): boolean {
+  const status = record.status.trim()
+  return status === value || status === '审核通过(' + value + ')' || status === '审核通过（' + value + '）'
+}
+
 export function isActivePermit(record: BjzPermitRecord): boolean {
-  return record.status.indexOf('生效中') >= 0
+  return matchesStatus(record, '生效中')
 }
 
 /** 状态里是否已失效/过期 */
 export function isExpiredPermit(record: BjzPermitRecord): boolean {
-  if (record.status.indexOf('已失效') >= 0 || record.status.indexOf('过期') >= 0) {
-    return true
-  }
-  return false
+  return matchesStatus(record, '已失效') || matchesStatus(record, '已过期') || matchesStatus(record, '过期')
+}
+
+export function isRejectedPermit(record: BjzPermitRecord): boolean {
+  const status = record.status.trim()
+  return status === '已驳回' || status === '审核不通过' || status === '审核未通过'
 }
 
 /**
@@ -128,52 +151,43 @@ export function isExpiredPermit(record: BjzPermitRecord): boolean {
  * 兼容 `yyyy-MM-dd HH:mm:ss`、`yyyy-MM-dd`、`yyyy/MM/dd`，解析不了返回 -1。
  */
 export function parseBjzTime(text: string): number {
-  if (text === '') {
+  if (typeof text !== 'string') {
     return -1
   }
-  const normalized: string = text.replace(/\//g, '-').trim()
-  const datePart: string = normalized.length > 10 ? normalized.substring(0, 10) : normalized
-  const parts: Array<string> = datePart.split('-')
-  if (parts.length !== 3) {
+  const value: string = text.trim()
+  if (!/^[0-9]{4}[-/][0-9]{2}[-/][0-9]{2}( (0[0-9]|1[0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9])?$/.test(value)
+    || value[4] !== value[7]) {
     return -1
   }
-  const year: number = Number(parts[0])
-  const month: number = Number(parts[1])
-  const day: number = Number(parts[2])
-  if (Number.isNaN(year) || Number.isNaN(month) || Number.isNaN(day)) {
+  const year: number = Number(value.substring(0, 4))
+  const month: number = Number(value.substring(5, 7))
+  const day: number = Number(value.substring(8, 10))
+  const time: number = Date.UTC(year, month - 1, day)
+  const parsed: Date = new Date(time)
+  if (time < 0 || parsed.getUTCFullYear() !== year || parsed.getUTCMonth() !== month - 1
+    || parsed.getUTCDate() !== day) {
     return -1
   }
-  // 只取日期粒度：续办判定按"天"比较，时分秒带进来会让"今天到期"判不准
-  return new Date(year, month - 1, day).getTime()
+  return time - BEIJING_OFFSET
 }
 
-/** 今天 0 点的时间戳 */
+const BEIJING_OFFSET: number = 8 * 3600000
+const DAY_MS: number = 86400000
+
+/** 北京时间零点，不受手机所在时区与夏令时影响。 */
 export function todayStart(): number {
-  const now: Date = new Date()
-  return new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime()
+  return Math.floor((Date.now() + BEIJING_OFFSET) / DAY_MS) * DAY_MS - BEIJING_OFFSET
 }
 
-/** 距失效还有几天（负数表示已过期，-999 表示解析不了） */
 export function daysUntilExpire(record: BjzPermitRecord): number {
   const expire: number = parseBjzTime(record.expireTime)
-  if (expire < 0) {
-    return -999
-  }
-  return Math.round((expire - todayStart()) / 86400000)
+  return expire < 0 ? Number.NaN : (expire - todayStart()) / DAY_MS
 }
 
-/** 把日期格式化成 yyyy-MM-dd */
 export function formatBjzDate(timeMs: number): string {
-  const d: Date = new Date(timeMs)
-  const y: string = String(d.getFullYear())
-  const m: string = d.getMonth() + 1 < 10 ? '0' + String(d.getMonth() + 1) : String(d.getMonth() + 1)
-  const day: string = d.getDate() < 10 ? '0' + String(d.getDate()) : String(d.getDate())
-  return `${y}-${m}-${day}`
+  return new Date(timeMs + BEIJING_OFFSET).toISOString().substring(0, 10)
 }
 
-/** 某天 0 点 + n 天 */
 export function dayStartOffset(baseMs: number, offsetDays: number): number {
-  const d: Date = new Date(baseMs)
-  d.setDate(d.getDate() + offsetDays)
-  return new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime()
+  return baseMs + offsetDays * DAY_MS
 }

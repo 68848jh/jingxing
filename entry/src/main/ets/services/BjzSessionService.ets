@@ -84,24 +84,27 @@ export class BjzSessionService {
   private jjzToken: string = ''
 
   /** 载入本地凭证并广播状态。应用入口调用一次。 */
-  init(context: common.Context): void {
+  async init(context: common.Context): Promise<void> {
+    if (this.store) {
+      return
+    }
     if (AppStorage.get<string>(BJZ_SESSION_KEY) === undefined) {
       AppStorage.setOrCreate<string>(BJZ_SESSION_KEY, BjzSessionState.NONE)
     }
-    preferences.getPreferences(context, PREF_NAME)
-      .then((store: preferences.Preferences): void => {
-        this.store = store
-        const sso: preferences.ValueType = store.getSync(KEY_SSO, '')
-        const jjz: preferences.ValueType = store.getSync(KEY_JJZ, '')
-        this.ssoToken = typeof sso === 'string' ? sso : ''
-        this.jjzToken = typeof jjz === 'string' ? jjz : ''
-        this.publishState()
-        log.i('session loaded, hasSso=' + String(this.ssoToken !== ''))
-      })
-      .catch((): void => {
-        log.w('load session failed')
-        this.publishState()
-      })
+    try {
+      const store: preferences.Preferences = await preferences.getPreferences(context, PREF_NAME)
+      const sso: preferences.ValueType = store.getSync(KEY_SSO, '')
+      const jjz: preferences.ValueType = store.getSync(KEY_JJZ, '')
+      this.store = store
+      this.ssoToken = typeof sso === 'string' ? sso : ''
+      this.jjzToken = typeof jjz === 'string' ? jjz : ''
+      this.publishState()
+      log.i('session loaded, hasSso=' + String(this.ssoToken !== ''))
+    } catch (e) {
+      log.w('load session failed')
+      this.publishState()
+      throw new Error('进京证本地授权读取失败')
+    }
   }
 
   /** 当前状态 */
@@ -156,13 +159,25 @@ export class BjzSessionService {
   }
 
   /** 用户主动退出 */
-  clear(): void {
+  async clear(): Promise<boolean> {
     this.ssoToken = ''
     this.jjzToken = ''
-    this.persist(KEY_SSO, '')
-    this.persist(KEY_JJZ, '')
     AppStorage.setOrCreate<string>(BJZ_SESSION_KEY, BjzSessionState.NONE)
-    log.i('session cleared')
+    const store = this.store
+    if (!store) {
+      return false
+    }
+    try {
+      store.deleteSync(KEY_SSO)
+      store.deleteSync(KEY_JJZ)
+      store.deleteSync(KEY_SSO_AT)
+      store.deleteSync(KEY_JJZ_AT)
+      await store.flush()
+      return true
+    } catch (err) {
+      log.w('session clear failed')
+      return false
+    }
   }
 
   /**
@@ -193,7 +208,11 @@ export class BjzSessionService {
       + `?token=${this.ssoToken}&appId=${BJZ_H5_APP_ID}&userType=Z`
     const request: LoginTokenRequest = { token: this.ssoToken, state: BJZ_APP_ID }
     const body: string = JSON.stringify(request)
+    const session = this.ssoToken
     const resp: BjzHttpResult = await bjzPostJson(url, body, '', referer)
+    if (session !== this.ssoToken) {
+      return { ok: false, token: '', needLogin: true, reason: '授权已变化' }
+    }
     if (!resp.ok) {
       if (resp.unauthorized) {
         this.invalidateAll()
@@ -243,18 +262,18 @@ export class BjzSessionService {
     AppStorage.setOrCreate<string>(BJZ_SESSION_KEY, BjzSessionState.ACTIVE)
   }
 
-  private persist(key: string, value: string): void {
+  private async persist(key: string, value: string): Promise<void> {
     const store: preferences.Preferences | undefined = this.store
     if (store === undefined) {
       return
     }
-    store.put(key, value)
-      .then((): Promise<void> => {
-        return store.flush()
-      })
-      .catch((): void => {
-        log.w('persist ' + key + ' failed')
-      })
+    try {
+      // 同步更新内存缓存，避免之前排队的 put 在退出清除之后才执行。
+      store.putSync(key, value)
+      await store.flush()
+    } catch (err) {
+      log.w('persist ' + key + ' failed')
+    }
   }
 }
 

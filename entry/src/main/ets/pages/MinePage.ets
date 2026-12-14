@@ -951,7 +951,7 @@ export struct MinePage {
         Column() {
           SettingItem({
             title: '进京证',
-            description: '授权、六环外自动续办',
+            description: '六环外首次申请与自动续办',
             icon: $r('sys.symbol.car'),
             onItemClick: (): void => {
               this.openPermit()

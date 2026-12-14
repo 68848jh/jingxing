@@ -19,16 +19,6 @@ import {
   BJZ_PATH_INSERT_APPLY,
   BJZ_PATH_JSRXX,
   BJZ_PATH_STATE_LIST,
-  BJZ_OUTER_AREA,
-  BJZ_OUTER_JDQ,
-  BJZ_OUTER_SQDZBDJD,
-  BJZ_OUTER_SQDZBDWD,
-  BJZ_OUTER_SQDZGDJD,
-  BJZ_OUTER_SQDZGDWD,
-  BJZ_OUTER_XXZ,
-  BJZ_HPZL_DEFAULT,
-  BJZ_JJMD,
-  BJZ_JJMDMC,
   BJZ_TYPE_OUTER
 } from '../config/BjzConfig'
 import {
@@ -38,10 +28,11 @@ import {
   BjzPermitType,
   BjzStateResult,
   BjzVehicle,
-  permitTypeCode,
+  parseBjzTime, todayStart, formatBjzDate, permitTypeCode,
   permitTypeLabel,
   permitTypeOf
 } from '../models/BjzModels'
+
 
 const log = makeLogger('BjzPermit')
 
@@ -68,6 +59,7 @@ interface VehicleRaw {
   ylzqyms?: number
   /** 六环外剩余次数 */
   elzqyms?: number
+
   bzxx?: Array<PermitRaw>
   ecbzxx?: Array<PermitRaw>
 }
@@ -105,6 +97,12 @@ interface CheckHandleBody {
   code?: number
   msg?: string
   data?: CheckHandleData
+}
+
+interface CheckNumBody {
+  data?: boolean
+  code?: number
+  msg?: string
 }
 
 interface ApplyData {
@@ -172,41 +170,76 @@ export interface BjzApplyPayload {
   jjzzl: string
 }
 
-/**
- * 构造六环外申请载荷。
- *
- * 【六环外专用】地址用昌平区白浮泉公园那套占位值，官方不校验；
- * 六环内是朝阳区奥林匹克森林公园，两套不能混——混用的表现是提交成功但类型不对。
- */
-export function buildOuterPayload(vehicle: BjzVehicle, driver: BjzDriver, applyDate: string): BjzApplyPayload {
+/** 用户逐次确认的六环外申请信息。各字段直接对应官方表单，不提供默认地址。 */
+export interface BjzOuterApplicationInfo {
+  district: string
+  districtCode: string
+  address: string
+  longitude: number
+  latitude: number
+  mapLongitude: number
+  mapLatitude: number
+  reasonCode: string
+  reasonLabel: string
+  roadCode: string
+  roadName: string
+  applyDate: string
+}
+
+export interface BjzQualification {
+  ok: boolean
+  reason: string
+}
+
+function filled(value: string): boolean {
+  return typeof value === 'string' && value.trim().length > 0
+}
+
+export function validTrip(info: BjzOuterApplicationInfo): boolean {
+  return !!info && filled(info.district) && filled(info.address) && filled(info.districtCode)
+    && filled(info.reasonCode) && filled(info.reasonLabel) && filled(info.roadName) && filled(info.roadCode)
+    && Number.isFinite(info.longitude) && Number.isFinite(info.latitude)
+    && Number.isFinite(info.mapLongitude) && Number.isFinite(info.mapLatitude)
+    && info.longitude >= 115 && info.longitude <= 118 && info.latitude >= 39 && info.latitude <= 42
+    && info.mapLongitude >= 115 && info.mapLongitude <= 118 && info.mapLatitude >= 39 && info.mapLatitude <= 42
+}
+
+export function buildOuterPayload(vehicle: BjzVehicle, driver: BjzDriver,
+  info: BjzOuterApplicationInfo, date: string): BjzApplyPayload | undefined {
+  const time: number = parseBjzTime(date)
+  if (!validTrip(info) || time < todayStart() || formatBjzDate(time) !== date || !vehicle.listsComplete
+    || !filled(vehicle.vId) || !filled(vehicle.hphm) || !filled(vehicle.hpzl)
+    || !filled(driver.name) || !filled(driver.licenseNo) || !filled(driver.fileNo)) {
+    return undefined
+  }
   return {
-    sqdzgdjd: BJZ_OUTER_SQDZGDJD,
-    sqdzgdwd: BJZ_OUTER_SQDZGDWD,
-    sqdzbdjd: BJZ_OUTER_SQDZBDJD,
-    sqdzbdwd: BJZ_OUTER_SQDZBDWD,
-    xxdz: BJZ_OUTER_XXZ,
+    sqdzgdjd: String(info.longitude),
+    sqdzgdwd: String(info.latitude),
+    sqdzbdjd: String(info.mapLongitude),
+    sqdzbdwd: String(info.mapLatitude),
+    xxdz: info.address.trim(),
     sfzj: '1',
-    zjxxdz: BJZ_OUTER_XXZ,
-    hpzl: vehicle.hpzl !== '' ? vehicle.hpzl : BJZ_HPZL_DEFAULT,
+    zjxxdz: info.address.trim(),
+    hpzl: vehicle.hpzl,
     vId: vehicle.vId,
     jsrxm: driver.name,
     jszh: driver.licenseNo,
     hphm: vehicle.hphm,
     txrxx: [],
-    jjdq: BJZ_OUTER_JDQ,
-    jjmd: BJZ_JJMD,
-    jjmdmc: BJZ_JJMDMC,
-    jjlk: '',
-    jjlkmc: '',
-    area: BJZ_OUTER_AREA,
+    jjdq: info.districtCode.trim(),
+    jjmd: info.reasonCode.trim(),
+    jjmdmc: info.reasonLabel.trim(),
+    jjlk: info.roadCode.trim(),
+    jjlkmc: info.roadName.trim(),
+    area: info.district.trim(),
     jjdzgdwd: '',
     jjdzgdjd: '',
     jingState: '',
-    zjxxdzgdjd: BJZ_OUTER_SQDZGDJD,
-    zjxxdzgdwd: BJZ_OUTER_SQDZGDWD,
+    zjxxdzgdjd: String(info.longitude),
+    zjxxdzgdwd: String(info.latitude),
     jjlkgdjd: '',
     jjlkgdwd: '',
-    jjrq: applyDate,
+    jjrq: date,
     jjzzl: BJZ_TYPE_OUTER
   }
 }
@@ -220,15 +253,20 @@ export class BjzPermitService {
    * @param allowLogin 401 时是否允许用 SSO 重换令牌并重试一次
    */
   private async postBusiness(path: string, jsonBody: string,
-    allowLogin: boolean): Promise<BjzHttpResult> {
+    allowLogin: boolean, canSubmit?: () => boolean): Promise<BjzHttpResult> {
     const tokenResult: BjzTokenResult = await bjzSessionService.ensureJjzToken()
+    // 等待登录状态期间可能跨日、关闭自动续办或退出授权。在实际发出申请前再查一次。
+    if (canSubmit && !canSubmit()) {
+      return { ok: false, status: 0, body: '', unauthorized: false, error: '授权、设置或日期已变化，已停止提交', sent: false }
+    }
     if (!tokenResult.ok) {
       return {
         ok: false,
         status: tokenResult.needLogin ? 401 : 0,
         body: '',
         unauthorized: tokenResult.needLogin,
-        error: tokenResult.reason
+        error: tokenResult.reason,
+        sent: false
       }
     }
     const url: string = BJZ_JJZ_BASE + path
@@ -277,6 +315,9 @@ export class BjzPermitService {
     } catch (e) {
       return { ok: false, vehicles: [], permits: [], needLogin: false, reason: '返回内容异常' }
     }
+    if (!body) {
+      return { ok: false, vehicles: [], permits: [], needLogin: false, reason: '证件响应为空' }
+    }
     const code: number = body.code === undefined ? -1 : body.code
     if (code === 401) {
       bjzSessionService.invalidateAll()
@@ -287,36 +328,49 @@ export class BjzPermitService {
       return { ok: false, vehicles: [], permits: [], needLogin: false, reason: msg !== '' ? msg : '获取证件信息失败' }
     }
     const data: StateListData | undefined = body.data
-    const rawVehicles: Array<VehicleRaw> = data === undefined || data.bzclxx === undefined ? [] : data.bzclxx
+    if (!data || !Array.isArray(data.bzclxx)) {
+      return { ok: false, vehicles: [], permits: [], needLogin: false, reason: '车辆列表异常' }
+    }
+    const rawVehicles: Array<VehicleRaw> = data.bzclxx
+    const seen: Set<string> = new Set<string>()
     const vehicles: Array<BjzVehicle> = []
     const permits: Array<BjzPermitRecord> = []
     for (let i = 0; i < rawVehicles.length; i++) {
       const raw: VehicleRaw = rawVehicles[i]
+      if (!raw || !raw.vId || !raw.hphm || !raw.hpzl || !filled(raw.vId) || !filled(raw.hphm)
+        || !filled(raw.hpzl) || seen.has(raw.vId) || seen.has(raw.hphm)) {
+        return { ok: false, vehicles: [], permits: [], needLogin: false, reason: '车辆资料缺失或重复' }
+      }
+      seen.add(raw.vId)
+      seen.add(raw.hphm)
       const vehicle: BjzVehicle = {
-        vId: raw.vId === undefined ? '' : raw.vId,
-        hphm: raw.hphm === undefined ? '' : raw.hphm,
-        hpzl: raw.hpzl === undefined ? BJZ_HPZL_DEFAULT : raw.hpzl,
+        vId: raw.vId, hphm: raw.hphm, hpzl: raw.hpzl,
         innerRemain: raw.ylzqyms === undefined ? -1 : raw.ylzqyms,
-        outerRemain: raw.elzqyms === undefined ? -1 : raw.elzqyms
+        outerRemain: raw.elzqyms === undefined ? -1 : raw.elzqyms,
+        listsComplete: Array.isArray(raw.bzxx) && Array.isArray(raw.ecbzxx)
       }
       vehicles.push(vehicle)
       // 官方把六环内、六环外拆成两个数组，必须合并读
-      const innerList: Array<PermitRaw> = raw.bzxx === undefined ? [] : raw.bzxx
-      const outerList: Array<PermitRaw> = raw.ecbzxx === undefined ? [] : raw.ecbzxx
+      const innerList: Array<PermitRaw> = Array.isArray(raw.bzxx) ? raw.bzxx : []
+      const outerList: Array<PermitRaw> = Array.isArray(raw.ecbzxx) ? raw.ecbzxx : []
       for (let j = 0; j < innerList.length; j++) {
-        permits.push(this.toPermit(vehicle, innerList[j]))
+        permits.push(this.toPermit(vehicle, innerList[j], BjzPermitType.INNER))
       }
       for (let k = 0; k < outerList.length; k++) {
-        permits.push(this.toPermit(vehicle, outerList[k]))
+        permits.push(this.toPermit(vehicle, outerList[k], BjzPermitType.OUTER))
       }
     }
     return { ok: true, vehicles: vehicles, permits: permits, needLogin: false, reason: '' }
   }
 
-  private toPermit(vehicle: BjzVehicle, raw: PermitRaw): BjzPermitRecord {
-    const jjzzl: string = raw.jjzzl === undefined ? '' : raw.jjzzl
-    const type: BjzPermitType = permitTypeOf(jjzzl)
-    const typeName: string = raw.jjzzlmc !== undefined ? raw.jjzzlmc : ('进京证(' + permitTypeLabel(type) + ')')
+  private toPermit(vehicle: BjzVehicle, raw: PermitRaw, listType: BjzPermitType): BjzPermitRecord {
+    if (!raw) {
+      raw = {}
+    }
+    const jjzzl: string = typeof raw.jjzzl === 'string' ? raw.jjzzl : ''
+    const typeName = typeof raw.jjzzlmc === 'string' ? raw.jjzzlmc : ''
+    const conflict = typeName.includes(listType === BjzPermitType.OUTER ? '六环内' : '六环外')
+    const type = !conflict && permitTypeOf(jjzzl) === listType ? listType : BjzPermitType.UNKNOWN
     const blockReason: string = raw.bnbzyy === undefined ? '' : raw.bnbzyy
     return {
       vId: vehicle.vId,
@@ -324,11 +378,11 @@ export class BjzPermitService {
       hpzl: vehicle.hpzl,
       jjzzl: jjzzl,
       permitType: type,
-      permitTypeName: typeName,
-      applyId: raw.applyId === undefined ? '' : raw.applyId,
-      effectiveTime: raw.yxqs === undefined ? '' : raw.yxqs,
-      expireTime: raw.yxqz === undefined ? '' : raw.yxqz,
-      status: raw.blztmc === undefined ? '' : raw.blztmc,
+      permitTypeName: typeName || ('进京证(' + permitTypeLabel(type) + ')'),
+      applyId: typeof raw.applyId === 'string' ? raw.applyId : '',
+      effectiveTime: typeof raw.yxqs === 'string' ? raw.yxqs : '',
+      expireTime: typeof raw.yxqz === 'string' ? raw.yxqz : '',
+      status: typeof raw.blztmc === 'string' ? raw.blztmc : '',
       canRenew: blockReason === '',
       blockReason: blockReason
     }
@@ -350,8 +404,8 @@ export class BjzPermitService {
     } catch (e) {
       return undefined
     }
-    const raw: DriverRaw | undefined = body.data
-    if (raw === undefined) {
+    const raw: DriverRaw | undefined = body && body.code === BJZ_CODE_OK ? body.data : undefined
+    if (!raw) {
       return undefined
     }
     const name: string = raw.jsrxm !== undefined && raw.jsrxm !== ''
@@ -360,19 +414,14 @@ export class BjzPermitService {
       ? raw.jszh : (raw.sfzmhm !== undefined ? raw.sfzmhm : '')
     const fileNo: string = raw.dabh !== undefined && raw.dabh !== ''
       ? raw.dabh : (raw.dabhbh !== undefined ? raw.dabhbh : '')
-    if (name === '' || licenseNo === '') {
+    if (!filled(name) || !filled(licenseNo) || !filled(fileNo)) {
       log.w('driver info incomplete')
       return undefined
     }
     return { name: name, licenseNo: licenseNo, fileNo: fileNo }
   }
 
-  /**
-   * 驾驶人资格校验。
-   * 【非 200 不阻断】官方这个接口对部分正常用户也返回非 200，
-   * 参考实现只在日志里记一条，不中止流程。
-   */
-  async checkNum(driver: BjzDriver): Promise<void> {
+  async checkNum(driver: BjzDriver): Promise<BjzQualification> {
     const request: CheckNumRequest = {
       jsrxm: driver.name,
       jszh: driver.licenseNo,
@@ -385,7 +434,24 @@ export class BjzPermitService {
     const resp: BjzHttpResult = await this.postBusiness(BJZ_PATH_CHECK_NUM, payload, true)
     if (!resp.ok) {
       log.w('applyCheckNum non-ok: ' + resp.error)
+      return { ok: false, reason: resp.error !== '' ? resp.error : '驾驶人资格校验失败' }
     }
+    let body: CheckNumBody | undefined = undefined
+    try {
+      body = JSON.parse(resp.body) as CheckNumBody
+    } catch (e) {
+      return { ok: false, reason: '驾驶人资格校验回执异常，已停止申请' }
+    }
+    if (!body) {
+      return { ok: false, reason: '无法确认驾驶人资格' }
+    }
+    if (body.code !== BJZ_CODE_OK) {
+      return { ok: false, reason: body.msg !== undefined && body.msg !== '' ? body.msg : '驾驶人资格校验未通过' }
+    }
+    if (body.data !== true) {
+      return { ok: false, reason: '无法确认驾驶人资格，已停止申请' }
+    }
+    return { ok: true, reason: '' }
   }
 
   /**
@@ -393,9 +459,14 @@ export class BjzPermitService {
    * 返回空数组表示官方当前没有可办日期（通常是有生效中证件）。
    */
   async checkHandle(vId: string, hphm: string, type: BjzPermitType): Promise<Array<string>> {
+    const typeCode: string = permitTypeCode(type)
+    if (typeCode === '') {
+      log.w('checkHandle skipped for unknown permit type')
+      return []
+    }
     const request: CheckHandleRequest = {
       vId: vId,
-      jjzzl: permitTypeCode(type),
+      jjzzl: typeCode,
       hphm: hphm
     }
     const payload: string = JSON.stringify(request)
@@ -410,12 +481,11 @@ export class BjzPermitService {
     } catch (e) {
       return []
     }
-    if (body.code !== undefined && body.code !== BJZ_CODE_OK) {
-      log.w('checkHandle code ' + String(body.code) + ' ' + (body.msg === undefined ? '' : body.msg))
+    if (!body || body.code !== BJZ_CODE_OK) {
       return []
     }
     const data: CheckHandleData | undefined = body.data
-    if (data === undefined || data.jjrqs === undefined) {
+    if (!data || !Array.isArray(data.jjrqs)) {
       return []
     }
     return data.jjrqs
@@ -427,49 +497,60 @@ export class BjzPermitService {
    * 【成功判定】只有拿到 applyId 才算成功；没拿到时交给上层回查 stateList，
    * 不能凭"信息已提交"这句话就报成功。
    */
-  async insertApply(payload: BjzApplyPayload): Promise<BjzApplyResult> {
+  async insertApply(payload: BjzApplyPayload, canSubmit: () => boolean): Promise<BjzApplyResult> {
+    const date = parseBjzTime(payload.jjrq)
+    if (payload.jjzzl !== BJZ_TYPE_OUTER || date < todayStart() || formatBjzDate(date) !== payload.jjrq || !canSubmit()) {
+      return { success: false, pending: false, applyId: '', reason: '授权、证件类型或申请日期异常，已停止提交' }
+    }
     const body: string = JSON.stringify(payload)
-    const resp: BjzHttpResult = await this.postBusiness(BJZ_PATH_INSERT_APPLY, body, true)
+    const resp: BjzHttpResult = await this.postBusiness(BJZ_PATH_INSERT_APPLY, body, false, canSubmit)
+    if (resp.sent === false) {
+      return { success: false, applyId: '', pending: false, reason: resp.error }
+    }
     if (resp.unauthorized) {
       return { success: false, applyId: '', pending: false, reason: '登录已过期，请重新授权' }
     }
     if (!resp.ok) {
-      return { success: false, applyId: '', pending: false, reason: resp.error !== '' ? resp.error : '提交失败' }
+      // 超时、断网、网关错误可能发生在服务端已受理之后，结果不确定时必须回查。
+      const ambiguous: boolean = resp.status === 0 || resp.status === 408 || resp.status === 409 || resp.status >= 500
+      return {
+        success: false, applyId: '', pending: ambiguous,
+        reason: resp.error !== '' ? resp.error : '提交状态待核实'
+      }
     }
     let parsed: ApplyBody | undefined = undefined
     try {
       parsed = JSON.parse(resp.body) as ApplyBody
     } catch (e) {
-      return { success: false, applyId: '', pending: false, reason: '返回内容异常' }
+      return { success: false, applyId: '', pending: true, reason: '提交回执异常，结果待核实' }
     }
-    const code: number = parsed.code === undefined ? -1 : parsed.code
+    // 未识别的业务码不能等同于明确拒绝，保留防重记录，交给状态查询核实。
+    if (!parsed || parsed.code !== BJZ_CODE_OK) {
+      return { success: false, applyId: '', pending: true, reason: '提交结果待核实' }
+    }
     const msg: string = parsed.msg === undefined ? '' : parsed.msg
-    if (code !== BJZ_CODE_OK) {
-      return { success: false, applyId: '', pending: false, reason: msg !== '' ? msg : '提交失败' }
-    }
     const data: ApplyData | undefined = parsed.data
     let applyId: string = ''
-    if (data !== undefined) {
-      if (data.applyId !== undefined && data.applyId !== '') {
+    if (data) {
+      if (typeof data.applyId === 'string' && filled(data.applyId)) {
         applyId = data.applyId
-      } else if (data.id !== undefined && data.id !== '') {
+      } else if (typeof data.id === 'string' && filled(data.id)) {
         applyId = data.id
-      } else if (data.apply_id !== undefined && data.apply_id !== '') {
+      } else if (typeof data.apply_id === 'string' && filled(data.apply_id)) {
         applyId = data.apply_id
-      } else if (data.sqid !== undefined && data.sqid !== '') {
+      } else if (typeof data.sqid === 'string' && filled(data.sqid)) {
         applyId = data.sqid
       }
     }
     if (applyId !== '') {
       return { success: true, applyId: applyId, pending: true, reason: '' }
     }
-    // 无 applyId：官方给的是"信息已提交"这类文案，真实性待回查
-    const looksSubmitted: boolean = msg.indexOf('信息已提交') >= 0 && msg.indexOf('审核') >= 0
+    // 成功码但无申请编号时，不依赖文案版本判断是否受理，统一回查。
     return {
       success: false,
       applyId: '',
-      pending: looksSubmitted,
-      reason: looksSubmitted ? '提交回执已收到，待核实' : (msg !== '' ? msg : '提交失败')
+      pending: true,
+      reason: msg !== '' ? msg : '提交回执已收到，待核实'
     }
   }
 }

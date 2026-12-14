@@ -77,7 +77,7 @@ export const BJZ_PATH_STATE_LIST: string = '/pro//applyRecordController/stateLis
 /** 驾驶人信息 */
 export const BJZ_PATH_JSRXX: string = '/pro//applyRecordController/getJsrxx'
 
-/** 驾驶人资格校验（六环内必需，六环外也调，非 200 不阻断） */
+/** 驾驶人资格校验，无法确认通过时停止办理 */
 export const BJZ_PATH_CHECK_NUM: string = '/pro//applyRecordController/applyCheckNum'
 
 /** 查询可选生效日期（返回 data.jjrqs[]） */
@@ -128,32 +128,5 @@ export const BJZ_TYPE_OUTER: string = '02'
 /** 六环外证有效期（天） */
 export const BJZ_VALID_DAYS: number = 7
 
-/** 单次申请最多轮询验证次数（防"假成功"） */
-export const BJZ_VERIFY_MAX_RETRY: number = 8
-
-/** 防假成功的轮询间隔（毫秒），累计约 91 秒 */
-export const BJZ_VERIFY_WAITS: Array<number> = [0, 3000, 5000, 8000, 10000, 12000, 15000, 18000, 20000]
-
-// ============================================================
-// 六、六环外申请载荷默认值
-// ============================================================
-
-/**
- * 六环外进京证的固定填值。
- * 地址是占位值（昌平区白浮泉公园），官方不校验；六环内那套是朝阳区奥林匹克森林公园，
- * 两套不要混用——混用的表现是提交成功但证件类型不对。
- */
-export const BJZ_OUTER_AREA: string = '昌平区'
-export const BJZ_OUTER_JDQ: string = '011'
-export const BJZ_OUTER_XXZ: string = '白浮泉公园'
-export const BJZ_OUTER_SQDZGDJD: string = '116.268591'
-export const BJZ_OUTER_SQDZGDWD: string = '40.212204'
-export const BJZ_OUTER_SQDZBDJD: string = '116.275203'
-export const BJZ_OUTER_SQDZBDWD: string = '40.216228'
-
-/** 进门目的：06 = 其它 */
-export const BJZ_JJMD: string = '06'
-export const BJZ_JJMDMC: string = '其它'
-
-/** 号牌种类兜底值：02 = 小型汽车（传名称会判非法值，必须传代码） */
-export const BJZ_HPZL_DEFAULT: string = '02'
+/** 申请结果不明确时只回查，不重发。 */
+export const BJZ_VERIFY_WAITS: Array<number> = [0, 3000, 5000]

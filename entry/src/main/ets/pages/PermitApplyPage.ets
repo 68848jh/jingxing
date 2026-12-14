@@ -1,22 +1,9 @@
-/**
- * 京行 - 进京证（授权 + 六环外自动续办）
- *
- * 【页面只做三件事】展示车辆与证件状态、发起官方授权、触发一次续办检查。
- * 所有判定逻辑在 BjzRenewService 里，页面不重复算日期、不重复判类型。
- *
- * 【授权走官方页面】Web 组件加载北京市统一身份认证的登录页，账号密码只经过
- * 官方页面，不经过本应用进程。应用只保留登录后的会话凭证。
- *
- * 【为什么不是"账号密码自动填"】官方登录要图形验证码，前端和服务端双层拦，
- * 去不掉；把密码留在设备上换不来更好的体验，只换来更大的风险。
- */
-
-import { webview } from '@kit.ArkWeb'
 import { PageTopBar } from '../components/PageTopBar'
 import { BjzSessionState, bjzSessionService } from '../services/BjzSessionService'
-import { bjzPermitService } from '../services/BjzPermitService'
-import { BjzRenewOutcome, bjzRenewService, BjzRenewResult } from '../services/BjzRenewService'
-import { BJZ_LOGIN_URL } from '../config/BjzConfig'
+import { bjzPermitService, BjzOuterApplicationInfo, validTrip } from '../services/BjzPermitService'
+import { applicationBlock, bjzRenewService, BjzRenewOutcome, BjzRenewResult } from '../services/BjzRenewService'
+import { bjzLoginService, BjzLoginFailure, BjzLoginResult } from '../services/BjzLoginService'
+import { BjzTripSuggestion, suggestedRoad, suggestOuterTrip } from '../models/BjzTripSuggestions'
 import {
   BjzPermitRecord,
   BjzPermitType,
@@ -24,9 +11,10 @@ import {
   BjzVehicle,
   daysUntilExpire,
   isActivePermit,
-  permitTypeLabel
+  isExpiredPermit,
+  isRejectedPermit,
+  parseBjzTime, todayStart, formatBjzDate
 } from '../models/BjzModels'
-import { extractSsoToken } from '../utils/BjzUrl'
 import {
   COLOR_ACCENT,
   COLOR_BUTTON_BACKGROUND,
@@ -44,6 +32,7 @@ import {
   SPACE_PAGE_PADDING,
   SPACE_SECTION,
   TEXT_BODY,
+  TEXT_CARD_TITLE,
   TEXT_CAPTION,
   TEXT_CAPTION_SMALL
 } from '../utils/AppTheme'
@@ -57,7 +46,7 @@ struct PermitApplyPage {
   /** 会话状态（none / active / expired） */
   @StorageProp('bjzSessionState') sessionState: string = BjzSessionState.NONE
 
-  /** 是否展开官方登录页 */
+  /** 仅表示正在展示北京通认证窗口，不代表已授权。 */
   @State private showWeb: boolean = false
   /** 正在拉取证件 */
   @State private loading: boolean = false
@@ -70,76 +59,347 @@ struct PermitApplyPage {
   /** 页面提示（一句话） */
   @State private tip: string = ''
   /** 自动续办开关 */
-  @State private autoRenew: boolean = true
+  @State private autoRenew: boolean = false
+  @StorageProp('bjzServicesReady') @Watch('initializePage') ready: boolean = false
+  @StorageProp('bjzInitFailed') initFailed: boolean = false
+  @StorageProp('bjzCheckTime') @Watch('refreshAfterCheck') checkTime: number = 0
+  @State private consent: boolean = false
+  @State private editing: boolean = false
+  @State private first: boolean = false
+  @State private draft: string[] = []
+  @State private suggestion: BjzTripSuggestion | undefined = undefined
+  @State private entryDate: string = ''
+  private selected: BjzVehicle | undefined = undefined
+  private fields: string[] = ['目的地区县', '进京地区代码', '详细目的地', '高德经度', '高德纬度', '百度经度', '百度纬度',
+    '进京目的', '目的代码', '进京道路', '道路代码']
 
-  private controller: webview.WebviewController = new webview.WebviewController()
+  /** 登录表单：手机号 / 密码 / 图形验证码。密码只在提交时用一次，不落盘。 */
+  @State private loginMobile: string = ''
+  @State private loginPassword: string = ''
+  @State private loginCaptcha: string = ''
+  @State private captchaUri: string = ''
+  @State private captchaLoading: boolean = false
+  @State private loginError: string = ''
 
   aboutToAppear(): void {
+    this.initializePage()
+  }
+
+  private initializePage(): void {
+    if (!this.ready) {
+      return
+    }
+    this.consent = bjzRenewService.isServiceConsentGranted()
     this.autoRenew = bjzRenewService.isAutoRenewEnabled()
-    if (bjzSessionService.hasSession()) {
+    this.refreshAfterCheck()
+  }
+
+  private refreshAfterCheck(): void {
+    if (this.consent && bjzSessionService.hasSession() && !this.loading && !this.renewing && !this.editing) {
       this.loadData()
     }
   }
 
-  /** 拉车辆与证件 */
   private async loadData(): Promise<void> {
-    this.loading = true
-    const state: BjzStateResult = await bjzPermitService.fetchState()
-    this.loading = false
-    if (!state.ok) {
-      this.tip = state.reason
-      this.vehicles = []
-      this.permits = []
+    if (!bjzRenewService.isServiceConsentGranted() || !bjzSessionService.hasSession()) {
       return
     }
-    this.vehicles = state.vehicles
-    this.permits = state.permits
-    this.tip = state.vehicles.length === 0 ? '账号下还没有绑定车辆' : ''
+    this.loading = true
+    try {
+      const state: BjzStateResult = await bjzPermitService.fetchState()
+      if (!this.consent || !bjzSessionService.hasSession()) {
+        return
+      }
+      this.vehicles = state.ok ? state.vehicles : []
+      this.permits = state.ok ? state.permits : []
+      if (!state.ok) {
+        this.tip = state.reason
+      }
+    } catch (e) {
+      this.vehicles = []
+      this.permits = []
+      this.tip = '证件查询异常，请刷新'
+    } finally {
+      this.loading = false
+    }
+  }
+
+  private authorize(): void {
+    if (this.renewing || this.showWeb || !this.ready) {
+      return
+    }
+    this.tip = ''
+    this.loginError = ''
+    this.showWeb = true
+    this.refreshCaptcha()
+  }
+
+  private cancelAuthorization(): void {
+    if (this.showWeb) {
+      this.showWeb = false
+      this.loginPassword = ''
+      this.loginCaptcha = ''
+      this.tip = '已取消登录'
+    }
+  }
+
+  aboutToDisappear(): void {
+    this.showWeb = false
+    this.loginPassword = ''
   }
 
   /**
-   * 从任何一次导航里捞 token。
-   * 三个回调都要挂：302 跳转和页面内跳转的触发时机不同，只挂一个会漏。
+   * 取（或刷新）图形验证码。
+   *
+   * 验证码与公钥绑在同一个会话 cookie 上，所以第一次要先 prepare 拿公钥和会话，
+   * 之后刷新只重新取图，不重开会话（重开会话会让用户已输入的内容对不上）。
    */
-  private catchToken(url: string): void {
-    const token: string = extractSsoToken(url)
-    if (token === '') {
+  private async refreshCaptcha(): Promise<void> {
+    if (this.captchaLoading) {
       return
     }
-    bjzSessionService.setSsoToken(token)
-    this.showWeb = false
-    this.tip = '授权成功'
-    this.loadData()
+    this.captchaLoading = true
+    this.captchaUri = ''
+    this.loginCaptcha = ''
+    try {
+      if (!bjzLoginService.isPrepared()) {
+        const prepared: boolean = await bjzLoginService.prepare()
+        if (!prepared) {
+          this.loginError = '连接认证服务失败，请检查网络后重试'
+          return
+        }
+      }
+      const result = await bjzLoginService.fetchCaptcha()
+      if (!result.ok) {
+        this.loginError = result.message
+        return
+      }
+      this.captchaUri = result.imageUri
+    } finally {
+      this.captchaLoading = false
+    }
   }
 
-  /** 手动触发一次检查（含提交） */
+  /** 提交登录：校验格式 → 官方加密登录 → 拿到 SSO token 后走既有授权流程 */
+  private async doLogin(): Promise<void> {
+    if (this.renewing || this.captchaLoading) {
+      return
+    }
+    const mobile: string = this.loginMobile.trim()
+    if (!/^1\d{10}$/.test(mobile)) {
+      this.loginError = '请输入 11 位手机号'
+      return
+    }
+    if (this.loginPassword.length < 8) {
+      this.loginError = '请输入北京通账号密码'
+      return
+    }
+    if (this.loginCaptcha.length !== 4) {
+      this.loginError = '请输入 4 位图形验证码'
+      return
+    }
+    this.loginError = ''
+    this.renewing = true
+    const result: BjzLoginResult = await bjzLoginService.login(mobile, this.loginPassword, this.loginCaptcha)
+    if (!result.ok) {
+      this.renewing = false
+      this.loginError = result.message
+      // 验证码用一次即失效；密码错误也会连带刷新，避免用户反复撞同一张图
+      if (result.failure === BjzLoginFailure.CAPTCHA || result.failure === BjzLoginFailure.CREDENTIALS) {
+        this.refreshCaptcha()
+      }
+      return
+    }
+    // 密码与验证码用完即清，不等页面销毁
+    this.loginPassword = ''
+    this.loginCaptcha = ''
+    this.showWeb = false
+    await this.completeAuthorization(result.token)
+  }
+
+  /** 收到官方登录结果后才切换账号。打开、取消或关闭窗口均不写入授权。 */
+  private async completeAuthorization(token: string): Promise<void> {
+    this.renewing = true
+    this.consent = false
+    this.autoRenew = false
+    this.cancelEditing()
+    this.vehicles = []
+    this.permits = []
+    try {
+      const cleared = await bjzSessionService.clear()
+      const saved = await bjzRenewService.resetAuthorization(cleared)
+      if (!cleared || !saved) {
+        this.tip = '授权设置保存失败，请重试'
+        return
+      }
+      bjzSessionService.setSsoToken(token)
+      this.consent = true
+      await this.loadData()
+    } finally {
+      this.renewing = false
+    }
+  }
+
+  private async logout(): Promise<void> {
+    this.consent = false
+    this.autoRenew = false
+    this.renewing = true
+    this.vehicles = []
+    this.permits = []
+    this.cancelEditing()
+    const cleared = await Promise.all([bjzSessionService.clear(), bjzRenewService.resetAuthorization(false)])
+    this.tip = cleared[0] && cleared[1] ? '' : '清除本机设置失败，请重试'
+    this.renewing = false
+  }
+
+  private async toggleRenew(enabled: boolean): Promise<void> {
+    this.renewing = true
+    const saved = await bjzRenewService.setAutoRenew(enabled)
+    this.autoRenew = bjzRenewService.isAutoRenewEnabled()
+    this.renewing = false
+    this.tip = saved ? '' : '设置保存失败，请重试'
+    if (saved && enabled) {
+      this.runRenew()
+    }
+  }
+
   private async runRenew(): Promise<void> {
     if (this.renewing) {
       return
     }
     this.renewing = true
     this.tip = '正在检查证件状态…'
-    const result: BjzRenewResult = await bjzRenewService.autoRenewIfDue()
+    const res = await bjzRenewService.autoRenewIfDue(true)
+    this.showResult(res)
+    await this.loadData()
     this.renewing = false
-    this.tip = this.describeRenew(result)
-    if (result.outcome === BjzRenewOutcome.SUCCESS || result.outcome === BjzRenewOutcome.PENDING_VERIFY) {
-      this.loadData()
+  }
+
+  private showResult(res: BjzRenewResult): void {
+    this.tip = (res.plate ? res.plate + ' · ' : '') + res.reason
+  }
+
+  private cancelEditing(): void {
+    this.editing = false
+    this.selected = undefined
+    this.draft = []
+    this.suggestion = undefined
+    this.entryDate = ''
+    this.tip = ''
+  }
+
+  private editTrip(car: BjzVehicle, first: boolean): void {
+    this.tip = ''
+    this.selected = car
+    this.first = first
+    this.entryDate = first ? formatBjzDate(todayStart()) : ''
+    this.suggestion = first ? suggestOuterTrip() : undefined
+    const info = bjzRenewService.tripFor(car)
+    this.draft = info ? [info.district, info.districtCode, info.address, String(info.longitude), String(info.latitude),
+      String(info.mapLongitude), String(info.mapLatitude), info.reasonLabel, info.reasonCode, info.roadName, info.roadCode]
+      : this.fields.map((): string => '')
+    this.editing = true
+  }
+
+  private chooseSuggestion(): void {
+    const trip = this.suggestion
+    if (!this.first || !trip || this.renewing) {
+      return
+    }
+    // 不沿用其他地点的坐标、地区代码或道路代码。
+    this.draft = [trip.district, '', trip.address, '', '', '', '', this.draft[7], this.draft[8], trip.roadName, '']
+    this.suggestion = undefined
+    this.tip = ''
+  }
+
+  private editField(index: number, value: string): void {
+    if (this.draft[index] === value) {
+      return
+    }
+    this.draft[index] = value
+    if (index === 0 || index === 2) {
+      if (index === 0) {
+        this.draft[1] = ''
+      }
+      for (let i = 3; i <= 6; i++) {
+        this.draft[i] = ''
+      }
+      this.draft[9] = suggestedRoad(this.draft[0], this.draft[2])
+      this.draft[10] = ''
+    } else if (index === 7 || index === 9) {
+      this.draft[index + 1] = ''
     }
   }
 
-  private describeRenew(result: BjzRenewResult): string {
-    switch (result.outcome) {
-      case BjzRenewOutcome.SUCCESS:
-        return `${result.plate} 六环外证已提交，${result.effectiveDate} 生效`
-      case BjzRenewOutcome.PENDING_VERIFY:
-        return `${result.plate} 已提交，暂未查到记录，稍后自动复查`
-      case BjzRenewOutcome.NOT_DUE:
-        return '当前没有需要续办的证件'
-      case BjzRenewOutcome.NEED_LOGIN:
-        return '登录已过期，请重新授权'
-      default:
-        return result.reason !== '' ? result.reason : '续办失败，请稍后重试'
+  private confirmTrip(): void {
+    const car = this.selected
+    if (!car || this.renewing) {
+      return
     }
+    // 在核对时更新跨日草稿，确认框打开后不再悄悄改动用户看过的日期。
+    this.entryDate = this.first ? formatBjzDate(todayStart()) : ''
+    const v = this.draft.map((x: string): string => x.trim())
+    const info: BjzOuterApplicationInfo = {
+      district: v[0], districtCode: v[1], address: v[2], longitude: Number(v[3]), latitude: Number(v[4]),
+      mapLongitude: Number(v[5]), mapLatitude: Number(v[6]), reasonLabel: v[7], reasonCode: v[8],
+      roadName: v[9], roadCode: v[10], applyDate: this.entryDate
+    }
+    if (!validTrip(info)) {
+      this.tip = '请核实实际进京道路，补全行程、官方代码和两组坐标'
+      return
+    }
+    const first = this.first
+    const actionText = first ? '确认提交' : '确认保存'
+    const message = car.hphm + ' · 六环外 · ' + (first ? info.applyDate : '固定续办行程')
+      + '。目的地为' + info.district + info.address + '，经' + info.roadName + '进京，事由为' + info.reasonLabel
+      + '。使用当前账号驾驶人资料，无同行人。' + (first ? '将立即向交管服务申请。' : '行程将保存在本机，自动续办开启时将按此行程申请。')
+    this.getUIContext().showAlertDialog({
+      title: first ? '确认首次申请' : '确认续办资料', message: message,
+      primaryButton: { value: '取消', action: (): void => {} },
+      secondaryButton: { value: actionText, action: (): void => { this.finishTrip(car, info, first) } }
+    })
+  }
+
+  private async finishTrip(car: BjzVehicle, info: BjzOuterApplicationInfo, first: boolean): Promise<void> {
+    if (this.renewing) {
+      return
+    }
+    this.renewing = true
+    if (first) {
+      const res = await bjzRenewService.submitFirstApplication(car, info, true)
+      if (res.outcome !== BjzRenewOutcome.FAILED || bjzRenewService.pendingDate(car) || !bjzSessionService.hasSession()) {
+        this.cancelEditing()
+      }
+      this.showResult(res)
+    } else {
+      const saved = await bjzRenewService.saveTrip(car, info)
+      if (saved) {
+        this.cancelEditing()
+      }
+      this.tip = saved ? '已保存该车续办行程' : '行程保存失败，请稍后重试'
+      if (saved && this.autoRenew) {
+        this.showResult(await bjzRenewService.autoRenewIfDue(true))
+      }
+    }
+    if (!this.editing) {
+      await this.loadData()
+    }
+    this.renewing = false
+  }
+
+  private review(car: BjzVehicle): void {
+    const date = bjzRenewService.pendingDate(car)
+    this.getUIContext().showAlertDialog({
+      title: '核实后解除防重保护',
+      message: car.hphm + ' · ' + date + '。请先在官方渠道确认未受理或已驳回。解除后，下次检查可能重新申请。',
+      primaryButton: { value: '保留保护', action: (): void => {} },
+      secondaryButton: { value: '已核实无有效申请', action: (): void => {
+        bjzRenewService.clearAfterReview(car, date).then((ok: boolean): void => {
+          this.tip = ok ? '已解除防重保护' : '暂时无法解除，请稍后重试'
+          this.loadData()
+        })
+      } }
+    })
   }
 
   /** 某辆车的六环外证（优先取生效中/最近一张） */
@@ -147,14 +407,15 @@ struct PermitApplyPage {
     let latest: BjzPermitRecord | undefined = undefined
     for (let i = 0; i < this.permits.length; i++) {
       const p: BjzPermitRecord = this.permits[i]
-      if (p.vId !== vId || p.permitType !== BjzPermitType.OUTER) {
+      if (p.vId !== vId || p.permitType !== BjzPermitType.OUTER || isRejectedPermit(p)) {
         continue
       }
       if (latest === undefined) {
         latest = p
         continue
       }
-      if (isActivePermit(p) && !isActivePermit(latest)) {
+      if ((isActivePermit(p) && !isActivePermit(latest)) || (isActivePermit(p) === isActivePermit(latest)
+        && parseBjzTime(p.expireTime) > parseBjzTime(latest.expireTime))) {
         latest = p
       }
     }
@@ -164,6 +425,9 @@ struct PermitApplyPage {
   /** 证件状态一句话 */
   private permitSummary(record: BjzPermitRecord): string {
     const days: number = daysUntilExpire(record)
+    if (Number.isNaN(days)) {
+      return record.status || '日期待核实'
+    }
     const expireText: string = record.expireTime.length >= 10
       ? record.expireTime.substring(0, 10) : record.expireTime
     if (isActivePermit(record)) {
@@ -175,10 +439,10 @@ struct PermitApplyPage {
       }
       return `生效中（${expireText} 到期）`
     }
-    if (days < 0) {
+    if (days < 0 && isExpiredPermit(record)) {
       return `已过期（${expireText}）`
     }
-    return record.status !== '' ? record.status : '未办理'
+    return record.status !== '' ? record.status : '状态待核实'
   }
 
   private permitColor(record: BjzPermitRecord): Resource {
@@ -196,20 +460,27 @@ struct PermitApplyPage {
     Column() {
       PageTopBar({ title: '进京证' })
 
-      if (this.showWeb) {
-        this.LoginWebView()
-      } else {
-        this.Content()
-      }
+      this.Content()
     }
     .width('100%')
     .height('100%')
     .backgroundColor(COLOR_PAGE_BACKGROUND)
+    .bindSheet(this.showWeb, this.LoginSheet(), {
+      height: '62%', showClose: false, dragBar: false,
+      onWillDisappear: (): void => { this.cancelAuthorization() }
+    })
   }
 
-  /** 官方登录页（全屏占满剩余高度） */
+  /**
+   * 北京通登录：只保留账号、密码、图形验证码三个输入框和登录按钮。
+   *
+   * 【为什么不再内嵌官方页面】用户只想知道"填三个框就能登录"，
+   * 官方页面里的政策公告、帮助入口、验证码换图都要额外认知成本。
+   * 代价是密码会经过本应用进程——所以这里只做一次登录，
+   * 密码不落盘、不进日志、提交后立刻清空，应用保存的只有登录凭证。
+   */
   @Builder
-  LoginWebView() {
+  LoginSheet() {
     Column() {
       Row() {
         Text('登录北京通账号')
@@ -222,7 +493,7 @@ struct PermitApplyPage {
           .fontColor(COLOR_TEXT_SECONDARY)
           .padding({ left: 12, top: 8, bottom: 8 })
           .onClick((): void => {
-            this.showWeb = false
+            this.cancelAuthorization()
           })
       }
       .width('100%')
@@ -230,32 +501,103 @@ struct PermitApplyPage {
 
       Divider().color(COLOR_DIVIDER)
 
-      Web({ src: BJZ_LOGIN_URL, controller: this.controller })
-        .layoutWeight(1)
+      Column({ space: 12 }) {
+        TextInput({ text: this.loginMobile, placeholder: '手机号' })
+          .type(InputType.PhoneNumber)
+          .maxLength(11)
+          .height(46)
+          .fontSize(TEXT_BODY)
+          .onChange((value: string): void => {
+            this.loginMobile = value
+          })
+
+        TextInput({ text: this.loginPassword, placeholder: '密码' })
+          .type(InputType.Password)
+          .maxLength(20)
+          .height(46)
+          .fontSize(TEXT_BODY)
+          .onChange((value: string): void => {
+            this.loginPassword = value
+          })
+
+        Row({ space: 10 }) {
+          TextInput({ text: this.loginCaptcha, placeholder: '图形验证码' })
+            .maxLength(4)
+            .height(46)
+            .fontSize(TEXT_BODY)
+            .layoutWeight(1)
+            .onChange((value: string): void => {
+              this.loginCaptcha = value
+            })
+          if (this.captchaUri !== '') {
+            Image(this.captchaUri)
+              .width(108)
+              .height(46)
+              .objectFit(ImageFit.Fill)
+              .borderRadius(6)
+              .onClick((): void => {
+                this.refreshCaptcha()
+              })
+          } else {
+            Text(this.captchaLoading ? '加载中…' : '点击获取')
+              .width(108)
+              .height(46)
+              .fontSize(TEXT_CAPTION)
+              .fontColor(COLOR_TEXT_SECONDARY)
+              .textAlign(TextAlign.Center)
+              .borderRadius(6)
+              .backgroundColor(COLOR_BUTTON_BACKGROUND)
+              .onClick((): void => {
+                this.refreshCaptcha()
+              })
+          }
+        }
         .width('100%')
-        .javaScriptAccess(true)
-        .domStorageAccess(true)
-        .onPageBegin((event: OnPageBeginEvent): void => {
-          this.catchToken(event.url)
-        })
-        .onPageEnd((event: OnPageEndEvent): void => {
-          this.catchToken(event.url)
-        })
-        .onLoadIntercept((event: OnLoadInterceptEvent): boolean => {
-          this.catchToken(event.data.getRequestUrl())
-          return false
-        })
+
+        if (this.loginError !== '') {
+          Text(this.loginError)
+            .fontSize(TEXT_CAPTION_SMALL)
+            .fontColor(COLOR_STATUS_WARNING)
+            .width('100%')
+        }
+
+        Button(this.renewing ? '正在登录…' : '登录')
+          .enabled(!this.renewing)
+          .fontSize(TEXT_BODY)
+          .fontColor(Color.White)
+          .backgroundColor(COLOR_ACCENT)
+          .height(46)
+          .width('100%')
+          .borderRadius(SIZE_BUTTON_RADIUS)
+          .onClick((): void => {
+            this.doLogin()
+          })
+
+        Text('账号密码只用于本次登录，应用不保存；登录后仅保留凭证，用于查询车辆证件和自动续办。')
+          .fontSize(TEXT_CAPTION_SMALL)
+          .fontColor(COLOR_TEXT_MUTED)
+          .lineHeight(17)
+          .width('100%')
+      }
+      .width('100%')
+      .padding({ left: SPACE_PAGE_PADDING, right: SPACE_PAGE_PADDING, top: 18, bottom: 18 })
+      .alignItems(HorizontalAlign.Start)
     }
     .width('100%')
-    .layoutWeight(1)
+    .height('100%')
+    .alignItems(HorizontalAlign.Start)
   }
 
   @Builder
   Content() {
     Scroll() {
       Column() {
-        if (this.sessionState === BjzSessionState.NONE || this.sessionState === BjzSessionState.EXPIRED) {
+        if (!this.ready) {
+          Text(this.initFailed ? '本地数据读取失败，已暂停办理，请重启后重试' : '正在读取本地设置…')
+        } else if (!this.consent || this.sessionState !== BjzSessionState.ACTIVE) {
           this.AuthCard()
+        } else if (this.editing) {
+          this.TripForm()
         } else {
           this.PermitCards()
         }
@@ -285,32 +627,41 @@ struct PermitApplyPage {
   @Builder
   AuthCard() {
     Column() {
-      Text(this.sessionState === BjzSessionState.EXPIRED ? '授权已过期' : '授权一次，之后自动续办')
-        .fontSize(TEXT_BODY)
-        .fontWeight(FontWeight.Medium)
-        .fontColor(COLOR_TEXT_PRIMARY)
+      Image($r('app.media.layered_image')).width(60).height(60).borderRadius(16).margin({ top: 12 })
+      Text('京行 · 六环外进京证')
+        .fontSize(TEXT_CARD_TITLE).fontWeight(FontWeight.Bold).fontColor(COLOR_TEXT_PRIMARY)
+        .margin({ top: 14 })
+      Text(this.sessionState === BjzSessionState.EXPIRED ? '北京通授权已过期，请重新验证身份' : '连接北京通，查看已绑定的车辆和证件')
+        .fontSize(TEXT_CAPTION).fontColor(COLOR_TEXT_SECONDARY).margin({ top: 6, bottom: 22 })
+      Divider().color(COLOR_DIVIDER)
+      Text('首次申请与自动续办')
+        .fontSize(TEXT_BODY).fontWeight(FontWeight.Medium).fontColor(COLOR_TEXT_PRIMARY)
+        .margin({ top: 18 })
         .width('100%')
 
-      Text('六环外进京证不限办理次数，每次 7 天。授权后，证件到期当天由本应用提交下一张，不需要你每天记着。')
+      Text('首次申请需逐车确认真实行程。自动续办默认关闭，开启后仅使用你保存的固定行程。')
+        .fontSize(TEXT_CAPTION).fontColor(COLOR_TEXT_SECONDARY).lineHeight(20).width('100%').margin({ top: 6 })
+      Text('授权后，京行在本机保存凭证，向交管服务查询车辆和证件。办理时会使用驾驶人姓名、证号、档案编号及行程。')
         .fontSize(TEXT_CAPTION_SMALL)
         .fontColor(COLOR_TEXT_SECONDARY)
         .lineHeight(18)
         .width('100%')
-        .margin({ top: 6 })
+        .margin({ top: 14 })
 
-      Button('登录北京通账号')
-        .fontSize(TEXT_CAPTION)
+      Button(this.renewing ? '正在处理…' : '登录北京通账号')
+        .enabled(!this.renewing && !this.showWeb)
+        .fontSize(TEXT_BODY)
         .fontColor(Color.White)
         .backgroundColor(COLOR_ACCENT)
-        .height(40)
+        .height(46)
         .width('100%')
         .borderRadius(SIZE_BUTTON_RADIUS)
         .margin({ top: 14 })
         .onClick((): void => {
-          this.showWeb = true
+          this.authorize()
         })
 
-      Text('账号密码只输入在官方页面，应用不保存密码')
+      Text('账号密码只用于登录，应用不保存，仅保留登录凭证')
         .fontSize(TEXT_CAPTION_SMALL)
         .fontColor(COLOR_TEXT_MUTED)
         .width('100%')
@@ -335,7 +686,7 @@ struct PermitApplyPage {
           .textAlign(TextAlign.Start)
           .padding(SPACE_CARD_PADDING)
       } else if (this.vehicles.length === 0) {
-        Text('账号下还没有绑定车辆，请先在官方页面添加')
+        Text('暂无车辆信息，请刷新或在官方渠道绑定车辆')
           .fontSize(TEXT_CAPTION)
           .fontColor(COLOR_TEXT_SECONDARY)
           .width('100%')
@@ -354,7 +705,7 @@ struct PermitApplyPage {
             .fontSize(TEXT_BODY)
             .fontColor(COLOR_TEXT_PRIMARY)
             .width('100%')
-          Text('到期当天自动提交下一张，提前或过期都会补办')
+          Text('开启后立即检查。启动或回前台时，按已确认的固定行程和官方可选的最早衔接日期续办。应用关闭期间不会定时办理。')
             .fontSize(TEXT_CAPTION_SMALL)
             .fontColor(COLOR_TEXT_SECONDARY)
             .width('100%')
@@ -364,10 +715,10 @@ struct PermitApplyPage {
         .alignItems(HorizontalAlign.Start)
 
         Toggle({ type: ToggleType.Switch, isOn: this.autoRenew })
+          .enabled(!this.renewing && !this.loading)
           .selectedColor(COLOR_ACCENT)
           .onChange((isOn: boolean): void => {
-            this.autoRenew = isOn
-            bjzRenewService.setAutoRenew(isOn)
+            this.toggleRenew(isOn)
           })
       }
       .width(CARD_WIDTH)
@@ -377,35 +728,79 @@ struct PermitApplyPage {
       .margin({ top: 12 })
 
       // 立即检查
-      Button(this.renewing ? '正在检查…' : '立即检查并续办')
+      Button(this.renewing ? '正在检查…' : (this.autoRenew ? '立即检查并续办' : '刷新并核实申请'))
         .fontSize(TEXT_CAPTION)
         .fontColor(COLOR_TEXT_PRIMARY)
         .backgroundColor(COLOR_BUTTON_BACKGROUND)
         .height(40)
         .width(CARD_WIDTH)
         .borderRadius(SIZE_BUTTON_RADIUS)
-        .enabled(!this.renewing)
+        .enabled(!this.renewing && !this.loading)
         .margin({ top: 12 })
         .onClick((): void => {
           this.runRenew()
         })
 
       // 退出授权
-      Text('退出授权并清除本机凭证')
+      Text('退出授权并清除凭证和行程')
+        .enabled(!this.renewing)
         .fontSize(TEXT_CAPTION_SMALL)
         .fontColor(COLOR_TEXT_MUTED)
         .width('100%')
         .textAlign(TextAlign.Center)
         .padding({ top: 14, bottom: 6 })
         .onClick((): void => {
-          bjzSessionService.clear()
-          this.vehicles = []
-          this.permits = []
-          this.tip = ''
+          this.logout()
         })
     }
     .width('100%')
     .alignItems(HorizontalAlign.Center)
+  }
+
+  @Builder
+  TripForm() {
+    Column({ space: 10 }) {
+      Text((this.selected?.hphm ?? '') + (this.first ? ' · 首次申请六环外' : ' · 固定续办行程'))
+        .fontSize(TEXT_BODY).fontWeight(FontWeight.Medium).fontColor(COLOR_TEXT_PRIMARY)
+      if (this.first) {
+        Text('进京日期　' + this.entryDate + '（北京时间当天）')
+          .fontSize(TEXT_CAPTION).fontColor(COLOR_TEXT_PRIMARY).width('100%')
+        if (this.suggestion) {
+          Column({ space: 8 }) {
+            Row() {
+              Text('六环外目的地参考').fontSize(TEXT_CAPTION).fontWeight(FontWeight.Medium).fontColor(COLOR_TEXT_PRIMARY)
+              Blank()
+              Button('换一个').fontSize(TEXT_CAPTION_SMALL).fontColor(COLOR_ACCENT).backgroundColor(Color.Transparent)
+                .onClick((): void => { this.suggestion = suggestOuterTrip(this.suggestion?.address) })
+            }.width('100%')
+            Text((this.suggestion?.district ?? '') + ' · ' + (this.suggestion?.address ?? ''))
+              .fontSize(TEXT_BODY).fontColor(COLOR_TEXT_PRIMARY).width('100%')
+            Text('参考道路为' + (this.suggestion?.roadName ?? '') + '，来自公开自驾指南。请核对实际进京道路。')
+              .fontSize(TEXT_CAPTION_SMALL).fontColor(COLOR_TEXT_SECONDARY).width('100%')
+            Button('符合我的行程，填入表单').fontSize(TEXT_CAPTION).width('100%')
+              .fontColor(COLOR_ACCENT).backgroundColor(COLOR_CARD_BACKGROUND)
+              .onClick((): void => { this.chooseSuggestion() })
+          }.width('100%').padding(12).borderRadius(SIZE_BUTTON_RADIUS).backgroundColor(COLOR_BUTTON_BACKGROUND)
+        }
+      }
+      Text('仅适用于本人驾驶、无同行人的行程。请按实际行程填写，代码和坐标请核对官方资料，无法确认请在官方渠道办理。')
+        .fontSize(TEXT_CAPTION_SMALL).fontColor(COLOR_TEXT_SECONDARY)
+      ForEach(this.fields, (name: string, index: number) => {
+        Row() {
+          Text(name).width('40%').fontSize(TEXT_CAPTION_SMALL).fontColor(COLOR_TEXT_PRIMARY)
+          TextInput({ text: this.draft[index], placeholder: '请填写' })
+            .fontSize(TEXT_CAPTION).layoutWeight(1).maxLength(100)
+            .onChange((value: string): void => { this.editField(index, value) })
+        }
+      }, (name: string): string => name)
+      Button(this.renewing ? '正在处理…' : (this.first ? '核对首次申请' : '核对并保存续办行程'))
+        .width('100%').backgroundColor(COLOR_ACCENT).onClick((): void => { this.confirmTrip() })
+      Button('取消').width('100%').backgroundColor(COLOR_BUTTON_BACKGROUND).fontColor(COLOR_TEXT_PRIMARY)
+        .onClick((): void => { this.cancelEditing() })
+    }
+    .enabled(!this.renewing)
+    .width(CARD_WIDTH).padding(SPACE_CARD_PADDING).backgroundColor(COLOR_CARD_BACKGROUND)
+    .borderRadius(SIZE_CARD_RADIUS).margin({ top: 12 })
   }
 
   @Builder
@@ -456,6 +851,22 @@ struct PermitApplyPage {
       }
       .width('100%')
       .margin({ top: 6 })
+      if (bjzRenewService.pendingDate(vehicle) !== '') {
+        Text(bjzRenewService.pendingDate(vehicle) + ' 申请待核实，已暂停重提')
+          .fontColor(COLOR_STATUS_WARNING).fontSize(TEXT_CAPTION_SMALL).margin({ top: 12 })
+        Button('已在官方渠道核实结果').onClick((): void => { this.review(vehicle) })
+          .enabled(!this.renewing).fontSize(TEXT_CAPTION).margin({ top: 8 })
+      } else if (applicationBlock(this.permits, vehicle, true) === '') {
+        Button('首次申请六环外').onClick((): void => { this.editTrip(vehicle, true) })
+          .enabled(!this.renewing).fontSize(TEXT_CAPTION).margin({ top: 12 })
+      } else if (vehicle.listsComplete && this.outerPermitOf(vehicle.vId) !== undefined) {
+        Button(bjzRenewService.tripFor(vehicle) ? '修改续办行程' : '设置续办行程')
+          .onClick((): void => { this.editTrip(vehicle, false) })
+          .enabled(!this.renewing).fontSize(TEXT_CAPTION).margin({ top: 12 })
+      } else {
+        Text(applicationBlock(this.permits, vehicle, true)).fontColor(COLOR_STATUS_WARNING)
+          .fontSize(TEXT_CAPTION_SMALL).margin({ top: 12 })
+      }
     }
     .width(CARD_WIDTH)
     .alignItems(HorizontalAlign.Start)
@@ -479,19 +890,20 @@ struct PermitApplyPage {
   @Builder
   FootNote() {
     Column() {
-      Text('六环外证不限办理次数，每次 7 天；六环内证每年 12 次、提交即占用，'
-        + '本应用只自动办理六环外，六环内请自行在官方渠道办理。')
+      Text('车辆和证件数据来自北京市公安交通管理部门的进京证服务。京行为第三方应用，办理结果以官方记录为准。')
         .fontSize(TEXT_CAPTION_SMALL)
         .fontColor(COLOR_TEXT_MUTED)
         .lineHeight(17)
         .width('100%')
 
-      Text('本机仅保存登录凭证用于自动续办，不上传账号密码；可随时在页面底部退出授权。')
-        .fontSize(TEXT_CAPTION_SMALL)
-        .fontColor(COLOR_TEXT_MUTED)
-        .lineHeight(17)
-        .width('100%')
-        .margin({ top: 6 })
+      if (this.consent && this.sessionState === BjzSessionState.ACTIVE) {
+        Text('退出授权会清除本机凭证与固定行程。防重记录保留到核实完成，避免重新登录后重复申请。')
+          .fontSize(TEXT_CAPTION_SMALL)
+          .fontColor(COLOR_TEXT_MUTED)
+          .lineHeight(17)
+          .width('100%')
+          .margin({ top: 6 })
+      }
     }
     .width('100%')
     .padding({ left: SPACE_PAGE_PADDING, right: SPACE_PAGE_PADDING, top: 16 })

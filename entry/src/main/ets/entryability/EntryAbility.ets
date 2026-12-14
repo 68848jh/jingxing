@@ -4,6 +4,7 @@ import { makeLogger } from '../utils/AppLog'
 import { diagFlush, initDiag } from '../utils/DiagnosticLog'
 import { startCrashWatch } from '../utils/CrashGuard'
 import { remoteConfigService } from '../services/RemoteConfigService'
+import { bjzRenewService } from '../services/BjzRenewService'
 
 const log = makeLogger('EntryAbility')
 
@@ -63,6 +64,13 @@ export default class EntryAbility extends UIAbility {
         .catch((err: Object): void => {
           log.w('foreground remote config refresh failed: ' + String(err))
         })
+      if (AppStorage.get<boolean>('bjzServicesReady') === true) {
+        bjzRenewService.autoRenewIfDue().then((result): void => {
+          log.i('bjz foreground check outcome=' + String(result.outcome))
+        }).catch((err: Object): void => {
+          log.w('bjz foreground check failed: ' + String(err))
+        })
+      }
     }
   }
 

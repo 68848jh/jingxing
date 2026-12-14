@@ -23,6 +23,8 @@ const log = makeLogger('BjzHttp')
 
 /** 一次请求的结果（永不抛异常） */
 export interface BjzHttpResult {
+  /** 仅在调用网络层之前主动中止时标记为 false。 */
+  sent?: boolean
   /** 网络层是否成功（HTTP 2xx） */
   ok: boolean
   /** HTTP 状态码，网络异常时为 0 */
@@ -37,6 +39,22 @@ export interface BjzHttpResult {
 
 function emptyResult(error: string): BjzHttpResult {
   return { ok: false, status: 0, body: '', unauthorized: false, error: error }
+}
+
+interface BusinessStatus {
+  code?: number
+}
+
+function isUnauthorized(status: number, body: string): boolean {
+  if (status === 401) {
+    return true
+  }
+  try {
+    const parsed = JSON.parse(body) as BusinessStatus
+    return !!parsed && parsed.code === 401
+  } catch (err) {
+    return false
+  }
 }
 
 /**
@@ -77,12 +95,12 @@ export async function bjzPostJson(url: string, jsonBody: string, token: string,
       ok: status >= 200 && status < 300,
       status: status,
       body: body,
-      unauthorized: status === 401 || body.indexOf('"code":401') >= 0,
+      unauthorized: isUnauthorized(status, body),
       error: ''
     }
   } catch (err) {
     const e: BusinessError = err as BusinessError
-    log.w('post failed: ' + String(e.code) + ' ' + String(e.message))
+    log.w('post failed: ' + String(e.code))
     return emptyResult('网络请求失败（' + String(e.code) + '）')
   } finally {
     request.destroy()
@@ -116,12 +134,12 @@ export async function bjzGetJson(url: string, token: string): Promise<BjzHttpRes
       ok: status >= 200 && status < 300,
       status: status,
       body: body,
-      unauthorized: status === 401 || body.indexOf('"code":401') >= 0,
+      unauthorized: isUnauthorized(status, body),
       error: ''
     }
   } catch (err) {
     const e: BusinessError = err as BusinessError
-    log.w('get failed: ' + String(e.code) + ' ' + String(e.message))
+    log.w('get failed: ' + String(e.code))
     return emptyResult('网络请求失败（' + String(e.code) + '）')
   } finally {
     request.destroy()

@@ -35,7 +35,7 @@ export const KEY_PRIVACY_READY: string = 'privacyReady'
 
 /** 存储文件名与键名。键名带版本号：条款实质性变更时换 v2，老用户会被重新询问。 */
 const PREF_NAME: string = 'privacy_consent'
-const PREF_KEY: string = 'agreed_v1'
+const PREF_KEY: string = 'agreed_v2'
 
 class PrivacyConsentServiceImpl {
   private ready: boolean = false

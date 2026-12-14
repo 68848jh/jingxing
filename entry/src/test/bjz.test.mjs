@@ -1,0 +1,367 @@
+// node --test entry/src/test/bjz.test.mjs (Node 24+). Only load the business modules, never the network adapter.
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { stripTypeScriptTypes } from 'node:module'
+import { runInNewContext } from 'node:vm'
+
+function harness() {
+  const storage = new Map()
+  const store = {
+    getSync: (key, fallback) => storage.get(key) ?? fallback,
+    putSync: (key, value) => storage.set(key, value),
+    deleteSync: key => storage.delete(key),
+    put: async (key, value) => { storage.set(key, value) },
+    flush: async () => {}
+  }
+  const mock = { privacy: true, session: true, store, storage, requests: [], sent: [], cars: [],
+    now: Date.parse('2026-12-14T15:59:59Z'), dates: [], qualification: { code: 200, data: true },
+    receipt: { code: 200, data: { applyId: 'receipt' } } }
+  const deps = {
+    makeLogger: () => ({ i() {}, w() {} }),
+    bjzSessionService: { hasSession: () => mock.session, ensureJjzToken: async () => {
+      await mock.beforeRequest?.()
+      return { ok: mock.session, token: '', needLogin: !mock.session }
+    } },
+    bjzPostJson: (url, raw) => mock.post(url, raw),
+    privacyConsentService: { isAgreed: () => mock.privacy },
+    preferences: { getPreferences: async () => store },
+    AppStorage: { setOrCreate() {}, get() {} }, setTimeout: callback => callback(),
+    Date: class extends Date { static now() { return mock.now } }
+  }
+  // Transform only imports and exports. Fail on any attempt to use the real HTTP layer.
+  for (const path of ['config/BjzConfig', 'models/BjzModels', 'models/BjzTripSuggestions', 'services/BjzPermitService', 'services/BjzRenewService',
+    'services/BjzSessionService']) {
+    const source = readFileSync(new URL('../main/ets/' + path + '.ets', import.meta.url), 'utf8')
+    const js = stripTypeScriptTypes(source, { mode: 'transform' })
+    const names = [...source.matchAll(/^export (?:class|enum|function|const) (\w+)/gm)].map(m => m[1])
+    const body = js.replace(/^import [^;]+;/gm, '').replace(/^export /gm, '')
+    Object.assign(deps, runInNewContext(body + '\n;({' + names.join(',') + '})', { ...deps }))
+  }
+  const { BjzRenewService, todayStart, formatBjzDate, dayStartOffset } = deps
+  const date = n => formatBjzDate(dayStartOffset(todayStart(), n))
+  mock.dates = [date(2), date(-1), 'bad', date(1), date(0)]
+  mock.post = async (url, raw) => {
+    const path = url.slice(deps.BJZ_JJZ_BASE.length)
+    mock.requests.push(path)
+    let body
+    if (path === deps.BJZ_PATH_STATE_LIST) body = { code: 200, data: { bzclxx: mock.cars } }
+    else if (path === deps.BJZ_PATH_JSRXX) body = { code: 200, data: { jsrxm: 'Test', jszh: 'L', dabh: 'F' } }
+    else if (path === deps.BJZ_PATH_CHECK_NUM) body = mock.qualification
+    else if (path === deps.BJZ_PATH_CHECK_HANDLE) {
+      assert.equal(JSON.parse(raw).jjzzl, '02')
+      body = { code: 200, data: { jjrqs: mock.dates } }
+    } else if (path === deps.BJZ_PATH_INSERT_APPLY) {
+      const payload = JSON.parse(raw)
+      mock.sent.push(payload)
+      assert.equal(payload.jjzzl, '02')
+      assert.ok(JSON.parse(storage.get('pendingApply')).some(p => p.plate === payload.hphm))
+      if (!mock.receipt) return { ok: false, status: 0, body: '', error: 'timeout' }
+      body = mock.receipt
+    } else throw Error('Unexpected call')
+    return { ok: true, body: JSON.stringify(body) }
+  }
+  const car = id => ({ vId: String(id), hpzl: '02', hphm: 'mock-' + id, bzxx: [], ecbzxx: [], listsComplete: true })
+  const permit = (n, status) => ({ jjzzl: '02', yxqs: date(n - 6), yxqz: date(n), blztmc: status })
+  const trip = { address: '模拟地址', district: '测试区', districtCode: 'test', longitude: 116, latitude: 40,
+    mapLongitude: 116.006, mapLatitude: 40.006, roadName: '测试路', roadCode: 'R', reasonCode: 'T',
+    reasonLabel: '测试', applyDate: date(0) }
+  const init = async () => {
+    const service = new BjzRenewService()
+    await service.init({})
+    return service
+  }
+  const ready = async () => {
+    const service = await init()
+    assert.ok(await service.resetAuthorization(true))
+    return service
+  }
+  return { ...deps, mock, car, date, permit, trip, init, ready }
+}
+
+// Exercise the page's state transitions without a WebView or the ArkUI rendering DSL.
+function pageHarness() {
+  const h = harness()
+  const source = readFileSync(new URL('../main/ets/pages/PermitApplyPage.ets', import.meta.url), 'utf8')
+  const fields = source.slice(source.indexOf('struct PermitApplyPage'), source.indexOf('  build() {'))
+    .replace('struct PermitApplyPage', 'class PermitApplyPage').replace(/@(State|StorageProp|Watch)(\([^)]*\))? /g, '')
+  const js = stripTypeScriptTypes(fields + '}', { mode: 'transform' })
+  const page = runInNewContext(js + '\nnew PermitApplyPage()', {
+    ...h, webview: { WebviewController: class {} }, extractSsoToken: () => 'unused'
+  })
+  return { ...h, page, source }
+}
+
+test('cancel or leave the authorization window without granting consent or accepting late callbacks', () => {
+  const { page, mock, source } = pageHarness()
+  page.ready = true
+  for (const close of ['cancelAuthorization', 'aboutToDisappear']) {
+    page.authorize()
+    assert.equal(page.showWeb, true)
+    assert.equal(page.consent, false)
+    page[close]()
+    page.catchToken('late callback')
+    assert.equal(page.showWeb, false)
+    assert.equal(page.renewing, false)
+    assert.equal(page.consent, false)
+    assert.equal(mock.storage.size, 0)
+  }
+  assert.doesNotMatch(source.slice(source.indexOf('  AuthCard() {'), source.indexOf('  PermitCards() {')), /logout|退出授权/)
+})
+
+test('first application suggests a destination without populating the draft until selected', () => {
+  const { page, car, date, suggestOuterTrip, suggestedRoad } = pageHarness()
+  page.editTrip(car(1), true)
+  assert.equal(page.entryDate, date(0))
+  assert.ok(page.draft.every(x => x === ''))
+  const candidate = page.suggestion
+  assert.notEqual(suggestOuterTrip(candidate.address).address, candidate.address)
+  assert.equal(suggestedRoad(candidate.district, candidate.address), candidate.roadName)
+  page.chooseSuggestion()
+  assert.equal(page.draft[2], candidate.address)
+  assert.equal(page.draft[9], candidate.roadName)
+  assert.equal(page.draft[10], '')
+  for (const i of [3, 4, 5, 6, 10]) page.editField(i, 'old')
+  page.editField(2, 'another destination')
+  for (const i of [3, 4, 5, 6, 9, 10]) assert.equal(page.draft[i], '')
+  page.editTrip(car(1), false)
+  assert.equal(page.suggestion, undefined)
+  assert.equal(page.entryDate, '')
+})
+
+test('first application never switches to another available day without confirmation', async () => {
+  const { ready, car, date, mock, trip } = harness()
+  const s = await ready(), c = car(1)
+  mock.cars = [c]
+  mock.dates = [date(1), date(2)]
+  await s.submitFirstApplication(c, { ...trip, applyDate: date(1) }, true)
+  assert.equal(mock.requests.length, 0)
+  await s.submitFirstApplication(c, trip, true)
+  assert.equal(mock.sent.length, 0)
+  mock.now += 1000
+  await s.submitFirstApplication(c, trip, true)
+  assert.equal(mock.sent.length, 0)
+  await s.submitFirstApplication(c, { ...trip, applyDate: date(0) }, true)
+  assert.deepEqual(mock.sent.map(p => p.jjrq), [date(0)])
+})
+
+test('strict calendar and Beijing midnight', () => {
+  const h = harness()
+  for (const bad of ['', '2026-02-29', '2026-04-31', '2026-00-10', '2026-12-01x', '2026-12-01 24:00:00', null]) {
+    assert.equal(h.parseBjzTime(bad), -1)
+  }
+  assert.equal(h.parseBjzTime('2024/02/29 23:59:59'), Date.parse('2024-02-28T16:00:00Z'))
+  assert.equal(h.permitTypeOf(''), h.BjzPermitType.UNKNOWN)
+  assert.equal(h.permitTypeCode(h.BjzPermitType.UNKNOWN), '')
+})
+
+test('no automatic first applications and no submission without both consents', async () => {
+  const { init, mock, car, trip } = harness()
+  const s = await init(), c = car(1)
+  mock.cars = [c]
+  await s.submitFirstApplication(c, trip, true)
+  await s.resetAuthorization(true)
+  mock.privacy = false
+  await s.submitFirstApplication(c, trip, true)
+  assert.equal(mock.requests.length, 0)
+  mock.privacy = true
+  await s.setAutoRenew(true)
+  await s.autoRenewIfDue()
+  await s.submitFirstApplication(c, trip, false)
+  await s.submitFirstApplication(c, { ...trip, address: '' }, true)
+  assert.equal(mock.sent.length, 0)
+})
+
+test('confirmed first application survives concurrent requests and stale state after restart', async () => {
+  const { init, ready, mock, car, trip, BjzRenewOutcome } = harness()
+  const s = await ready(), c = car(1)
+  mock.cars = [c]
+  assert.equal(s.isAutoRenewEnabled(), false)
+  const send = () => s.submitFirstApplication(c, trip, true)
+  const [r] = await Promise.all([send(), send(), s.autoRenewIfDue(true)])
+  assert.equal(r.outcome, BjzRenewOutcome.SUCCESS)
+  assert.equal(mock.sent[0].jjrq, trip.applyDate)
+  assert.equal(mock.sent[0].jjlk, trip.roadCode)
+  assert.equal(mock.sent[0].xxdz, trip.address)
+  await (await init()).submitFirstApplication(c, trip, true)
+  assert.equal(mock.sent.length, 1)
+})
+
+test('incomplete state, conflict, unknown, active inner, unavailable dates and failed qualification block first applications', async () => {
+  const { ready, mock, car, trip, permit, date } = harness()
+  const s = await ready(), c = car(1)
+  for (const row of [{ bzxx: null }, { ecbzxx: undefined }, { ecbzxx: [{}] }, { hphm: 'changed' },
+    { bzxx: [permit(-1, '已失效')] }, { bzxx: [{ ...permit(0, '生效中'), jjzzl: '01' }] }]) {
+    mock.cars = [{ ...c, ...row }]
+    await s.submitFirstApplication(c, trip, true)
+  }
+  mock.cars = [c]
+  await s.submitFirstApplication(c, { ...trip, applyDate: date(3) }, true)
+  mock.qualification = { code: 200, data: false }
+  await s.submitFirstApplication(c, trip, true)
+  mock.qualification = { code: 403 }
+  await s.submitFirstApplication(c, trip, true)
+  assert.equal(mock.sent.length, 0)
+})
+
+test('multi-car renewal chooses earliest allowed day, skips active and malformed records', async () => {
+  const { ready, mock, car, trip, permit, date } = harness()
+  const s = await ready()
+  const rows = [[permit(0, '生效中')], [permit(-1, '已过期')], [permit(1, '生效中')],
+    [permit(-1, '已过期'), permit(3, '待生效')], [permit(-1, '审核中')], [{ ...permit(-1, '已失效'), yxqz: '' }],
+    [permit(-2, '已过期'), { ...permit(-1, '已过期'), bnbzyy: '不可办' }], [{ ...permit(-1, '已失效'), jjzzl: '03' }]]
+  mock.cars = rows.map((ecbzxx, i) => ({ ...car(i), ecbzxx }))
+  for (const c of mock.cars) assert.ok(await s.saveTrip(c, trip))
+  await s.setAutoRenew(true)
+  await s.autoRenewIfDue()
+  assert.deepEqual(mock.sent.map(p => p.jjrq), [date(1), date(0)])
+  await s.autoRenewIfDue(true)
+  assert.equal(mock.sent.length, 2)
+})
+
+test('timeout blocks same vehicle until exact official match even after logout', async () => {
+  const { ready, mock, car, trip, permit, date, BjzRenewOutcome } = harness()
+  const s = await ready(), c = car(1)
+  mock.cars = [c]
+  mock.receipt = null
+  const res = await s.submitFirstApplication(c, trip, true)
+  assert.equal(res.outcome, BjzRenewOutcome.PENDING_VERIFY)
+  await s.resetAuthorization(false)
+  await s.resetAuthorization(true)
+  c.ecbzxx = [permit(5, '生效中')]
+  await s.autoRenewIfDue(true)
+  assert.equal(s.pendingDate(c), date(0))
+  c.ecbzxx = [permit(6, '生效中')]
+  await s.autoRenewIfDue(true)
+  assert.equal(s.pendingDate(c), '')
+  assert.equal(mock.sent.length, 1)
+})
+
+test('failed local journal write aborts submission', async () => {
+  const { ready, mock, car, trip } = harness()
+  const s = await ready(), c = car(1)
+  mock.cars = [c]
+  mock.store.flush = async () => { throw Error('disk full') }
+  await s.submitFirstApplication(c, trip, true)
+  assert.equal(mock.sent.length, 0)
+})
+
+test('logout clears persisted credentials and reports failed flush', async () => {
+  const { BjzSessionService, mock } = harness()
+  const session = new BjzSessionService()
+  for (const key of ['ssoToken', 'jjzToken', 'ssoSavedAt', 'jjzSavedAt']) mock.storage.set(key, 'fake')
+  await session.init({})
+  assert.equal(session.hasSession(), true)
+  assert.equal(await session.clear(), true)
+  assert.equal(session.hasSession(), false)
+  assert.equal(mock.storage.size, 0)
+  mock.store.flush = async () => { throw Error('disk full') }
+  assert.equal(await session.clear(), false)
+})
+
+test('unrecognized submit receipts keep protection after restart', async () => {
+  for (const receipt of [{ code: 200 }, { code: 0 }, { code: 409 }, { code: 503 }, {}]) {
+    const { ready, init, mock, car, trip, BjzRenewOutcome } = harness()
+    const s = await ready(), c = car(1)
+    mock.cars = [c]
+    mock.receipt = receipt
+    const res = await s.submitFirstApplication(c, trip, true)
+    assert.equal(res.outcome, BjzRenewOutcome.PENDING_VERIFY)
+    await (await init()).submitFirstApplication(c, trip, true)
+    assert.equal(mock.sent.length, 1)
+  }
+})
+
+test('unrecognized driver qualification returns stop before date selection', async () => {
+  const { ready, mock, car, trip, BJZ_PATH_CHECK_HANDLE } = harness()
+  const s = await ready(), c = car(1)
+  mock.cars = [c]
+  for (const data of [undefined, null, 'false', 0, { eligible: false }]) {
+    mock.qualification = { code: 200, data }
+    await s.submitFirstApplication(c, trip, true)
+  }
+  assert.ok(!mock.requests.includes(BJZ_PATH_CHECK_HANDLE))
+  assert.equal(mock.sent.length, 0)
+})
+
+test('only explicit rejection allows a fresh confirmed application', async () => {
+  const { ready, mock, car, trip, permit } = harness()
+  const s = await ready(), c = car(1)
+  mock.cars = [c]
+  for (const row of [{ blztmc: '审核中' }, { blztmc: '已驳回', jjzzlmc: '进京证(六环内)' }]) {
+    c.ecbzxx = [{ jjzzl: '02', ...row }]
+    await s.submitFirstApplication(c, trip, true)
+  }
+  assert.equal(mock.sent.length, 0)
+  c.ecbzxx = [{ jjzzl: '02', blztmc: '已驳回' }]
+  await s.submitFirstApplication(c, trip, true)
+  assert.equal(mock.sent.length, 1)
+  c.ecbzxx.push(permit(6, '审核通过(生效中)'))
+  c.bzxx = null
+  await s.autoRenewIfDue(true)
+  assert.equal(s.pendingDate(c), trip.applyDate)
+  c.bzxx = []
+  await s.autoRenewIfDue(true)
+  assert.equal(s.pendingDate(c), '')
+})
+
+test('renewal rejects malformed start dates and uncertain status', async () => {
+  const { ready, mock, car, trip, permit } = harness()
+  const s = await ready(), c = car(1)
+  mock.cars = [c]
+  await s.saveTrip(c, trip)
+  await s.setAutoRenew(true)
+  for (const row of [{ yxqs: '' }, { blztmc: '即将过期' }, { jjzzlmc: '六环内' }]) {
+    c.ecbzxx = [{ ...permit(-1, '已失效'), ...row }]
+    await s.autoRenewIfDue(true)
+  }
+  assert.equal(mock.sent.length, 0)
+})
+
+test('manual review follows a re-bound plate, never a reused id with a different plate', async () => {
+  const { ready, mock, car, trip, init } = harness()
+  const s = await ready(), c = car(1)
+  mock.cars = [c]
+  await s.submitFirstApplication(c, trip, true)
+  assert.equal(await s.clearAfterReview({ ...c, hphm: 'other' }, trip.applyDate), false)
+  const rebound = { ...c, vId: 'changed' }
+  assert.equal(s.pendingDate(rebound), trip.applyDate)
+  assert.equal(await s.clearAfterReview(rebound, trip.applyDate), true)
+  assert.equal((await init()).pendingDate(c), '')
+})
+
+test('foreground checks coalesce within a minute and resume at Beijing midnight', async () => {
+  const { ready, mock, car, permit, trip, date } = harness()
+  const s = await ready(), c = car(1)
+  c.ecbzxx = [permit(1, '生效中')]
+  mock.cars = [c]
+  await s.saveTrip(c, trip)
+  await s.setAutoRenew(true)
+  await s.autoRenewIfDue()
+  await s.autoRenewIfDue()
+  assert.equal(mock.requests.length, 1)
+  mock.now += 1000
+  await s.autoRenewIfDue()
+  assert.deepEqual(mock.sent.map(p => p.jjrq), [date(1)])
+})
+
+test('cancellation or date rollover just before transmission prevents sending', async () => {
+  for (const action of ['midnight', 'revoke', 'disable']) {
+    const { ready, mock, car, trip, permit } = harness()
+    const s = await ready(), c = car(1)
+    c.ecbzxx = [permit(-1, '已失效')]
+    mock.cars = [c]
+    await s.saveTrip(c, trip)
+    await s.setAutoRenew(true)
+    mock.beforeRequest = async () => {
+      if (!s.pendingDate(c)) return
+      if (action === 'midnight') mock.now += 1000
+      if (action === 'revoke') await s.resetAuthorization(false)
+      if (action === 'disable') await s.setAutoRenew(false)
+    }
+    await s.autoRenewIfDue()
+    assert.equal(mock.sent.length, 0)
+    assert.equal(s.pendingDate(c), '')
+    assert.equal(mock.requests.length, 4)
+  }
+})
