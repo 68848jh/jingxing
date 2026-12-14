@@ -191,8 +191,10 @@ struct Index {
           AppStorage.setOrCreate('cameraDataVersion', result.version)
         }
         // 有新增才写内容；纯订正/删除不打扰用户。
+        // 首次安装后的第一次同步不算"更新"——用户没见过旧数据，
+        // 与内置基线的差异只是包内基线落后于服务端，不该弹"已更新"。
         // 展示交给地图页的启动提示卡，这里不再弹 toast——3 秒就消失，看不全。
-        if (result.addedCount > 0) {
+        if (result.addedCount > 0 && !result.firstSync) {
           const notice: CameraUpdateNotice = {
             added: result.addedCount,
             removed: result.removedCount,

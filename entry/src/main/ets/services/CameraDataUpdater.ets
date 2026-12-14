@@ -82,6 +82,11 @@ export class CameraUpdateResult {
   removedCount: number = 0
   /** 新增点位的路名，供界面列完整名单（上限 ADDED_NAMES_MAX 条） */
   addedNames: string[] = []
+  /**
+   * 首次安装后的第一次同步。
+   * 用户从未见过"旧数据"，此时与内置基线的差异不是"更新"，不弹"已更新"提示。
+   */
+  firstSync: boolean = false
 
   static skipped(reason: string): CameraUpdateResult {
     const r: CameraUpdateResult = new CameraUpdateResult()
@@ -194,6 +199,9 @@ export class CameraDataUpdater {
     result.checked = true
     result.version = localVersion
     result.count = store.getSync(KEY_COUNT, 0) as number
+    // 从未记录过版本 = 首次安装后的第一次同步：差异只是"基线 vs 服务端"，
+    // 不是用户感知的"更新"，调用方据此不弹"点位数据已更新"
+    result.firstSync = localVersion === 0
 
     if (meta.version <= localVersion) {
       result.reason = '已是最新版本'
@@ -244,6 +252,26 @@ export class CameraDataUpdater {
     }
 
     // 5) 落盘（临时文件 + rename，写坏也不会毁掉旧数据）
+    // 首次同步且与内置基线字节一致：包内就是这份数据，不必重复写盘、不必重画，
+    // 只登记版本号，下次启动直接走"已是最新版本"分支。
+    if (result.firstSync && digest !== null) {
+      const baseSha: string | null = await CameraDataUpdater.baselineSha256(ctx)
+      if (baseSha !== null && baseSha === digest) {
+        try {
+          await store.put(KEY_VERSION, meta.version)
+          await store.put(KEY_COUNT, count)
+          await store.put(KEY_SHA256, meta.sha256)
+          await store.flush()
+        } catch (err) {
+          log.w('persist baseline version failed: ' + String(err))
+        }
+        result.version = meta.version
+        result.count = count
+        result.reason = '与内置基线一致，仅登记版本'
+        log.evt('data_baseline_match', 'version=' + meta.version + ' count=' + count)
+        return result
+      }
+    }
     if (!this.writeAtomic(ctx, data)) {
       result.reason = '写入失败'
       return result
@@ -588,6 +616,19 @@ export class CameraDataUpdater {
   }
 
   /** 整块算 SHA256。1.6MB 一次 update 即可，不必分块 */
+  /** 包内基线（rawfile）的 sha256；读不到返回 null */
+  private static async baselineSha256(ctx: common.Context): Promise<string | null> {
+    try {
+      const raw: Uint8Array = ctx.resourceManager.getRawFileContentSync(DATA_NAME)
+      const copy: ArrayBuffer = new ArrayBuffer(raw.byteLength)
+      new Uint8Array(copy).set(raw)
+      return await CameraDataUpdater.sha256(copy)
+    } catch (err) {
+      log.w('baseline sha256 failed: ' + String(err))
+      return null
+    }
+  }
+
   private static async sha256(data: ArrayBuffer): Promise<string | null> {
     try {
       const md: cryptoFramework.Md = cryptoFramework.createMd('SHA256')
