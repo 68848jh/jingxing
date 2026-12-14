@@ -521,7 +521,7 @@ struct PermitApplyPage {
         this.Content()
       }
       // 预留 HDS MINI 标题栏高度：独立使用 Hds 容器时内容不会自动避让标题栏
-      .padding({ top: 72 })
+      .padding({ top: 88 })
       .width('100%')
       .height('100%')
       .backgroundColor(COLOR_PAGE_BACKGROUND)
