@@ -31,7 +31,7 @@ import {
 import { DIAG_SUMMARY_LINES } from '../config/DiagnosticConfig'
 import { diagSnapshot } from '../utils/DiagnosticLog'
 import { makeLogger } from '../utils/AppLog'
-import { PageTopBar } from '../components/PageTopBar'
+import { HdsNavDestination, HdsNavDestinationTitleMode } from '@kit.UIDesignKit'
 import {
   COLOR_ACCENT,
   COLOR_ACCENT_FILL,
@@ -505,239 +505,255 @@ struct FeedbackPage {
   }
 
   build() {
-    Column() {
-      PageTopBar({ title: '反馈与交流' })
+    HdsNavDestination() {
+      Column() {
 
-      Scroll() {
-        Column() {
-          this.TabBar()
+        Scroll() {
+          Column() {
+            this.TabBar()
 
-          if (this.tab === 'community') {
-            this.CommunityPanel()
-          } else {
-            // ==================== 反馈类型 ====================
-            this.FieldLabel('反馈类型')
+            if (this.tab === 'community') {
+              this.CommunityPanel()
+            } else {
+              // ==================== 反馈类型 ====================
+              this.FieldLabel('反馈类型')
 
-            Flex({ wrap: FlexWrap.Wrap }) {
-              ForEach(this.feedbackCfg().types, (item: FeedbackType) => {
-                Text(item.label)
-                  .fontSize(TEXT_CAPTION_SMALL + 1)
-                  .fontColor(this.selectedType === item.key ? COLOR_TEXT_ON_COLOR : COLOR_TEXT_PRIMARY)
-                  .fontWeight(this.selectedType === item.key ? FontWeight.Medium : FontWeight.Normal)
-                  .padding({ left: 14, right: 14 })
-                  // 可点分类项：热区按 40vp 下限，不再用上下 7 的 padding 凑
-                  .height(SIZE_ICON_TOUCH)
-                  .textAlign(TextAlign.Center)
-                  .backgroundColor(this.selectedType === item.key ? COLOR_ACCENT : COLOR_CARD_BACKGROUND)
-                  .borderRadius(SIZE_BUTTON_RADIUS)
-                  .margin({ right: 8, bottom: 8 })
-                  .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
-                  .onClick(() => {
-                    this.selectedType = item.key
-                  })
-              }, (item: FeedbackType) => item.key + '-' + item.label)
-            }
-            .width('100%')
-            .margin({ bottom: 8 })
-
-            // ==================== 关联点位 ====================
-            if (this.point !== null) {
-              Column() {
-                Row() {
-                  Text('关联点位')
-                    .fontSize(TEXT_CAPTION_SMALL)
-                    .fontColor(COLOR_TEXT_MUTED)
-
-                  Blank()
-
-                  Text('移除')
-                    .fontSize(TEXT_CAPTION_SMALL)
-                    .fontColor(COLOR_ACCENT)
+              Flex({ wrap: FlexWrap.Wrap }) {
+                ForEach(this.feedbackCfg().types, (item: FeedbackType) => {
+                  Text(item.label)
+                    .fontSize(TEXT_CAPTION_SMALL + 1)
+                    .fontColor(this.selectedType === item.key ? COLOR_TEXT_ON_COLOR : COLOR_TEXT_PRIMARY)
+                    .fontWeight(this.selectedType === item.key ? FontWeight.Medium : FontWeight.Normal)
+                    .padding({ left: 14, right: 14 })
+                    // 可点分类项：热区按 40vp 下限，不再用上下 7 的 padding 凑
+                    .height(SIZE_ICON_TOUCH)
+                    .textAlign(TextAlign.Center)
+                    .backgroundColor(this.selectedType === item.key ? COLOR_ACCENT : COLOR_CARD_BACKGROUND)
+                    .borderRadius(SIZE_BUTTON_RADIUS)
+                    .margin({ right: 8, bottom: 8 })
                     .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
                     .onClick(() => {
-                      this.point = null
+                      this.selectedType = item.key
                     })
-                }
-                .width('100%')
-                .margin({ bottom: 6 })
-
-                Text(this.point.name)
-                  .fontSize(TEXT_CAPTION_SMALL + 1)
-                  .fontColor(COLOR_TEXT_PRIMARY)
-                  .width('100%')
-                  .maxLines(2)
-                  .textOverflow({ overflow: TextOverflow.Ellipsis })
-
-                Text('ID ' + this.point.pointId + ' · '
-                  + this.point.lng.toFixed(6) + ', ' + this.point.lat.toFixed(6))
-                  .fontSize(TEXT_CAPTION_SMALL - 1)
-                  .fontColor(COLOR_TEXT_MUTED)
-                  .width('100%')
-                  .margin({ top: 4 })
+                }, (item: FeedbackType) => item.key + '-' + item.label)
               }
-              .alignItems(HorizontalAlign.Start)
               .width('100%')
+              .margin({ bottom: 8 })
+
+              // ==================== 关联点位 ====================
+              if (this.point !== null) {
+                Column() {
+                  Row() {
+                    Text('关联点位')
+                      .fontSize(TEXT_CAPTION_SMALL)
+                      .fontColor(COLOR_TEXT_MUTED)
+
+                    Blank()
+
+                    Text('移除')
+                      .fontSize(TEXT_CAPTION_SMALL)
+                      .fontColor(COLOR_ACCENT)
+                      .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+                      .onClick(() => {
+                        this.point = null
+                      })
+                  }
+                  .width('100%')
+                  .margin({ bottom: 6 })
+
+                  Text(this.point.name)
+                    .fontSize(TEXT_CAPTION_SMALL + 1)
+                    .fontColor(COLOR_TEXT_PRIMARY)
+                    .width('100%')
+                    .maxLines(2)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis })
+
+                  Text('ID ' + this.point.pointId + ' · '
+                    + this.point.lng.toFixed(6) + ', ' + this.point.lat.toFixed(6))
+                    .fontSize(TEXT_CAPTION_SMALL - 1)
+                    .fontColor(COLOR_TEXT_MUTED)
+                    .width('100%')
+                    .margin({ top: 4 })
+                }
+                .alignItems(HorizontalAlign.Start)
+                .width('100%')
+                .padding(SPACE_PAGE_PADDING)
+                .backgroundColor(COLOR_CARD_BACKGROUND)
+                .borderRadius(SIZE_CARD_RADIUS)
+                .margin({ bottom: 16 })
+              }
+
+              // ==================== 问题描述 ====================
+              this.FieldLabel('问题描述')
+
+              TextArea({
+                placeholder: this.point !== null
+                  ? '例如：这个路口东向西方向没有摄像头，点位标在对面'
+                  : '请描述你遇到的问题或建议'
+              })
+                .fontSize(TEXT_CAPTION_SMALL + 1)
+                .fontColor(COLOR_TEXT_PRIMARY)
+                .placeholderColor(COLOR_TEXT_MUTED)
+                .height(130)
+                .width('100%')
+                .padding(12)
+                .backgroundColor(COLOR_CARD_BACKGROUND)
+                .borderRadius(SIZE_CARD_RADIUS)
+                .maxLength(this.feedbackCfg().descMax)
+                .onChange((value: string) => {
+                  this.desc = value
+                })
+
+              Text(String(this.desc.length) + ' / ' + String(this.feedbackCfg().descMax))
+                .fontSize(TEXT_CAPTION_SMALL - 1)
+                .fontColor(COLOR_TEXT_MUTED)
+                .width('100%')
+                .textAlign(TextAlign.End)
+                .margin({ top: 4, bottom: 16 })
+
+              // ==================== 联系方式 ====================
+              this.FieldLabel('联系方式（选填）')
+
+              TextInput({ placeholder: '邮箱或微信' })
+                .fontSize(TEXT_CAPTION_SMALL + 1)
+                .fontColor(COLOR_TEXT_PRIMARY)
+                .placeholderColor(COLOR_TEXT_MUTED)
+                .height(44)
+                .width('100%')
+                .padding({ left: 12, right: 12 })
+                .backgroundColor(COLOR_CARD_BACKGROUND)
+                .borderRadius(SIZE_CARD_RADIUS)
+                .onChange((value: string) => {
+                  this.contact = value
+                })
+
+              Text('便于核实后回复你')
+                .fontSize(TEXT_CAPTION_SMALL - 1)
+                .fontColor(COLOR_TEXT_MUTED)
+                .width('100%')
+                .margin({ top: 4, bottom: 16 })
+
+              // ==================== 附带信息 ====================
+              Row() {
+                Column() {
+                  Text('附带版本与运行信息')
+                    .fontSize(TEXT_CAPTION_SMALL + 1)
+                    .fontColor(COLOR_TEXT_PRIMARY)
+                    .width('100%')
+
+                  Text(this.attachEnv
+                    ? '版本、设备型号与最近运行记录，不含地址与完整坐标'
+                    : '只发送你填写的内容')
+                    .fontSize(TEXT_CAPTION_SMALL - 1)
+                    .fontColor(COLOR_TEXT_MUTED)
+                    .width('100%')
+                    .margin({ top: 4 })
+                }
+                .alignItems(HorizontalAlign.Start)
+                .layoutWeight(1)
+
+                // 开关本体是系统默认尺寸（36×20），热区按 40vp 给：
+                // 外面包一层 40 高的容器接点击，开关自己不参与命中测试。
+                Row() {
+                  Toggle({ type: ToggleType.Switch, isOn: this.attachEnv })
+                    .selectedColor(COLOR_ACCENT)
+                    .hitTestBehavior(HitTestMode.None)
+                }
+                .width(SIZE_ICON_TOUCH)
+                .height(SIZE_ICON_TOUCH)
+                .justifyContent(FlexAlign.Center)
+                .alignItems(VerticalAlign.Center)
+                .onClick(() => {
+                  this.attachEnv = !this.attachEnv
+                })
+              }
+              .width('100%')
+              .alignItems(VerticalAlign.Center)
               .padding(SPACE_PAGE_PADDING)
               .backgroundColor(COLOR_CARD_BACKGROUND)
               .borderRadius(SIZE_CARD_RADIUS)
-              .margin({ bottom: 16 })
+              .margin({ bottom: 8 })
+
+              Text('收件邮箱 ' + this.feedbackCfg().email)
+                .fontSize(TEXT_CAPTION_SMALL - 1)
+                .fontColor(COLOR_TEXT_MUTED)
+                .width('100%')
+                .margin({ bottom: 20 })
             }
-
-            // ==================== 问题描述 ====================
-            this.FieldLabel('问题描述')
-
-            TextArea({
-              placeholder: this.point !== null
-                ? '例如：这个路口东向西方向没有摄像头，点位标在对面'
-                : '请描述你遇到的问题或建议'
-            })
-              .fontSize(TEXT_CAPTION_SMALL + 1)
-              .fontColor(COLOR_TEXT_PRIMARY)
-              .placeholderColor(COLOR_TEXT_MUTED)
-              .height(130)
-              .width('100%')
-              .padding(12)
-              .backgroundColor(COLOR_CARD_BACKGROUND)
-              .borderRadius(SIZE_CARD_RADIUS)
-              .maxLength(this.feedbackCfg().descMax)
-              .onChange((value: string) => {
-                this.desc = value
-              })
-
-            Text(String(this.desc.length) + ' / ' + String(this.feedbackCfg().descMax))
-              .fontSize(TEXT_CAPTION_SMALL - 1)
-              .fontColor(COLOR_TEXT_MUTED)
-              .width('100%')
-              .textAlign(TextAlign.End)
-              .margin({ top: 4, bottom: 16 })
-
-            // ==================== 联系方式 ====================
-            this.FieldLabel('联系方式（选填）')
-
-            TextInput({ placeholder: '邮箱或微信' })
-              .fontSize(TEXT_CAPTION_SMALL + 1)
-              .fontColor(COLOR_TEXT_PRIMARY)
-              .placeholderColor(COLOR_TEXT_MUTED)
-              .height(44)
-              .width('100%')
-              .padding({ left: 12, right: 12 })
-              .backgroundColor(COLOR_CARD_BACKGROUND)
-              .borderRadius(SIZE_CARD_RADIUS)
-              .onChange((value: string) => {
-                this.contact = value
-              })
-
-            Text('便于核实后回复你')
-              .fontSize(TEXT_CAPTION_SMALL - 1)
-              .fontColor(COLOR_TEXT_MUTED)
-              .width('100%')
-              .margin({ top: 4, bottom: 16 })
-
-            // ==================== 附带信息 ====================
-            Row() {
-              Column() {
-                Text('附带版本与运行信息')
-                  .fontSize(TEXT_CAPTION_SMALL + 1)
-                  .fontColor(COLOR_TEXT_PRIMARY)
-                  .width('100%')
-
-                Text(this.attachEnv
-                  ? '版本、设备型号与最近运行记录，不含地址与完整坐标'
-                  : '只发送你填写的内容')
-                  .fontSize(TEXT_CAPTION_SMALL - 1)
-                  .fontColor(COLOR_TEXT_MUTED)
-                  .width('100%')
-                  .margin({ top: 4 })
-              }
-              .alignItems(HorizontalAlign.Start)
-              .layoutWeight(1)
-
-              // 开关本体是系统默认尺寸（36×20），热区按 40vp 给：
-              // 外面包一层 40 高的容器接点击，开关自己不参与命中测试。
-              Row() {
-                Toggle({ type: ToggleType.Switch, isOn: this.attachEnv })
-                  .selectedColor(COLOR_ACCENT)
-                  .hitTestBehavior(HitTestMode.None)
-              }
-              .width(SIZE_ICON_TOUCH)
-              .height(SIZE_ICON_TOUCH)
-              .justifyContent(FlexAlign.Center)
-              .alignItems(VerticalAlign.Center)
-              .onClick(() => {
-                this.attachEnv = !this.attachEnv
-              })
-            }
-            .width('100%')
-            .alignItems(VerticalAlign.Center)
-            .padding(SPACE_PAGE_PADDING)
-            .backgroundColor(COLOR_CARD_BACKGROUND)
-            .borderRadius(SIZE_CARD_RADIUS)
-            .margin({ bottom: 8 })
-
-            Text('收件邮箱 ' + this.feedbackCfg().email)
-              .fontSize(TEXT_CAPTION_SMALL - 1)
-              .fontColor(COLOR_TEXT_MUTED)
-              .width('100%')
-              .margin({ bottom: 20 })
-          }
-        }
-        .width('100%')
-        .padding({ left: SPACE_PAGE_PADDING, right: SPACE_PAGE_PADDING, top: 8 })
-      }
-      .layoutWeight(1)
-      .scrollBar(BarState.Off)
-      .align(Alignment.Top)
-      .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true })
-
-      // ==================== 底部操作（仅反馈段） ====================
-      // 固定在底部：描述写长了也要能一眼看到主按钮，不用滚到最底下找
-      if (this.tab === 'feedback') {
-        Column() {
-          Divider()
-            .strokeWidth(1)
-            .color(COLOR_DIVIDER)
-
-          Row({ space: 10 }) {
-            Text('复制内容')
-              .fontSize(TEXT_BUTTON)
-              .fontColor(COLOR_BORDER_TEXT)
-              .fontWeight(FontWeight.Medium)
-              // 主/次按钮统一 40vp 高：既是热区下限，两个按钮也才等高
-              .height(SIZE_ICON_TOUCH)
-              .backgroundColor(COLOR_CARD_BACKGROUND)
-              .borderRadius(SIZE_BUTTON_RADIUS)
-              .layoutWeight(1)
-              .textAlign(TextAlign.Center)
-              .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
-              .onClick(() => {
-                this.copyOnly()
-              })
-
-            Text('发送反馈')
-              .fontSize(TEXT_BUTTON)
-              .fontColor(this.selectedType.length > 0 && this.desc.trim().length > 0
-                ? COLOR_TEXT_ON_COLOR : COLOR_TEXT_MUTED)
-              .fontWeight(FontWeight.Medium)
-              .height(SIZE_ICON_TOUCH)
-              .backgroundColor(this.selectedType.length > 0 && this.desc.trim().length > 0
-                ? COLOR_ACCENT : COLOR_ACCENT_FILL)
-              .borderRadius(SIZE_BUTTON_RADIUS)
-              .layoutWeight(1)
-              .textAlign(TextAlign.Center)
-              .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
-              .onClick(() => {
-                this.sendFeedback()
-              })
           }
           .width('100%')
-          .padding({ left: SPACE_PAGE_PADDING, right: SPACE_PAGE_PADDING, top: 10, bottom: 10 })
+          .padding({ left: SPACE_PAGE_PADDING, right: SPACE_PAGE_PADDING, top: 8 })
         }
-        .width('100%')
-        .backgroundColor(COLOR_PAGE_BACKGROUND)
+        .layoutWeight(1)
+        .scrollBar(BarState.Off)
+        .align(Alignment.Top)
+        .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true })
+
+        // ==================== 底部操作（仅反馈段） ====================
+        // 固定在底部：描述写长了也要能一眼看到主按钮，不用滚到最底下找
+        if (this.tab === 'feedback') {
+          Column() {
+            Divider()
+              .strokeWidth(1)
+              .color(COLOR_DIVIDER)
+
+            Row({ space: 10 }) {
+              Text('复制内容')
+                .fontSize(TEXT_BUTTON)
+                .fontColor(COLOR_BORDER_TEXT)
+                .fontWeight(FontWeight.Medium)
+                // 主/次按钮统一 40vp 高：既是热区下限，两个按钮也才等高
+                .height(SIZE_ICON_TOUCH)
+                .backgroundColor(COLOR_CARD_BACKGROUND)
+                .borderRadius(SIZE_BUTTON_RADIUS)
+                .layoutWeight(1)
+                .textAlign(TextAlign.Center)
+                .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+                .onClick(() => {
+                  this.copyOnly()
+                })
+
+              Text('发送反馈')
+                .fontSize(TEXT_BUTTON)
+                .fontColor(this.selectedType.length > 0 && this.desc.trim().length > 0
+                  ? COLOR_TEXT_ON_COLOR : COLOR_TEXT_MUTED)
+                .fontWeight(FontWeight.Medium)
+                .height(SIZE_ICON_TOUCH)
+                .backgroundColor(this.selectedType.length > 0 && this.desc.trim().length > 0
+                  ? COLOR_ACCENT : COLOR_ACCENT_FILL)
+                .borderRadius(SIZE_BUTTON_RADIUS)
+                .layoutWeight(1)
+                .textAlign(TextAlign.Center)
+                .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+                .onClick(() => {
+                  this.sendFeedback()
+                })
+            }
+            .width('100%')
+            .padding({ left: SPACE_PAGE_PADDING, right: SPACE_PAGE_PADDING, top: 10, bottom: 10 })
+          }
+          .width('100%')
+          .backgroundColor(COLOR_PAGE_BACKGROUND)
+        }
       }
+      // 预留 HDS MINI 标题栏高度：独立使用 Hds 容器时内容不会自动避让标题栏
+      .padding({ top: 72 })
+      .width('100%')
+      .height('100%')
+      .backgroundColor(COLOR_PAGE_BACKGROUND)
     }
-    .width('100%')
-    .height('100%')
-    .backgroundColor(COLOR_PAGE_BACKGROUND)
+    .titleBar({
+      content: {
+        title: { mainTitle: '反馈与交流' },
+        backIcon: {
+          label: '返回',
+          action: (): void => {
+            this.getUIContext().getRouter().back()
+          }
+        }
+      },
+      avoidLayoutSafeArea: true
+    })
+    .titleMode(HdsNavDestinationTitleMode.MINI)
   }
 }

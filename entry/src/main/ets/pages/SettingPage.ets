@@ -11,7 +11,7 @@
 import { bundleManager } from '@kit.AbilityKit'
 import { BusinessError, pasteboard } from '@kit.BasicServicesKit'
 import { SettingBlock, SettingSection } from '../config/LegalBlocks'
-import { PageTopBar } from '../components/PageTopBar'
+import { HdsNavDestination, HdsNavDestinationTitleMode } from '@kit.UIDesignKit'
 import { makeLogger } from '../utils/AppLog'
 import {
   COLOR_ACCENT,
@@ -190,118 +190,134 @@ struct SettingPage {
   }
 
   build() {
-    Column() {
-      PageTopBar({ title: this.params.title })
+    HdsNavDestination() {
+      Column() {
 
-      Scroll() {
-        Column() {
-          // ==================== 应用信息卡（仅关于我们） ====================
-          // 版本号是最常被问的信息，单独一张卡比埋在正文里更好找（备案号只在设置页页脚展示）。
-          if (this.params.key === 'about' && this.versionText.length > 0) {
-            Column() {
-              this.InfoRow('版本', this.versionText)
+        Scroll() {
+          Column() {
+            // ==================== 应用信息卡（仅关于我们） ====================
+            // 版本号是最常被问的信息，单独一张卡比埋在正文里更好找（备案号只在设置页页脚展示）。
+            if (this.params.key === 'about' && this.versionText.length > 0) {
+              Column() {
+                this.InfoRow('版本', this.versionText)
 
-              if (this.copyHint.length > 0) {
-                Text(this.copyHint)
-                  .fontSize(TEXT_CAPTION_SMALL)
-                  .fontColor(COLOR_TEXT_MUTED)
-                  .width('100%')
-                  .margin({ top: 8 })
+                if (this.copyHint.length > 0) {
+                  Text(this.copyHint)
+                    .fontSize(TEXT_CAPTION_SMALL)
+                    .fontColor(COLOR_TEXT_MUTED)
+                    .width('100%')
+                    .margin({ top: 8 })
+                }
               }
+              .alignItems(HorizontalAlign.Start)
+              .width('100%')
+              .padding(SPACE_PAGE_PADDING)
+              .backgroundColor(COLOR_CARD_BACKGROUND)
+              .borderRadius(SIZE_CARD_RADIUS)
+              .margin({ bottom: 14 })
+              // 长按时长取 500ms：《应用 UX 体验标准》2.1.3.2 规定长按接触时长应为 500ms
+              //（400~650 可调）。之前写 600，虽在区间内，但自检按 500ms 标准去按，
+              // 短了就不触发，"应用使用的典型手势时长合理"因此报警告。
+              .gesture(LongPressGesture({ duration: 500 }).onAction(() => {
+                this.copyVersion()
+              }))
             }
-            .alignItems(HorizontalAlign.Start)
-            .width('100%')
-            .padding(SPACE_PAGE_PADDING)
-            .backgroundColor(COLOR_CARD_BACKGROUND)
-            .borderRadius(SIZE_CARD_RADIUS)
-            .margin({ bottom: 14 })
-            // 长按时长取 500ms：《应用 UX 体验标准》2.1.3.2 规定长按接触时长应为 500ms
-            //（400~650 可调）。之前写 600，虽在区间内，但自检按 500ms 标准去按，
-            // 短了就不触发，"应用使用的典型手势时长合理"因此报警告。
-            .gesture(LongPressGesture({ duration: 500 }).onAction(() => {
-              this.copyVersion()
-            }))
-          }
 
-          // ==================== 正文区块 ====================
-          ForEach(this.params.sections, (section: SettingSection) => {
-            Column() {
-              this.SectionHeading(section.heading)
+            // ==================== 正文区块 ====================
+            ForEach(this.params.sections, (section: SettingSection) => {
+              Column() {
+                this.SectionHeading(section.heading)
 
-              // 一条有序的块列表：p 普通段落 / b 加粗条款 / i 列表项。
-              // 顺序即原文顺序，不再拆成两个数组各自 ForEach（协议里加粗与普通段落是交错的）。
-              ForEach(section.blocks, (block: SettingBlock, index: number) => {
-                if (block.kind === 'i') {
-                  Row() {
-                    Text('·')
-                      .fontSize(TEXT_CAPTION_SMALL + 1)
-                      .fontColor(COLOR_TEXT_MUTED)
-                      .margin({ right: 6 })
+                // 一条有序的块列表：p 普通段落 / b 加粗条款 / i 列表项。
+                // 顺序即原文顺序，不再拆成两个数组各自 ForEach（协议里加粗与普通段落是交错的）。
+                ForEach(section.blocks, (block: SettingBlock, index: number) => {
+                  if (block.kind === 'i') {
+                    Row() {
+                      Text('·')
+                        .fontSize(TEXT_CAPTION_SMALL + 1)
+                        .fontColor(COLOR_TEXT_MUTED)
+                        .margin({ right: 6 })
 
+                      Text(block.text)
+                        .fontSize(TEXT_CAPTION_SMALL + 1)
+                        .fontColor(COLOR_TEXT_SECONDARY)
+                        .lineHeight(21)
+                        .layoutWeight(1)
+                    }
+                    .width('100%')
+                    .alignItems(VerticalAlign.Top)
+                    .margin({ bottom: 6 })
+                  } else {
                     Text(block.text)
                       .fontSize(TEXT_CAPTION_SMALL + 1)
-                      .fontColor(COLOR_TEXT_SECONDARY)
-                      .lineHeight(21)
-                      .layoutWeight(1)
+                      .fontColor(block.kind === 'b' ? COLOR_TEXT_PRIMARY : COLOR_TEXT_SECONDARY)
+                      .fontWeight(block.kind === 'b' ? FontWeight.Bold : FontWeight.Normal)
+                      .lineHeight(22)
+                      .width('100%')
+                      .margin({ bottom: 8 })
                   }
-                  .width('100%')
-                  .alignItems(VerticalAlign.Top)
-                  .margin({ bottom: 6 })
-                } else {
-                  Text(block.text)
-                    .fontSize(TEXT_CAPTION_SMALL + 1)
-                    .fontColor(block.kind === 'b' ? COLOR_TEXT_PRIMARY : COLOR_TEXT_SECONDARY)
-                    .fontWeight(block.kind === 'b' ? FontWeight.Bold : FontWeight.Normal)
-                    .lineHeight(22)
-                    .width('100%')
-                    .margin({ bottom: 8 })
-                }
-              }, (block: SettingBlock, index: number) => section.heading + '-' + String(index))
-            }
-            .alignItems(HorizontalAlign.Start)
-            .width('100%')
-            .padding(SPACE_PAGE_PADDING)
-            .backgroundColor(COLOR_CARD_BACKGROUND)
-            .borderRadius(SIZE_CARD_RADIUS)
-            .margin({ bottom: 14 })
-          }, (section: SettingSection) => section.heading)
-
-          if (this.params.footer.length > 0) {
-            Text(this.params.footer)
-              .fontSize(TEXT_CAPTION_SMALL)
-              .fontColor(COLOR_TEXT_MUTED)
-              .lineHeight(19)
+                }, (block: SettingBlock, index: number) => section.heading + '-' + String(index))
+              }
+              .alignItems(HorizontalAlign.Start)
               .width('100%')
-              .textAlign(TextAlign.Center)
-              .padding({ left: 8, right: 8 })
-              .margin({ top: 2, bottom: 12 })
-          }
+              .padding(SPACE_PAGE_PADDING)
+              .backgroundColor(COLOR_CARD_BACKGROUND)
+              .borderRadius(SIZE_CARD_RADIUS)
+              .margin({ bottom: 14 })
+            }, (section: SettingSection) => section.heading)
 
-          // ==================== 诊断日志入口（仅关于我们） ====================
-          // 普通用户不需要它，但排障时又必须找得到，所以从设置一级入口降级到这里：
-          // 一个不起眼的文字链接，不占版面，也不会让人误点。
-          if (this.params.key === 'about') {
-            Text('诊断日志')
-              .fontSize(TEXT_CAPTION_SMALL - 1)
-              .fontColor(COLOR_TEXT_MUTED)
-              .padding({ top: 8, bottom: 8, left: 12, right: 12 })
-              .margin({ bottom: 24 })
-              .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
-              .onClick(() => {
-                this.openDiagnostic()
-              })
+            if (this.params.footer.length > 0) {
+              Text(this.params.footer)
+                .fontSize(TEXT_CAPTION_SMALL)
+                .fontColor(COLOR_TEXT_MUTED)
+                .lineHeight(19)
+                .width('100%')
+                .textAlign(TextAlign.Center)
+                .padding({ left: 8, right: 8 })
+                .margin({ top: 2, bottom: 12 })
+            }
+
+            // ==================== 诊断日志入口（仅关于我们） ====================
+            // 普通用户不需要它，但排障时又必须找得到，所以从设置一级入口降级到这里：
+            // 一个不起眼的文字链接，不占版面，也不会让人误点。
+            if (this.params.key === 'about') {
+              Text('诊断日志')
+                .fontSize(TEXT_CAPTION_SMALL - 1)
+                .fontColor(COLOR_TEXT_MUTED)
+                .padding({ top: 8, bottom: 8, left: 12, right: 12 })
+                .margin({ bottom: 24 })
+                .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+                .onClick(() => {
+                  this.openDiagnostic()
+                })
+            }
+          }
+          .width('100%')
+          .padding({ left: SPACE_PAGE_PADDING, right: SPACE_PAGE_PADDING, top: 8 })
+        }
+        .layoutWeight(1)
+        .scrollBar(BarState.Off)
+        .align(Alignment.Top)
+        .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true })
+      }
+      // 预留 HDS MINI 标题栏高度：独立使用 Hds 容器时内容不会自动避让标题栏
+      .padding({ top: 72 })
+      .width('100%')
+      .height('100%')
+      .backgroundColor(COLOR_PAGE_BACKGROUND)
+    }
+    .titleBar({
+      content: {
+        title: { mainTitle: this.params.title },
+        backIcon: {
+          label: '返回',
+          action: (): void => {
+            this.getUIContext().getRouter().back()
           }
         }
-        .width('100%')
-        .padding({ left: SPACE_PAGE_PADDING, right: SPACE_PAGE_PADDING, top: 8 })
-      }
-      .layoutWeight(1)
-      .scrollBar(BarState.Off)
-      .align(Alignment.Top)
-      .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true })
-    }
-    .width('100%')
-    .height('100%')
-    .backgroundColor(COLOR_PAGE_BACKGROUND)
+      },
+      avoidLayoutSafeArea: true
+    })
+    .titleMode(HdsNavDestinationTitleMode.MINI)
   }
 }

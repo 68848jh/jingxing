@@ -25,7 +25,7 @@ import {
   diagStats
 } from '../utils/DiagnosticLog'
 import { makeLogger } from '../utils/AppLog'
-import { PageTopBar } from '../components/PageTopBar'
+import { HdsNavDestination, HdsNavDestinationTitleMode } from '@kit.UIDesignKit'
 import {
   COLOR_ACCENT,
   COLOR_BORDER_TEXT,
@@ -222,176 +222,191 @@ struct DiagnosticPage {
   }
 
   build() {
-    Column() {
-      // 标题栏
-      PageTopBar({ title: '诊断日志' })
+    HdsNavDestination() {
+      Column() {
 
-      Scroll() {
-        Column() {
-          Text('遇到闪退或路线异常时，把日志导出发给作者。')
-            .fontSize(TEXT_CAPTION)
-            .fontColor(COLOR_TEXT_SECONDARY)
-            .lineHeight(21)
-            .width('100%')
-            .margin({ bottom: 16 })
-
-          // ==================== 统计 ====================
+        Scroll() {
           Column() {
-            Row() {
-              Text('本次运行日志')
-                .fontSize(TEXT_CAPTION_SMALL + 1)
-                .fontColor(COLOR_TEXT_SECONDARY)
-              Blank()
-              Text(String(this.stats.total) + ' 条 · 错误 ' + String(this.stats.errors))
-                .fontSize(TEXT_CAPTION_SMALL + 1)
-                .fontColor(COLOR_TEXT_PRIMARY)
-            }
-            .width('100%')
+            Text('遇到闪退或路线异常时，把日志导出发给作者。')
+              .fontSize(TEXT_CAPTION)
+              .fontColor(COLOR_TEXT_SECONDARY)
+              .lineHeight(21)
+              .width('100%')
+              .margin({ bottom: 16 })
 
-            Row() {
-              Text('已落盘')
-                .fontSize(TEXT_CAPTION_SMALL + 1)
-                .fontColor(COLOR_TEXT_SECONDARY)
-                .margin({ top: 8 })
-              Blank()
-              Text(this.stats.fileBytes > 0 ? kb(this.stats.fileBytes) : '未写入')
-                .fontSize(TEXT_CAPTION_SMALL + 1)
-                .fontColor(COLOR_TEXT_PRIMARY)
-                .margin({ top: 8 })
-            }
-            .width('100%')
-
-            Divider()
-              .color(COLOR_DIVIDER)
-              .margin({ top: 12, bottom: 4 })
-
-            Row() {
-              Column() {
-                Text('详细日志')
+            // ==================== 统计 ====================
+            Column() {
+              Row() {
+                Text('本次运行日志')
+                  .fontSize(TEXT_CAPTION_SMALL + 1)
+                  .fontColor(COLOR_TEXT_SECONDARY)
+                Blank()
+                Text(String(this.stats.total) + ' 条 · 错误 ' + String(this.stats.errors))
                   .fontSize(TEXT_CAPTION_SMALL + 1)
                   .fontColor(COLOR_TEXT_PRIMARY)
-                  .width('100%')
-                Text('打开后记录全部调试信息，仅对本次运行有效')
-                  .fontSize(TEXT_CAPTION_SMALL - 1)
-                  .fontColor(COLOR_TEXT_MUTED)
-                  .width('100%')
-                  .margin({ top: 4 })
               }
-              .alignItems(HorizontalAlign.Start)
-              .layoutWeight(1)
+              .width('100%')
 
-              Toggle({ type: ToggleType.Switch, isOn: this.stats.verbose })
-                .selectedColor(COLOR_ACCENT)
-                .onChange((isOn: boolean) => {
-                  diagSetVerbose(isOn)
-                  this.refresh()
+              Row() {
+                Text('已落盘')
+                  .fontSize(TEXT_CAPTION_SMALL + 1)
+                  .fontColor(COLOR_TEXT_SECONDARY)
+                  .margin({ top: 8 })
+                Blank()
+                Text(this.stats.fileBytes > 0 ? kb(this.stats.fileBytes) : '未写入')
+                  .fontSize(TEXT_CAPTION_SMALL + 1)
+                  .fontColor(COLOR_TEXT_PRIMARY)
+                  .margin({ top: 8 })
+              }
+              .width('100%')
+
+              Divider()
+                .color(COLOR_DIVIDER)
+                .margin({ top: 12, bottom: 4 })
+
+              Row() {
+                Column() {
+                  Text('详细日志')
+                    .fontSize(TEXT_CAPTION_SMALL + 1)
+                    .fontColor(COLOR_TEXT_PRIMARY)
+                    .width('100%')
+                  Text('打开后记录全部调试信息，仅对本次运行有效')
+                    .fontSize(TEXT_CAPTION_SMALL - 1)
+                    .fontColor(COLOR_TEXT_MUTED)
+                    .width('100%')
+                    .margin({ top: 4 })
+                }
+                .alignItems(HorizontalAlign.Start)
+                .layoutWeight(1)
+
+                Toggle({ type: ToggleType.Switch, isOn: this.stats.verbose })
+                  .selectedColor(COLOR_ACCENT)
+                  .onChange((isOn: boolean) => {
+                    diagSetVerbose(isOn)
+                    this.refresh()
+                  })
+              }
+              .width('100%')
+              .alignItems(VerticalAlign.Center)
+              .margin({ top: 8 })
+            }
+            .alignItems(HorizontalAlign.Start)
+            .width('100%')
+            .padding(SPACE_PAGE_PADDING)
+            .backgroundColor(COLOR_CARD_BACKGROUND)
+            .borderRadius(SIZE_CARD_RADIUS)
+            .margin({ bottom: 14 })
+
+            // ==================== 预览 ====================
+            Column() {
+              Text('最近日志')
+                .fontSize(TEXT_BODY)
+                .fontWeight(FontWeight.Bold)
+                .fontColor(COLOR_TEXT_PRIMARY)
+                .width('100%')
+                .margin({ bottom: 8 })
+
+              Text(this.preview)
+                .fontSize(TEXT_CAPTION_SMALL - 1)
+                .fontColor(COLOR_TEXT_SECONDARY)
+                .lineHeight(17)
+                .width('100%')
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+            }
+            .alignItems(HorizontalAlign.Start)
+            .width('100%')
+            .padding(SPACE_PAGE_PADDING)
+            .backgroundColor(COLOR_CARD_BACKGROUND)
+            .borderRadius(SIZE_CARD_RADIUS)
+            .margin({ bottom: 14 })
+
+            // ==================== 操作 ====================
+            Row({ space: 10 }) {
+              Text('复制摘要')
+                .fontSize(TEXT_BUTTON)
+                .fontColor(COLOR_CARD_BACKGROUND)
+                .fontWeight(FontWeight.Medium)
+                .textAlign(TextAlign.Center)
+                .height(44)
+                .layoutWeight(1)
+                .backgroundColor(COLOR_ACCENT)
+                .borderRadius(SIZE_BUTTON_RADIUS)
+                .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+                .onClick(() => {
+                  this.copySummary()
+                })
+
+              Text('导出并分享')
+                .fontSize(TEXT_BUTTON)
+                .fontColor(COLOR_TEXT_PRIMARY)
+                .textAlign(TextAlign.Center)
+                .height(44)
+                .layoutWeight(1)
+                .backgroundColor(COLOR_CARD_BACKGROUND)
+                .borderRadius(SIZE_BUTTON_RADIUS)
+                .borderWidth(1)
+                .borderColor(COLOR_BORDER_TEXT)
+                .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+                .onClick(() => {
+                  this.exportAndShare()
                 })
             }
             .width('100%')
-            .alignItems(VerticalAlign.Center)
-            .margin({ top: 8 })
-          }
-          .alignItems(HorizontalAlign.Start)
-          .width('100%')
-          .padding(SPACE_PAGE_PADDING)
-          .backgroundColor(COLOR_CARD_BACKGROUND)
-          .borderRadius(SIZE_CARD_RADIUS)
-          .margin({ bottom: 14 })
+            .margin({ bottom: 10 })
 
-          // ==================== 预览 ====================
-          Column() {
-            Text('最近日志')
-              .fontSize(TEXT_BODY)
-              .fontWeight(FontWeight.Bold)
-              .fontColor(COLOR_TEXT_PRIMARY)
+            Text('清空日志')
+              .fontSize(TEXT_CAPTION_SMALL + 1)
+              .fontColor(COLOR_TEXT_MUTED)
               .width('100%')
-              .margin({ bottom: 8 })
+              .textAlign(TextAlign.Center)
+              .padding({ top: 10, bottom: 10 })
+              .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+              .onClick(() => {
+                this.confirmClearAll()
+              })
 
-            Text(this.preview)
+            if (this.hint.length > 0) {
+              Text(this.hint)
+                .fontSize(TEXT_CAPTION_SMALL)
+                .fontColor(COLOR_ACCENT)
+                .width('100%')
+                .textAlign(TextAlign.Center)
+                .margin({ top: 2, bottom: 8 })
+            }
+
+            Text('日志只存本机、不上传；不含地址原文，坐标仅保留约 10 公里精度。')
               .fontSize(TEXT_CAPTION_SMALL - 1)
-              .fontColor(COLOR_TEXT_SECONDARY)
-              .lineHeight(17)
+              .fontColor(COLOR_TEXT_MUTED)
+              .lineHeight(18)
               .width('100%')
-              .textOverflow({ overflow: TextOverflow.Ellipsis })
-          }
-          .alignItems(HorizontalAlign.Start)
-          .width('100%')
-          .padding(SPACE_PAGE_PADDING)
-          .backgroundColor(COLOR_CARD_BACKGROUND)
-          .borderRadius(SIZE_CARD_RADIUS)
-          .margin({ bottom: 14 })
-
-          // ==================== 操作 ====================
-          Row({ space: 10 }) {
-            Text('复制摘要')
-              .fontSize(TEXT_BUTTON)
-              .fontColor(COLOR_CARD_BACKGROUND)
-              .fontWeight(FontWeight.Medium)
-              .textAlign(TextAlign.Center)
-              .height(44)
-              .layoutWeight(1)
-              .backgroundColor(COLOR_ACCENT)
-              .borderRadius(SIZE_BUTTON_RADIUS)
-              .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
-              .onClick(() => {
-                this.copySummary()
-              })
-
-            Text('导出并分享')
-              .fontSize(TEXT_BUTTON)
-              .fontColor(COLOR_TEXT_PRIMARY)
-              .textAlign(TextAlign.Center)
-              .height(44)
-              .layoutWeight(1)
-              .backgroundColor(COLOR_CARD_BACKGROUND)
-              .borderRadius(SIZE_BUTTON_RADIUS)
-              .borderWidth(1)
-              .borderColor(COLOR_BORDER_TEXT)
-              .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
-              .onClick(() => {
-                this.exportAndShare()
-              })
+              .margin({ top: 4, bottom: 24 })
           }
           .width('100%')
-          .margin({ bottom: 10 })
-
-          Text('清空日志')
-            .fontSize(TEXT_CAPTION_SMALL + 1)
-            .fontColor(COLOR_TEXT_MUTED)
-            .width('100%')
-            .textAlign(TextAlign.Center)
-            .padding({ top: 10, bottom: 10 })
-            .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
-            .onClick(() => {
-              this.confirmClearAll()
-            })
-
-          if (this.hint.length > 0) {
-            Text(this.hint)
-              .fontSize(TEXT_CAPTION_SMALL)
-              .fontColor(COLOR_ACCENT)
-              .width('100%')
-              .textAlign(TextAlign.Center)
-              .margin({ top: 2, bottom: 8 })
-          }
-
-          Text('日志只存本机、不上传；不含地址原文，坐标仅保留约 10 公里精度。')
-            .fontSize(TEXT_CAPTION_SMALL - 1)
-            .fontColor(COLOR_TEXT_MUTED)
-            .lineHeight(18)
-            .width('100%')
-            .margin({ top: 4, bottom: 24 })
+          .padding({ left: SPACE_PAGE_PADDING, right: SPACE_PAGE_PADDING, top: 8 })
         }
-        .width('100%')
-        .padding({ left: SPACE_PAGE_PADDING, right: SPACE_PAGE_PADDING, top: 8 })
+        .layoutWeight(1)
+        .scrollBar(BarState.Off)
+        .align(Alignment.Top)
+        .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true })
       }
-      .layoutWeight(1)
-      .scrollBar(BarState.Off)
-      .align(Alignment.Top)
-      .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true })
+      // 预留 HDS MINI 标题栏高度：独立使用 Hds 容器时内容不会自动避让标题栏
+      .padding({ top: 72 })
+      .width('100%')
+      .height('100%')
+      .backgroundColor(COLOR_PAGE_BACKGROUND)
     }
-    .width('100%')
-    .height('100%')
-    .backgroundColor(COLOR_PAGE_BACKGROUND)
+    .titleBar({
+      content: {
+        title: { mainTitle: '诊断日志' },
+        backIcon: {
+          label: '返回',
+          action: (): void => {
+            this.getUIContext().getRouter().back()
+          }
+        }
+      },
+      avoidLayoutSafeArea: true
+    })
+    .titleMode(HdsNavDestinationTitleMode.MINI)
   }
 }

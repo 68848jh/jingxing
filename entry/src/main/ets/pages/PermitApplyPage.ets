@@ -1,5 +1,4 @@
 import { HdsNavDestination, HdsNavDestinationTitleMode } from '@kit.UIDesignKit'
-import { PageTopBar } from '../components/PageTopBar'
 import { BjzSessionState, bjzSessionService } from '../services/BjzSessionService'
 import { bjzPermitService, BjzOuterApplicationInfo, validTrip } from '../services/BjzPermitService'
 import { applicationBlock, bjzRenewService, BjzRenewOutcome, BjzRenewResult, crossVehicleBlock } from '../services/BjzRenewService'
@@ -521,6 +520,8 @@ struct PermitApplyPage {
       Column() {
         this.Content()
       }
+      // 预留 HDS MINI 标题栏高度：独立使用 Hds 容器时内容不会自动避让标题栏
+      .padding({ top: 72 })
       .width('100%')
       .height('100%')
       .backgroundColor(COLOR_PAGE_BACKGROUND)

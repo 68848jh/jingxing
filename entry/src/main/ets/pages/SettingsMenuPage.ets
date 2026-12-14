@@ -28,7 +28,7 @@ import {
 import { SETTING_ENTRIES, SettingEntry } from '../config/Settings'
 import { FixedConfig } from '../config/FixedConfig'
 import { cameraDataUpdater, CameraUpdateResult, describeAddedPoints } from '../services/CameraDataUpdater'
-import { PageTopBar } from '../components/PageTopBar'
+import { HdsNavigation, HdsNavigationTitleMode } from '@kit.UIDesignKit'
 import { SettingItem } from '../components/SettingItem'
 import {
   COLOR_ACCENT,
@@ -322,84 +322,102 @@ struct SettingsMenuPage {
   }
 
 
+  private pageInfos: NavPathStack = new NavPathStack()
+
   build() {
-    Column() {
-      PageTopBar({ title: '设置' })
+    HdsNavigation(this.pageInfos) {
+      Column() {
 
-      Scroll() {
-        Column() {
-          this.AppCard()
-
-          // 分组渲染：小标题 + 一张卡片。分组数据在 resolvedGroups 里一次算好。
-          ForEach(this.resolvedGroups(), (group: ResolvedGroup) => {
-            Text(group.heading)
-              .fontSize(TEXT_CAPTION_SMALL)
-              .fontColor(COLOR_TEXT_MUTED)
-              .letterSpacing(1)
-              .width('100%')
-              .padding({ left: 4 })
-              .margin({ bottom: 8 })
-
-            Column() {
-              ForEach(group.entries, (entry: SettingEntry, index: number) => {
-                Column() {
-                  SettingItem({
-                    title: entry.title,
-                    icon: entry.icon,
-                    onItemClick: () => {
-                      this.openDetail(entry)
-                    }
-                  })
-                  if (index < group.entries.length - 1) {
-                    Divider()
-                      .strokeWidth(1)
-                      .color(COLOR_DIVIDER)
-                      .margin({ left: DIVIDER_INDENT })
-                  }
-                }
-                .width('100%')
-              }, (entry: SettingEntry) => entry.key)
-            }
-            .width('100%')
-            .backgroundColor(COLOR_CARD_BACKGROUND)
-            .borderRadius(SIZE_CARD_RADIUS)
-            .margin({ bottom: SPACE_SECTION })
-          }, (group: ResolvedGroup) => group.heading)
-
-          // 页脚：备案号（未取得时不渲染）+ 版权
+        Scroll() {
           Column() {
-            if (this.appCfg().icpLicense.length > 0) {
-              // 备案号可点（跳工信部备案系统），热区按 40vp 下限给，
-              // 不能让一行 11fp 的文字充当点击目标
-              Text(this.appCfg().icpLicense)
+            this.AppCard()
+
+            // 分组渲染：小标题 + 一张卡片。分组数据在 resolvedGroups 里一次算好。
+            ForEach(this.resolvedGroups(), (group: ResolvedGroup) => {
+              Text(group.heading)
+                .fontSize(TEXT_CAPTION_SMALL)
+                .fontColor(COLOR_TEXT_MUTED)
+                .letterSpacing(1)
+                .width('100%')
+                .padding({ left: 4 })
+                .margin({ bottom: 8 })
+
+              Column() {
+                ForEach(group.entries, (entry: SettingEntry, index: number) => {
+                  Column() {
+                    SettingItem({
+                      title: entry.title,
+                      icon: entry.icon,
+                      onItemClick: () => {
+                        this.openDetail(entry)
+                      }
+                    })
+                    if (index < group.entries.length - 1) {
+                      Divider()
+                        .strokeWidth(1)
+                        .color(COLOR_DIVIDER)
+                        .margin({ left: DIVIDER_INDENT })
+                    }
+                  }
+                  .width('100%')
+                }, (entry: SettingEntry) => entry.key)
+              }
+              .width('100%')
+              .backgroundColor(COLOR_CARD_BACKGROUND)
+              .borderRadius(SIZE_CARD_RADIUS)
+              .margin({ bottom: SPACE_SECTION })
+            }, (group: ResolvedGroup) => group.heading)
+
+            // 页脚：备案号（未取得时不渲染）+ 版权
+            Column() {
+              if (this.appCfg().icpLicense.length > 0) {
+                // 备案号可点（跳工信部备案系统），热区按 40vp 下限给，
+                // 不能让一行 11fp 的文字充当点击目标
+                Text(this.appCfg().icpLicense)
+                  .fontSize(TEXT_CAPTION_SMALL - 1)
+                  .fontColor(COLOR_TEXT_MUTED)
+                  .height(SIZE_ICON_TOUCH)
+                  .textAlign(TextAlign.Center)
+                  .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+                  .onClick(() => {
+                    this.openIcp()
+                  })
+              }
+
+              Text('© ' + this.appCfg().copyrightYear + ' ' + this.appCfg().displayName)
                 .fontSize(TEXT_CAPTION_SMALL - 1)
                 .fontColor(COLOR_TEXT_MUTED)
-                .height(SIZE_ICON_TOUCH)
-                .textAlign(TextAlign.Center)
-                .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
-                .onClick(() => {
-                  this.openIcp()
-                })
             }
-
-            Text('© ' + this.appCfg().copyrightYear + ' ' + this.appCfg().displayName)
-              .fontSize(TEXT_CAPTION_SMALL - 1)
-              .fontColor(COLOR_TEXT_MUTED)
+            .width('100%')
+            .alignItems(HorizontalAlign.Center)
+            .margin({ top: 4, bottom: 24 })
           }
           .width('100%')
-          .alignItems(HorizontalAlign.Center)
-          .margin({ top: 4, bottom: 24 })
+          .padding({ left: SPACE_PAGE_PADDING, right: SPACE_PAGE_PADDING, top: 8 })
         }
-        .width('100%')
-        .padding({ left: SPACE_PAGE_PADDING, right: SPACE_PAGE_PADDING, top: 8 })
+        .layoutWeight(1)
+        .scrollBar(BarState.Off)
+        .align(Alignment.Top)
+        .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true })
       }
-      .layoutWeight(1)
-      .scrollBar(BarState.Off)
-      .align(Alignment.Top)
-      .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true })
+      // 预留 HDS MINI 标题栏高度：独立使用 Hds 容器时内容不会自动避让标题栏
+      .padding({ top: 72 })
+      .width('100%')
+      .height('100%')
+      .backgroundColor(COLOR_PAGE_BACKGROUND)
     }
-    .width('100%')
-    .height('100%')
-    .backgroundColor(COLOR_PAGE_BACKGROUND)
+    .titleBar({
+      content: {
+        title: { mainTitle: '设置' },
+        backIcon: {
+          label: '返回',
+          action: (): void => {
+            this.getUIContext().getRouter().back()
+          }
+        }
+      },
+      avoidLayoutSafeArea: false
+    })
+    .titleMode(HdsNavigationTitleMode.MINI)
   }
 }
