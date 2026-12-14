@@ -1,3 +1,4 @@
+import { HdsNavDestination, HdsNavDestinationTitleMode } from '@kit.UIDesignKit'
 import { PageTopBar } from '../components/PageTopBar'
 import { BjzSessionState, bjzSessionService } from '../services/BjzSessionService'
 import { bjzPermitService, BjzOuterApplicationInfo, validTrip } from '../services/BjzPermitService'
@@ -516,14 +517,27 @@ struct PermitApplyPage {
   }
 
   build() {
-    Column() {
-      PageTopBar({ title: '进京证' })
-
-      this.Content()
+    HdsNavDestination() {
+      Column() {
+        this.Content()
+      }
+      .width('100%')
+      .height('100%')
+      .backgroundColor(COLOR_PAGE_BACKGROUND)
     }
-    .width('100%')
-    .height('100%')
-    .backgroundColor(COLOR_PAGE_BACKGROUND)
+    .titleBar({
+      content: {
+        title: { mainTitle: '进京证' },
+        backIcon: {
+          label: '返回',
+          action: (): void => {
+            this.getUIContext().getRouter().back()
+          }
+        }
+      },
+      avoidLayoutSafeArea: true
+    })
+    .titleMode(HdsNavDestinationTitleMode.MINI)
   }
 
   /**

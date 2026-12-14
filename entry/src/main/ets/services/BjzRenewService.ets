@@ -7,6 +7,9 @@ import { BjzPermitRecord, BjzPermitType, BjzStateResult, BjzVehicle, dayStartOff
 import { bjzPermitService, buildOuterPayload, BjzOuterApplicationInfo, validTrip } from './BjzPermitService'
 import { bjzSessionService } from './BjzSessionService'
 import { privacyConsentService } from './PrivacyConsentService'
+import { makeLogger } from '../utils/AppLog'
+
+const log = makeLogger('BjzRenew')
 
 interface SavedTrip {
   vId: string
@@ -195,7 +198,10 @@ export class BjzRenewService {
       this.consent = store.getSync(CONSENT_KEY, false) === true
       this.autoRenew = this.consent && store.getSync(AUTO_KEY, false) === true
       this.store = store
+      log.evt('renew_store_ready', 'trips=' + String(this.trips.length)
+        + ' consent=' + String(this.consent))
     } catch (e) {
+      log.evt('renew_store_failed', String(e))
       throw new Error('无法读取进京证设置或待核实记录')
     }
   }

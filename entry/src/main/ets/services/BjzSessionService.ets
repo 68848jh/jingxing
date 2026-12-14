@@ -99,8 +99,10 @@ export class BjzSessionService {
       this.ssoToken = typeof sso === 'string' ? sso : ''
       this.jjzToken = typeof jjz === 'string' ? jjz : ''
       this.publishState()
+      log.evt('session_store_ready', 'hasSso=' + String(this.ssoToken !== ''))
       log.i('session loaded, hasSso=' + String(this.ssoToken !== ''))
     } catch (e) {
+      log.evt('session_store_failed', String(e))
       log.w('load session failed')
       this.publishState()
       throw new Error('进京证本地授权读取失败')
