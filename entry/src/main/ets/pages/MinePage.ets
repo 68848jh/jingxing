@@ -466,6 +466,14 @@ export struct MinePage {
     })
   }
 
+  private openPermit(): void {
+    this.getUIContext().getRouter().pushUrl({
+      url: 'pages/PermitApplyPage'
+    }).catch((err: BusinessError) => {
+      hilog.error(0x0001, 'MinePage', 'Failed to open permit page: %{public}s', JSON.stringify(err))
+    })
+  }
+
   /**
    * 头像：三态。
    *   1. 已登录 + 有头像 URL → 网络头像（加载失败自动回退到第 2 态）
@@ -932,15 +940,28 @@ export struct MinePage {
           .margin({ left: SPACE_PAGE_PADDING, right: SPACE_PAGE_PADDING, bottom: SPACE_SECTION })
         }
 
-        // ==================== 4. 设置入口 ====================
+        // ==================== 4. 进京证 + 设置入口 ====================
         // 只放入口，内容都在各自的页面里：
         // 关于我们 / 隐私政策 / 意见反馈 / 诊断日志 都是"一年点一次"的内容，
         // 平铺在这里会跟上面的身份、偏好抢注意力，还让页面变得很长。
         //
-        // 【本版不提供进京证办理】首版只做点位查询与路线规避，办证链路
-        // （页面 + 北京通登录 + 提交）已整体移除。持证状态仍可在路线面板
-        // 切换，它决定哪些执法类型参与规避计算，与办证是两件事。
+        // 【进京证为什么和设置同卡】它同样是一年点几次的配置型入口，
+        // 单独占一张卡会和身份卡抢权重；放设置页里又不对——设置页三组都是
+        // "配置说明"，进京证是"授权 + 自动续办"，性质不同。
         Column() {
+          SettingItem({
+            title: '进京证',
+            description: '授权、六环外自动续办',
+            icon: $r('sys.symbol.car'),
+            onItemClick: (): void => {
+              this.openPermit()
+            }
+          })
+
+          Divider()
+            .color(COLOR_DIVIDER)
+            .margin({ left: 60 })
+
           SettingItem({
             title: '设置',
             description: '数据、反馈与关于',

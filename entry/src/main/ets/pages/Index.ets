@@ -22,6 +22,8 @@ import { favoriteService } from '../services/FavoriteService'
 import { cameraShotService } from '../services/CameraShotService'
 import { routePlanModeService } from '../services/RoutePlanModeService'
 import { permitStatusService } from '../services/PermitStatusService'
+import { bjzSessionService } from '../services/BjzSessionService'
+import { bjzRenewService } from '../services/BjzRenewService'
 import { searchHistoryService } from '../services/SearchHistoryService'
 import { routeHistoryService } from '../services/RouteHistoryService'
 import { routeSnapshotService } from '../services/RouteSnapshotService'
@@ -106,6 +108,9 @@ struct Index {
         })
       huaweiAccountService.init(ctx)
       cameraShotService.init(ctx)
+      // 进京证会话与自动续办开关：只读本地凭证，不发请求
+      bjzSessionService.init(ctx)
+      bjzRenewService.init(ctx)
     }, 100)
 
     // 更新检查再晚一步，避免与底图、点位首次加载争用网络。
@@ -114,6 +119,12 @@ struct Index {
     setTimeout((): void => {
       this.checkCameraDataUpdate()
     }, 1000)
+
+    // 【进京证自动续办】六环外证只能在到期当天续，错过一天就是无证行驶。
+    // 同样等隐私同意（要联网）；未授权时 checkBjzRenew 直接返回，不发任何请求。
+    setTimeout((): void => {
+      this.checkBjzRenew()
+    }, 4000)
 
     // 【次级 Tab 预创建】懒创建省下的是启动时延，代价全压到"第一次点收藏/我的"那一下
     // （整帧要建页 + 布局，实测 36ms，明显比点完就出画面慢一档）。
@@ -143,6 +154,23 @@ struct Index {
    * 与 userRole / pendingFocusFavorite 同一套跨页通信机制。
    * 只有真的换成新数据才写，避免无谓的重画。
    */
+  /**
+   * 进京证自动续办：只在"已同意隐私 + 有授权 + 开关打开"时跑一次。
+   *
+   * 静默执行，不弹窗：成功在进京证页能看到，失败也不打扰——
+   * 启动时弹一堆错误只会让用户把开关关掉。
+   */
+  private async checkBjzRenew(): Promise<void> {
+    if (!this.privacyAgreed) {
+      return
+    }
+    if (!bjzSessionService.hasSession() || !bjzRenewService.isAutoRenewEnabled()) {
+      return
+    }
+    const result = await bjzRenewService.autoRenewIfDue()
+    console.info('bjz renew outcome=' + String(result.outcome) + ' reason=' + result.reason)
+  }
+
   private checkCameraDataUpdate(): void {
     // 【隐私门禁】点位更新要联网，联网会带出 IP；用户同意前一次请求都不发。
     // 同意后由 onPrivacyAgreedChanged 补跑，所以这里直接返回不算漏检。
