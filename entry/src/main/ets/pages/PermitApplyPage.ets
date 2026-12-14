@@ -554,6 +554,9 @@ struct PermitApplyPage {
             if (this.loginMode !== 'password') {
               this.loginMode = 'password'
               this.loginError = ''
+              this.smsCode = ''
+              // 换方式就换一张图：上一张可能已在另一种方式里用过，服务端已作废
+              this.refreshCaptcha()
             }
           })
         Text('验证码登录')
@@ -569,6 +572,8 @@ struct PermitApplyPage {
             if (this.loginMode !== 'sms') {
               this.loginMode = 'sms'
               this.loginError = ''
+              this.loginPassword = ''
+              this.refreshCaptcha()
             }
           })
       }
