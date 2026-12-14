@@ -732,38 +732,44 @@ struct PermitApplyPage {
   @Builder
   AuthCard() {
     Column() {
-      Image($r('app.media.layered_image')).width(60).height(60).borderRadius(16).margin({ top: 12 })
-      Text('京行 · 六环外进京证')
-        .fontSize(TEXT_CARD_TITLE).fontWeight(FontWeight.Bold).fontColor(COLOR_TEXT_PRIMARY)
-        .margin({ top: 14 })
-      Text(this.sessionState === BjzSessionState.EXPIRED ? '北京通授权已过期，请重新验证身份' : '连接北京通，查看已绑定的车辆和证件')
-        .fontSize(TEXT_CAPTION).fontColor(COLOR_TEXT_SECONDARY).margin({ top: 6, bottom: 22 })
-      Divider().color(COLOR_DIVIDER)
-      Text('首次申请与自动续办')
-        .fontSize(TEXT_BODY).fontWeight(FontWeight.Medium).fontColor(COLOR_TEXT_PRIMARY)
-        .margin({ top: 18 })
-        .width('100%')
+      // 头部：纯文字居中（分层图标资源在部分渠道不渲染，不再依赖它做锚点）
+      Column() {
+        Text('京行 · 六环外进京证')
+          .fontSize(TEXT_CARD_TITLE)
+          .fontWeight(FontWeight.Bold)
+          .fontColor(COLOR_TEXT_PRIMARY)
+        Text(this.sessionState === BjzSessionState.EXPIRED
+          ? '授权已过期，请重新验证身份'
+          : '连接北京通，查看车辆与证件')
+          .fontSize(TEXT_CAPTION_SMALL)
+          .fontColor(COLOR_TEXT_SECONDARY)
+          .margin({ top: 4 })
+      }
+      .width('100%')
+      .alignItems(HorizontalAlign.Center)
+      .margin({ top: 6 })
 
-      Text('首次申请需逐车确认真实行程。自动续办默认关闭，开启后仅使用你保存的固定行程。')
-        .fontSize(TEXT_CAPTION).fontColor(COLOR_TEXT_SECONDARY).lineHeight(20).width('100%').margin({ top: 6 })
-      Text('授权后，京行在本机保存凭证，向交管服务查询车辆和证件。办理时会使用驾驶人姓名、证号、档案编号及行程。')
-        .fontSize(TEXT_CAPTION_SMALL)
-        .fontColor(COLOR_TEXT_SECONDARY)
-        .lineHeight(18)
-        .width('100%')
-        .margin({ top: 14 })
+      Divider().color(COLOR_DIVIDER).margin({ top: 16 })
 
+      // 登录是这一页唯一的动作，紧跟头部，不再排在说明之后
       Column() {
         this.LoginForm()
       }
       .width('100%')
       .margin({ top: 16 })
+
+      Text('首次申请需逐车确认真实行程')
+        .fontSize(TEXT_CAPTION_SMALL)
+        .fontColor(COLOR_TEXT_MUTED)
+        .width('100%')
+        .textAlign(TextAlign.Center)
+        .margin({ top: 4 })
     }
     .width(CARD_WIDTH)
     .padding(SPACE_CARD_PADDING)
     .backgroundColor(COLOR_CARD_BACKGROUND)
     .borderRadius(SIZE_CARD_RADIUS)
-    .margin({ top: SPACE_SECTION })
+    .margin({ top: 10 })
   }
 
   /** 已授权态：车辆 + 证件 + 操作 */
