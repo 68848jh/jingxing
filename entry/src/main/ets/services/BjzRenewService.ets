@@ -76,6 +76,12 @@ export function applicationBlock(records: BjzPermitRecord[], vehicle: BjzVehicle
       return '该车已有六环外记录，请使用续办'
     }
     if (end > today || start > today || (p.permitType === BjzPermitType.INNER && end >= today)) {
+      if (isActivePermit(p) && p.permitType === BjzPermitType.INNER) {
+        return '本车六环内证生效中，暂不能办理六环外'
+      }
+      if (isActivePermit(p) && p.permitType === BjzPermitType.OUTER) {
+        return '本车六环外证生效中，到期当天可续办'
+      }
       return '已有有效或待生效证件'
     }
     const activeToday: boolean = isActivePermit(p) && end === today
@@ -87,10 +93,42 @@ export function applicationBlock(records: BjzPermitRecord[], vehicle: BjzVehicle
       latest = p
     }
   }
+  // 跨车限制：同一账号同一时间只能有一张生效中的进京证。
+  // 本车自己干净时，只要别的车有生效中或待生效的证（六环内/六环外都算），
+  // 本车同样不能办——官方提交也会被拒，提前拦住免得白跑一次。
+  const cross: string = crossVehicleBlock(records, vehicle)
+  if (cross !== '') {
+    return cross
+  }
   if (!first && !latest) {
     return '请先确认首次申请'
   }
   return latest && !latest.canRenew ? '官方记录暂不允许续办' : ''
+}
+
+/**
+ * 跨车限制：同一账号同一时间只能有一张生效中的进京证。
+ *
+ * 【规则】
+ *   - 任一车辆有生效中（或待生效）的六环内/六环外证 → 其他车辆都不能再办；
+ *   - 本车六环内生效中 → 不能办六环外；
+ *   - 本车六环外生效中 → 可以办六环内（六环内生效时六环外作废，本应用不代办理六环内）。
+ *
+ * 单独导出是因为 applicationBlock 在 first=true 时会先返回"已有六环外记录"，
+ * 界面需要在有历史记录的车辆卡片上单独展示跨车原因。
+ */
+export function crossVehicleBlock(records: BjzPermitRecord[], vehicle: BjzVehicle): string {
+  const today: number = todayStart()
+  for (const p of records) {
+    if (p.vId === vehicle.vId || isRejectedPermit(p)) {
+      continue
+    }
+    if (isActivePermit(p) || parseBjzTime(p.effectiveTime) > today) {
+      const plate: string = p.hphm !== '' ? p.hphm : '其他车辆'
+      return plate + ' 已有生效中或待生效的进京证，同一账号同一时间只能有一张'
+    }
+  }
+  return ''
 }
 
 export function selectDate(records: BjzPermitRecord[], vehicle: BjzVehicle, available: string[],

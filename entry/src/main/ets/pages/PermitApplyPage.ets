@@ -1,7 +1,7 @@
 import { PageTopBar } from '../components/PageTopBar'
 import { BjzSessionState, bjzSessionService } from '../services/BjzSessionService'
 import { bjzPermitService, BjzOuterApplicationInfo, validTrip } from '../services/BjzPermitService'
-import { applicationBlock, bjzRenewService, BjzRenewOutcome, BjzRenewResult } from '../services/BjzRenewService'
+import { applicationBlock, bjzRenewService, BjzRenewOutcome, BjzRenewResult, crossVehicleBlock } from '../services/BjzRenewService'
 import { bjzLoginService, BjzLoginFailure, BjzLoginResult } from '../services/BjzLoginService'
 import { BjzTripSuggestion, suggestedRoad, suggestOuterTrip } from '../models/BjzTripSuggestions'
 import {
@@ -958,9 +958,15 @@ struct PermitApplyPage {
         Button('首次申请六环外').onClick((): void => { this.editTrip(vehicle, true) })
           .enabled(!this.renewing).fontSize(TEXT_CAPTION).margin({ top: 12 })
       } else if (vehicle.listsComplete && this.outerPermitOf(vehicle.vId) !== undefined) {
+        // 有历史六环外记录时，首次申请的判定会先返回"请使用续办"，
+        // 跨车限制要单独提示，否则用户不知道为什么不能办
+        if (crossVehicleBlock(this.permits, vehicle) !== '') {
+          Text(crossVehicleBlock(this.permits, vehicle)).fontColor(COLOR_STATUS_WARNING)
+            .fontSize(TEXT_CAPTION_SMALL).margin({ top: 12 })
+        }
         Button(bjzRenewService.tripFor(vehicle) ? '修改续办行程' : '设置续办行程')
           .onClick((): void => { this.editTrip(vehicle, false) })
-          .enabled(!this.renewing).fontSize(TEXT_CAPTION).margin({ top: 12 })
+          .enabled(!this.renewing).fontSize(TEXT_CAPTION).margin({ top: 8 })
       } else {
         Text(applicationBlock(this.permits, vehicle, true)).fontColor(COLOR_STATUS_WARNING)
           .fontSize(TEXT_CAPTION_SMALL).margin({ top: 12 })

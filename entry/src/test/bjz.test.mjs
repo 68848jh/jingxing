@@ -92,20 +92,16 @@ function pageHarness() {
   return { ...h, page, source }
 }
 
-test('cancel or leave the authorization window without granting consent or accepting late callbacks', () => {
+test('login form is inline and starts without authorization', () => {
   const { page, mock, source } = pageHarness()
   page.ready = true
-  for (const close of ['cancelAuthorization', 'aboutToDisappear']) {
-    page.authorize()
-    assert.equal(page.showWeb, true)
-    assert.equal(page.consent, false)
-    page[close]()
-    page.catchToken('late callback')
-    assert.equal(page.showWeb, false)
-    assert.equal(page.renewing, false)
-    assert.equal(page.consent, false)
-    assert.equal(mock.storage.size, 0)
-  }
+  assert.equal(page.consent, false)
+  assert.equal(page.autoRenew, false)
+  assert.equal(page.loginMode, 'password')
+  // 不再有弹层与 WebView：登录表单直接内联在授权卡里
+  assert.doesNotMatch(source, /bindSheet|catchToken|OfficialAuthorization|LoginSheet/)
+  assert.match(source, /LoginForm\(\)/)
+  assert.equal(mock.storage.size, 0)
   assert.doesNotMatch(source.slice(source.indexOf('  AuthCard() {'), source.indexOf('  PermitCards() {')), /logout|退出授权/)
 })
 
@@ -207,16 +203,46 @@ test('incomplete state, conflict, unknown, active inner, unavailable dates and f
 test('multi-car renewal chooses earliest allowed day, skips active and malformed records', async () => {
   const { ready, mock, car, trip, permit, date } = harness()
   const s = await ready()
-  const rows = [[permit(0, '生效中')], [permit(-1, '已过期')], [permit(1, '生效中')],
-    [permit(-1, '已过期'), permit(3, '待生效')], [permit(-1, '审核中')], [{ ...permit(-1, '已失效'), yxqz: '' }],
-    [permit(-2, '已过期'), { ...permit(-1, '已过期'), bnbzyy: '不可办' }], [{ ...permit(-1, '已失效'), jjzzl: '03' }]]
+  const rows = [[permit(0, '生效中')], [permit(-1, '审核中')], [permit(-1, '已过期'), permit(3, '待生效')],
+    [{ ...permit(-1, '已失效'), yxqz: '' }], [permit(-2, '已过期'), { ...permit(-1, '已过期'), bnbzyy: '不可办' }],
+    [{ ...permit(-1, '已失效'), jjzzl: '03' }]]
   mock.cars = rows.map((ecbzxx, i) => ({ ...car(i), ecbzxx }))
   for (const c of mock.cars) assert.ok(await s.saveTrip(c, trip))
   await s.setAutoRenew(true)
   await s.autoRenewIfDue()
-  assert.deepEqual(mock.sent.map(p => p.jjrq), [date(1), date(0)])
+  // 只有车0（今天到期）可续且选次日；其余异常记录全部跳过
+  assert.deepEqual(mock.sent.map(p => p.jjrq), [date(1)])
   await s.autoRenewIfDue(true)
-  assert.equal(mock.sent.length, 2)
+  assert.equal(mock.sent.length, 1)
+})
+
+test('active permit on one vehicle blocks all other vehicles', async () => {
+  const { ready, mock, car, trip, permit, crossVehicleBlock } = harness()
+  const s = await ready()
+  // 车0 有生效中证（2 天后到期），车1 的六环外证已过期——按跨车规则车1 也不能办
+  const rows = [[permit(2, '生效中')], [permit(-1, '已过期')]]
+  mock.cars = rows.map((ecbzxx, i) => ({ ...car(i), ecbzxx }))
+  for (const c of mock.cars) assert.ok(await s.saveTrip(c, trip))
+  await s.setAutoRenew(true)
+  await s.autoRenewIfDue()
+  assert.equal(mock.sent.length, 0)
+  const active = { ...permit(2, '生效中'), vId: '0', status: '生效中' }
+  const expired = { ...permit(-1, '已过期'), vId: '1', status: '已过期' }
+  assert.notEqual(crossVehicleBlock([active, expired], car(1)), '')
+  assert.equal(crossVehicleBlock([active], car(0)), '')
+})
+
+test('inner permit on one vehicle also blocks other vehicles', async () => {
+  const { ready, mock, car, trip, permit, crossVehicleBlock } = harness()
+  const s = await ready()
+  // 车0 有生效中的六环内证（jjzzl=01），车1 不能办六环外
+  const inner = { ...permit(2, '生效中'), jjzzl: '01', vId: '0', status: '生效中' }
+  mock.cars = [{ ...car(0), bzxx: [inner] }, { ...car(1), ecbzxx: [] }]
+  for (const c of mock.cars) assert.ok(await s.saveTrip(c, trip))
+  await s.setAutoRenew(true)
+  await s.autoRenewIfDue()
+  assert.equal(mock.sent.length, 0)
+  assert.notEqual(crossVehicleBlock([inner], car(1)), '')
 })
 
 test('timeout blocks same vehicle until exact official match even after logout', async () => {
