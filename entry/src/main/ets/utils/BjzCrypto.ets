@@ -112,3 +112,17 @@ export async function buildEncryptData(mobile: string, password: string,
   log.i('encrypt done, plainLen=' + String(plain.length) + ' outLen=' + String(encrypted.length))
   return encrypted
 }
+
+/**
+ * 构造并加密短信验证码登录明文。
+ *
+ * 与密码登录的区别：明文只有 `{mobile, smsCode}` 两个字段，没有密码、没有 resetFlag；
+ * 长度远小于 117 字节，实际只会有一段，这里仍走通用分段函数保证实现统一。
+ */
+export async function buildSmsEncryptData(mobile: string, smsCode: string,
+  pubKeyBase64: string): Promise<string> {
+  const plain: string = `{"mobile":"${mobile}","smsCode":"${smsCode}"}`
+  const encrypted: string = await rsaEncryptLong(plain, pubKeyBase64)
+  log.i('sms encrypt done, outLen=' + String(encrypted.length))
+  return encrypted
+}

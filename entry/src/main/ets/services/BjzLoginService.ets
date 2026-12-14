@@ -20,12 +20,16 @@
 import { http } from '@kit.NetworkKit'
 import { BusinessError } from '@kit.BasicServicesKit'
 import { makeLogger } from '../utils/AppLog'
-import { buildEncryptData, bytesToBase64 } from '../utils/BjzCrypto'
+import { buildEncryptData, buildSmsEncryptData, bytesToBase64 } from '../utils/BjzCrypto'
 import {
   BJZ_AUTH_BASE,
   BJZ_CLIENT_ID,
   BJZ_CONNECT_TIMEOUT_MS,
   BJZ_LOGIN_URL,
+  BJZ_PATH_CAPTCHA,
+  BJZ_PATH_LOGIN_BY_PWD,
+  BJZ_PATH_LOGIN_BY_SMS,
+  BJZ_PATH_SEND_SMS,
   BJZ_READ_TIMEOUT_MS,
   BJZ_SSO_STATE,
   BJZ_SSP_BASE
@@ -63,6 +67,12 @@ export interface BjzCaptchaResult {
   ok: boolean
   /** 可直接喂给 Image 的 data URI */
   imageUri: string
+  message: string
+}
+
+/** 发送短信的结果 */
+export interface BjzSmsResult {
+  ok: boolean
   message: string
 }
 
@@ -165,14 +175,83 @@ export class BjzLoginService {
     }
 
     const body: string = `encryptData=${encodeURIComponent(encryptData)}&captcha=${encodeURIComponent(captcha)}`
-    const url: string = `${BJZ_AUTH_BASE}/renzheng/inner/m/login/doUserLoginByPwd`
-    const headers: Record<string, string> = {
+    const resp: BjzRawResponse = await this.request(BJZ_AUTH_BASE + BJZ_PATH_LOGIN_BY_PWD,
+      http.RequestMethod.POST, body, '', false, this.formHeaders())
+    return await this.handleLoginResponse(resp)
+  }
+
+  /**
+   * 发送登录短信验证码。
+   *
+   * 【为什么还要图形验证码】官方在发短信前先校验图形验证码，用来挡机器刷短信；
+   * 少了这一步服务端直接拒绝，还可能触发风控。
+   */
+  async sendSmsCode(mobile: string, captcha: string): Promise<BjzSmsResult> {
+    if (this.pubKey === '') {
+      const prepared: boolean = await this.prepare()
+      if (!prepared) {
+        return { ok: false, message: '连接认证服务失败，请重试' }
+      }
+    }
+    const body: string = `mobile=${encodeURIComponent(mobile)}&captcha=${encodeURIComponent(captcha)}`
+      + '&type=login&smsType=login_type'
+    const resp: BjzRawResponse = await this.request(BJZ_AUTH_BASE + BJZ_PATH_SEND_SMS,
+      http.RequestMethod.POST, body, '', false, this.formHeaders())
+    if (resp.text === '') {
+      return { ok: false, message: '短信发送失败，请重试' }
+    }
+    let parsed: LoginBody | undefined = undefined
+    try {
+      parsed = JSON.parse(resp.text) as LoginBody
+    } catch (e) {
+      return { ok: false, message: '短信发送失败，请重试' }
+    }
+    const meta: LoginMeta | undefined = parsed.meta
+    const metaCode: string = meta === undefined || meta.code === undefined ? '' : meta.code
+    const metaMsg: string = meta === undefined || meta.message === undefined ? '' : meta.message
+    if (metaCode === '0') {
+      return { ok: true, message: '' }
+    }
+    return { ok: false, message: metaMsg !== '' ? metaMsg : '短信发送失败，请重试' }
+  }
+
+  /**
+   * 短信验证码登录。
+   * 明文只有 {mobile, smsCode}，提交时不再带图形验证码。
+   */
+  async loginBySms(mobile: string, smsCode: string): Promise<BjzLoginResult> {
+    if (this.pubKey === '') {
+      const prepared: boolean = await this.prepare()
+      if (!prepared) {
+        return { ok: false, token: '', failure: BjzLoginFailure.NETWORK, message: '连接认证服务失败，请重试' }
+      }
+    }
+    let encryptData: string = ''
+    try {
+      encryptData = await buildSmsEncryptData(mobile, smsCode, this.pubKey)
+    } catch (err) {
+      const e: BusinessError = err as BusinessError
+      log.w('sms encrypt failed: ' + String(e.code) + ' ' + String(e.message))
+      return { ok: false, token: '', failure: BjzLoginFailure.UNKNOWN, message: '登录加密失败，请重试' }
+    }
+    const body: string = `encryptData=${encodeURIComponent(encryptData)}`
+    const resp: BjzRawResponse = await this.request(BJZ_AUTH_BASE + BJZ_PATH_LOGIN_BY_SMS,
+      http.RequestMethod.POST, body, '', false, this.formHeaders())
+    return await this.handleLoginResponse(resp)
+  }
+
+  /** 登录类接口的公共表单头 */
+  private formHeaders(): Record<string, string> {
+    return {
       'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8',
       'X-Requested-With': 'XMLHttpRequest',
       'Origin': 'https://portal.bjt.beijing.gov.cn',
       'Referer': 'https://portal.bjt.beijing.gov.cn/'
     }
-    const resp: BjzRawResponse = await this.request(url, http.RequestMethod.POST, body, '', false, headers)
+  }
+
+  /** 统一的登录响应处理：解析 meta → 取 code → 换 token */
+  private async handleLoginResponse(resp: BjzRawResponse): Promise<BjzLoginResult> {
     if (resp.text === '') {
       return { ok: false, token: '', failure: BjzLoginFailure.NETWORK, message: '登录无响应，请重试' }
     }

@@ -46,8 +46,14 @@ struct PermitApplyPage {
   /** 会话状态（none / active / expired） */
   @StorageProp('bjzSessionState') sessionState: string = BjzSessionState.NONE
 
-  /** 仅表示正在展示北京通认证窗口，不代表已授权。 */
-  @State private showWeb: boolean = false
+  /** 登录方式：password = 账号密码，sms = 短信验证码 */
+  @State private loginMode: string = 'password'
+  /** 短信验证码 */
+  @State private smsCode: string = ''
+  /** 短信重发倒计时（秒），0 表示可发送 */
+  @State private smsCountdown: number = 0
+  /** 正在发送短信 */
+  @State private smsSending: boolean = false
   /** 正在拉取证件 */
   @State private loading: boolean = false
   /** 正在执行续办 */
@@ -72,6 +78,8 @@ struct PermitApplyPage {
   private selected: BjzVehicle | undefined = undefined
   private fields: string[] = ['目的地区县', '进京地区代码', '详细目的地', '高德经度', '高德纬度', '百度经度', '百度纬度',
     '进京目的', '目的代码', '进京道路', '道路代码']
+  /** 短信倒计时句柄 */
+  private smsTimer: number = -1
 
   /** 登录表单：手机号 / 密码 / 图形验证码。密码只在提交时用一次，不落盘。 */
   @State private loginMobile: string = ''
@@ -92,6 +100,9 @@ struct PermitApplyPage {
     this.consent = bjzRenewService.isServiceConsentGranted()
     this.autoRenew = bjzRenewService.isAutoRenewEnabled()
     this.refreshAfterCheck()
+    if (!this.consent || this.sessionState !== BjzSessionState.ACTIVE) {
+      this.ensureCaptcha()
+    }
   }
 
   private refreshAfterCheck(): void {
@@ -124,28 +135,64 @@ struct PermitApplyPage {
     }
   }
 
-  private authorize(): void {
-    if (this.renewing || this.showWeb || !this.ready) {
-      return
+  /** 首次进入未授权态时取一张验证码；已有图就不重复请求 */
+  private ensureCaptcha(): void {
+    if (this.captchaUri === '' && !this.captchaLoading && !this.renewing) {
+      this.refreshCaptcha()
     }
-    this.tip = ''
-    this.loginError = ''
-    this.showWeb = true
-    this.refreshCaptcha()
   }
 
-  private cancelAuthorization(): void {
-    if (this.showWeb) {
-      this.showWeb = false
-      this.loginPassword = ''
-      this.loginCaptcha = ''
-      this.tip = '已取消登录'
+  /** 短信重发倒计时 */
+  private startCountdown(): void {
+    this.stopCountdown()
+    this.smsCountdown = 60
+    this.smsTimer = setInterval((): void => {
+      this.smsCountdown = this.smsCountdown - 1
+      if (this.smsCountdown <= 0) {
+        this.stopCountdown()
+      }
+    }, 1000)
+  }
+
+  private stopCountdown(): void {
+    if (this.smsTimer !== -1) {
+      clearInterval(this.smsTimer)
+      this.smsTimer = -1
     }
+    this.smsCountdown = 0
+  }
+
+  /** 发送登录短信（发短信前必须过图形验证码，官方用它挡机器刷短信） */
+  private async doSendSms(): Promise<void> {
+    if (this.smsSending || this.smsCountdown > 0 || this.renewing) {
+      return
+    }
+    const mobile: string = this.loginMobile.trim()
+    if (!/^1\d{10}$/.test(mobile)) {
+      this.loginError = '请输入 11 位手机号'
+      return
+    }
+    if (this.loginCaptcha.length !== 4) {
+      this.loginError = '请先输入 4 位图形验证码'
+      return
+    }
+    this.loginError = ''
+    this.smsSending = true
+    const result = await bjzLoginService.sendSmsCode(mobile, this.loginCaptcha)
+    this.smsSending = false
+    if (!result.ok) {
+      this.loginError = result.message
+      // 图形验证码用一次即失效，失败后换一张
+      this.refreshCaptcha()
+      return
+    }
+    this.startCountdown()
   }
 
   aboutToDisappear(): void {
-    this.showWeb = false
+    this.stopCountdown()
     this.loginPassword = ''
+    this.smsCode = ''
   }
 
   /**
@@ -190,17 +237,28 @@ struct PermitApplyPage {
       this.loginError = '请输入 11 位手机号'
       return
     }
-    if (this.loginPassword.length < 8) {
-      this.loginError = '请输入北京通账号密码'
-      return
-    }
-    if (this.loginCaptcha.length !== 4) {
-      this.loginError = '请输入 4 位图形验证码'
+    const byPassword: boolean = this.loginMode === 'password'
+    if (byPassword) {
+      if (this.loginPassword.length < 8) {
+        this.loginError = '请输入北京通账号密码'
+        return
+      }
+      if (this.loginCaptcha.length !== 4) {
+        this.loginError = '请输入 4 位图形验证码'
+        return
+      }
+    } else if (this.smsCode.length < 4) {
+      this.loginError = '请输入短信验证码'
       return
     }
     this.loginError = ''
     this.renewing = true
-    const result: BjzLoginResult = await bjzLoginService.login(mobile, this.loginPassword, this.loginCaptcha)
+    let result: BjzLoginResult = { ok: false, token: '', failure: BjzLoginFailure.UNKNOWN, message: '' }
+    if (byPassword) {
+      result = await bjzLoginService.login(mobile, this.loginPassword, this.loginCaptcha)
+    } else {
+      result = await bjzLoginService.loginBySms(mobile, this.smsCode)
+    }
     if (!result.ok) {
       this.renewing = false
       this.loginError = result.message
@@ -210,10 +268,11 @@ struct PermitApplyPage {
       }
       return
     }
-    // 密码与验证码用完即清，不等页面销毁
+    // 密码、图形码、短信码用完即清，不等页面销毁
     this.loginPassword = ''
     this.loginCaptcha = ''
-    this.showWeb = false
+    this.smsCode = ''
+    this.stopCountdown()
     await this.completeAuthorization(result.token)
   }
 
@@ -465,43 +524,59 @@ struct PermitApplyPage {
     .width('100%')
     .height('100%')
     .backgroundColor(COLOR_PAGE_BACKGROUND)
-    .bindSheet(this.showWeb, this.LoginSheet(), {
-      height: '62%', showClose: false, dragBar: false,
-      onWillDisappear: (): void => { this.cancelAuthorization() }
-    })
   }
 
   /**
-   * 北京通登录：只保留账号、密码、图形验证码三个输入框和登录按钮。
+   * 登录表单：账号密码 / 短信验证码两种方式，直接做在页面里。
    *
-   * 【为什么不再内嵌官方页面】用户只想知道"填三个框就能登录"，
-   * 官方页面里的政策公告、帮助入口、验证码换图都要额外认知成本。
-   * 代价是密码会经过本应用进程——所以这里只做一次登录，
-   * 密码不落盘、不进日志、提交后立刻清空，应用保存的只有登录凭证。
+   * 【为什么不做弹层】弹层把"填几个框"变成一次额外的心智跳转：
+   * 用户要先理解"这是另一个页面"，填完还要等它关掉；页面内联后，
+   * 登录成功与否直接反映在下方的车辆卡片上。
+   *
+   * 【密码安全】密码只在提交那一刻存在于内存，提交后立刻清空，
+   * 不落盘、不进日志，应用保存的只有登录凭证。
    */
   @Builder
-  LoginSheet() {
-    Column() {
+  LoginForm() {
+    Column({ space: 12 }) {
+      // 登录方式切换：账号密码 / 短信验证码
       Row() {
-        Text('登录北京通账号')
-          .fontSize(TEXT_BODY)
-          .fontWeight(FontWeight.Medium)
-          .fontColor(COLOR_TEXT_PRIMARY)
-          .layoutWeight(1)
-        Text('取消')
+        Text('账号密码登录')
           .fontSize(TEXT_CAPTION)
-          .fontColor(COLOR_TEXT_SECONDARY)
-          .padding({ left: 12, top: 8, bottom: 8 })
+          .fontColor(this.loginMode === 'password' ? COLOR_TEXT_PRIMARY : COLOR_TEXT_SECONDARY)
+          .fontWeight(this.loginMode === 'password' ? FontWeight.Medium : FontWeight.Normal)
+          .textAlign(TextAlign.Center)
+          .layoutWeight(1)
+          .height(34)
+          .borderRadius(15)
+          .backgroundColor(this.loginMode === 'password' ? COLOR_CARD_BACKGROUND : Color.Transparent)
           .onClick((): void => {
-            this.cancelAuthorization()
+            if (this.loginMode !== 'password') {
+              this.loginMode = 'password'
+              this.loginError = ''
+            }
+          })
+        Text('验证码登录')
+          .fontSize(TEXT_CAPTION)
+          .fontColor(this.loginMode === 'sms' ? COLOR_TEXT_PRIMARY : COLOR_TEXT_SECONDARY)
+          .fontWeight(this.loginMode === 'sms' ? FontWeight.Medium : FontWeight.Normal)
+          .textAlign(TextAlign.Center)
+          .layoutWeight(1)
+          .height(34)
+          .borderRadius(15)
+          .backgroundColor(this.loginMode === 'sms' ? COLOR_CARD_BACKGROUND : Color.Transparent)
+          .onClick((): void => {
+            if (this.loginMode !== 'sms') {
+              this.loginMode = 'sms'
+              this.loginError = ''
+            }
           })
       }
       .width('100%')
-      .padding({ left: SPACE_PAGE_PADDING, right: SPACE_PAGE_PADDING, top: 10, bottom: 10 })
+      .padding(3)
+      .borderRadius(18)
+      .backgroundColor(COLOR_BUTTON_BACKGROUND)
 
-      Divider().color(COLOR_DIVIDER)
-
-      Column({ space: 12 }) {
         TextInput({ text: this.loginMobile, placeholder: '手机号' })
           .type(InputType.PhoneNumber)
           .maxLength(11)
@@ -511,14 +586,16 @@ struct PermitApplyPage {
             this.loginMobile = value
           })
 
-        TextInput({ text: this.loginPassword, placeholder: '密码' })
-          .type(InputType.Password)
-          .maxLength(20)
-          .height(46)
-          .fontSize(TEXT_BODY)
-          .onChange((value: string): void => {
-            this.loginPassword = value
-          })
+        if (this.loginMode === 'password') {
+          TextInput({ text: this.loginPassword, placeholder: '密码' })
+            .type(InputType.Password)
+            .maxLength(20)
+            .height(46)
+            .fontSize(TEXT_BODY)
+            .onChange((value: string): void => {
+              this.loginPassword = value
+            })
+        }
 
         Row({ space: 10 }) {
           TextInput({ text: this.loginCaptcha, placeholder: '图形验证码' })
@@ -554,6 +631,32 @@ struct PermitApplyPage {
         }
         .width('100%')
 
+        if (this.loginMode === 'sms') {
+          Row({ space: 10 }) {
+            TextInput({ text: this.smsCode, placeholder: '短信验证码' })
+              .type(InputType.Number)
+              .maxLength(6)
+              .height(46)
+              .fontSize(TEXT_BODY)
+              .layoutWeight(1)
+              .onChange((value: string): void => {
+                this.smsCode = value
+              })
+            Button(this.smsCountdown > 0 ? this.smsCountdown + 's' : (this.smsSending ? '发送中' : '获取验证码'))
+              .fontSize(TEXT_CAPTION_SMALL)
+              .fontColor(this.smsCountdown > 0 ? COLOR_TEXT_MUTED : COLOR_ACCENT)
+              .backgroundColor(COLOR_BUTTON_BACKGROUND)
+              .height(46)
+              .width(108)
+              .borderRadius(6)
+              .enabled(this.smsCountdown === 0 && !this.smsSending && !this.renewing)
+              .onClick((): void => {
+                this.doSendSms()
+              })
+          }
+          .width('100%')
+        }
+
         if (this.loginError !== '') {
           Text(this.loginError)
             .fontSize(TEXT_CAPTION_SMALL)
@@ -573,18 +676,15 @@ struct PermitApplyPage {
             this.doLogin()
           })
 
-        Text('账号密码只用于本次登录，应用不保存；登录后仅保留凭证，用于查询车辆证件和自动续办。')
+        Text(this.loginMode === 'password'
+          ? '账号密码只用于本次登录，应用不保存；登录后仅保留凭证，用于查询车辆证件和自动续办。'
+          : '短信验证码由北京通发送，应用只提交验证码换取登录凭证，不保存密码。')
           .fontSize(TEXT_CAPTION_SMALL)
           .fontColor(COLOR_TEXT_MUTED)
           .lineHeight(17)
           .width('100%')
-      }
-      .width('100%')
-      .padding({ left: SPACE_PAGE_PADDING, right: SPACE_PAGE_PADDING, top: 18, bottom: 18 })
-      .alignItems(HorizontalAlign.Start)
     }
     .width('100%')
-    .height('100%')
     .alignItems(HorizontalAlign.Start)
   }
 
@@ -648,24 +748,11 @@ struct PermitApplyPage {
         .width('100%')
         .margin({ top: 14 })
 
-      Button(this.renewing ? '正在处理…' : '登录北京通账号')
-        .enabled(!this.renewing && !this.showWeb)
-        .fontSize(TEXT_BODY)
-        .fontColor(Color.White)
-        .backgroundColor(COLOR_ACCENT)
-        .height(46)
-        .width('100%')
-        .borderRadius(SIZE_BUTTON_RADIUS)
-        .margin({ top: 14 })
-        .onClick((): void => {
-          this.authorize()
-        })
-
-      Text('账号密码只用于登录，应用不保存，仅保留登录凭证')
-        .fontSize(TEXT_CAPTION_SMALL)
-        .fontColor(COLOR_TEXT_MUTED)
-        .width('100%')
-        .margin({ top: 8 })
+      Column() {
+        this.LoginForm()
+      }
+      .width('100%')
+      .margin({ top: 16 })
     }
     .width(CARD_WIDTH)
     .padding(SPACE_CARD_PADDING)

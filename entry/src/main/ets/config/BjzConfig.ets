@@ -59,6 +59,18 @@ export const BJZ_SOURCE: string = '8724a2428c3f47358741f978fd082810'
 export const BJZ_LOGIN_URL: string =
   `${BJZ_AUTH_BASE}/renzheng/open/m/login/goUserLogin?client_id=${BJZ_CLIENT_ID}`
 
+/** 账号密码登录 */
+export const BJZ_PATH_LOGIN_BY_PWD: string = '/renzheng/inner/m/login/doUserLoginByPwd'
+
+/** 发送登录短信验证码（注意没有 /login/ 这一段） */
+export const BJZ_PATH_SEND_SMS: string = '/renzheng/inner/m/sendSmsBeforeLogin'
+
+/** 短信验证码登录 */
+export const BJZ_PATH_LOGIN_BY_SMS: string = '/renzheng/inner/m/login/doUserLoginBySms'
+
+/** 图形验证码 */
+export const BJZ_PATH_CAPTCHA: string = '/renzheng/common/generateCaptcha'
+
 // ============================================================
 // 三、接口路径
 // ============================================================
