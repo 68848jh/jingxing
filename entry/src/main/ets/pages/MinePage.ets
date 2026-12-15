@@ -731,10 +731,12 @@ export struct MinePage {
               Row() {
                 Row() {
                   if (this.agreementAccepted) {
-                    Text('✓')
-                      .fontSize(TEXT_CAPTION)
-                      .fontColor(COLOR_TEXT_ON_COLOR)
+                    // 字符 ✓ 的基线偏移会把它挤出 24vp 圆框（与 RoutePanel 同一教训），
+                    // 用系统符号 checkmark，居中由容器保证
+                    SymbolGlyph($r('sys.symbol.checkmark'))
+                      .fontSize(12)
                       .fontWeight(FontWeight.Bold)
+                      .fontColor([COLOR_TEXT_ON_COLOR])
                   }
                 }
                 .width(SIZE_ICON)
