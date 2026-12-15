@@ -14,7 +14,7 @@ import { BusinessError } from '@kit.BasicServicesKit'
 import { MapPage } from './MapPage'
 import { FavoritesPage } from './FavoritesPage'
 import { MinePage } from './MinePage'
-import { HdsTabs } from '@kit.UIDesignKit'
+import { HdsTabs, hdsMaterial, HdsTabsFloatingStyle } from '@kit.UIDesignKit'
 import { PrivacyConsentDialog } from '../components/PrivacyConsentDialog'
 import {
   COLOR_ACCENT,
@@ -51,6 +51,18 @@ const TAB_MINE: number = 2
 
 /** 底部导航栏高度（vp）：图标行 + 标签行 */
 const NAV_BAR_HEIGHT: number = 64
+
+/** HdsTabs 底栏浮动材质：胶囊悬浮 + 系统沉浸玻璃（液态玻璃观感） */
+const FLOATING_STYLE: HdsTabsFloatingStyle = {
+  barWidth: { smallWidth: 280, mediumWidth: 300, largeWidth: 340 },
+  barSideMargin: 16,
+  barBottomMargin: 8,
+  barOpacity: 0.9,
+  systemMaterialEffect: {
+    materialType: hdsMaterial.MaterialType.IMMERSIVE,
+    materialLevel: hdsMaterial.MaterialLevel.EXQUISITE
+  }
+}
 
 @Entry
 @Component
@@ -335,6 +347,8 @@ struct Index {
       // 底栏高度固定：内容区 = 100% - 64，首帧即确定（避免 MapPage 画布高度二次变化）
       .barHeight(NAV_BAR_HEIGHT)
       .barBackgroundColor(COLOR_NAV_BACKGROUND)
+      // 液态玻璃：浮动胶囊底栏 + HDS 系统沉浸材质（IMMERSIVE 最高档）
+      .barFloatingStyle(FLOATING_STYLE)
       // 点击底栏统一走 switchTab（清搜索词等副作用）；onChange 只同步状态
       .onTabBarClick((index: number) => {
         this.switchTab(index)
