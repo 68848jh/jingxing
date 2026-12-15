@@ -868,9 +868,12 @@ export struct MinePage {
               Text(this.currentModeLabel())
                 .fontSize(TEXT_CAPTION_SMALL)
                 .fontColor(COLOR_ACCENT)
-              Text(this.modeExpanded ? '⌃' : '⌄')
-                .fontSize(TEXT_CAPTION)
-                .fontColor(COLOR_TEXT_MUTED)
+              // 用系统符号而不是字符箭头：⌄ 字形基线与文字不一致，视觉上偏下
+              SymbolGlyph($r(this.modeExpanded
+                ? 'sys.symbol.chevron_up'
+                : 'sys.symbol.chevron_down'))
+                .fontSize(12)
+                .fontColor([COLOR_TEXT_MUTED])
                 .margin({ left: 6 })
             }
             .width('100%')
