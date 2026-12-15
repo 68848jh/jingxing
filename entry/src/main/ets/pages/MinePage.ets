@@ -114,6 +114,8 @@ export struct MinePage {
 
   /** 头像网络加载失败：回退到色块头像，不显示破图 */
   @State private avatarLoadFailed: boolean = false
+  /** 路线规划模式卡是否展开（默认收起，只显示当前档位） */
+  @State private modeExpanded: boolean = false
 
   /** 「完善头像昵称」授权进行中，防连点 */
   @State private profileLoading: boolean = false
@@ -849,76 +851,107 @@ export struct MinePage {
         // 不拿一整块偏好设置挡住登录入口。
         if (this.hwAccountLoggedIn) {
           Column() {
-            this.SectionTitle({ title: '路线规划模式', trailing: this.currentModeLabel() })
-
-            Text('三档都避开在拍点位，区别只在绕多远；切换后立即重算。')
-              .fontSize(TEXT_CAPTION_SMALL)
-              .fontColor(COLOR_TEXT_SECONDARY)
-              .margin({ top: 8 })
-              .width('100%')
-
-            // 三档并排分段控件：同一屏里横向比较，比竖排三行"标题+说明"省一半高度，
-            // 也不用读三遍几乎一样的句子。
-            Row({ space: 6 }) {
-              ForEach(ROUTE_MODE_SPECS, (spec: RouteModeSpec) => {
-                Column() {
-                  // 档位定位词（稳 / 衡 / 快）：竖排读不出三档的关系，它负责把轴画出来
-                  Text(this.modePosition(spec.value))
-                    .fontSize(TEXT_NAV)
-                    .fontColor(spec.value === this.routePlanMode ? COLOR_ACCENT : COLOR_TEXT_MUTED)
-                    .opacity(spec.value === this.routePlanMode ? 0.9 : 0.7)
-
-                  Text(spec.label)
-                    .fontSize(TEXT_CAPTION)
-                    .fontColor(spec.value === this.routePlanMode ? COLOR_ACCENT : COLOR_TEXT_PRIMARY)
-                    .fontWeight(spec.value === this.routePlanMode ? FontWeight.Bold : FontWeight.Normal)
-                    .maxLines(1)
-                    .margin({ top: 1 })
-
-                  // 距离用"≈"：minClearM 是"愿意绕多远"的偏好而非失败门槛（见 Service 注释）
-                  Text('≈' + spec.minClearM + 'm')
-                    .fontSize(TEXT_NAV)
-                    .fontColor(spec.value === this.routePlanMode ? COLOR_ACCENT : COLOR_TEXT_MUTED)
-                    .maxLines(1)
-                    .margin({ top: 2 })
-                }
-                .layoutWeight(1)
-                .height(MODE_TAB_HEIGHT)
-                .justifyContent(FlexAlign.Center)
-                .borderRadius(SIZE_BUTTON_RADIUS)
-                .backgroundColor(spec.value === this.routePlanMode ? COLOR_ACCENT_FILL : COLOR_BUTTON_BACKGROUND)
-                .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
-                .onClick(() => {
-                  this.selectMode(spec.value)
-                })
-              }, (spec: RouteModeSpec) => spec.value)
+            // 折叠头：整行可点（40vp 热区），右侧显示当前档位 + 箭头。
+            // 收起时卡片只有一行，把位置让给更常看的进京证/设置入口。
+            Row() {
+              Rect()
+                .width(3)
+                .height(14)
+                .fill(COLOR_ACCENT)
+                .radius(2)
+                .margin({ right: 8 })
+              Text('路线规划模式')
+                .fontSize(TEXT_CARD_TITLE)
+                .fontWeight(FontWeight.Bold)
+                .fontColor(COLOR_TEXT_PRIMARY)
+              Blank()
+              Text(this.currentModeLabel())
+                .fontSize(TEXT_CAPTION_SMALL)
+                .fontColor(COLOR_ACCENT)
+              Text(this.modeExpanded ? '⌃' : '⌄')
+                .fontSize(TEXT_CAPTION)
+                .fontColor(COLOR_TEXT_MUTED)
+                .margin({ left: 6 })
             }
             .width('100%')
-            .margin({ top: 12 })
+            .height(SIZE_ICON_TOUCH)
+            .alignItems(VerticalAlign.Center)
+            .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.98 })
+            .onClick(() => {
+              this.modeExpanded = !this.modeExpanded
+            })
 
-            // 选中档单独一段说明：竖排时它挂在条目底下，现在收到下面成一张"当前选择"卡，
-            // 切换时内容原地换，用户不用来回扫三行找自己选中的是哪条。
-            Column() {
-              Text(routeModeSpec(this.routePlanMode).summary)
-                .fontSize(TEXT_CAPTION)
-                .fontColor(COLOR_TEXT_PRIMARY)
-                .fontWeight(FontWeight.Medium)
-                .width('100%')
+            if (this.modeExpanded) {
 
-              // 详细说明沿用 spec.detail：讲清"会得到什么样的路线"，比自拟文案更准
-              Text(routeModeSpec(this.routePlanMode).detail)
+              Text('三档都避开在拍点位，区别只在绕多远；切换后立即重算。')
                 .fontSize(TEXT_CAPTION_SMALL)
                 .fontColor(COLOR_TEXT_SECONDARY)
-                .lineHeight(18)
-                .margin({ top: 4 })
+                .margin({ top: 8 })
                 .width('100%')
+
+              // 三档并排分段控件：同一屏里横向比较，比竖排三行"标题+说明"省一半高度，
+              // 也不用读三遍几乎一样的句子。
+              Row({ space: 6 }) {
+                ForEach(ROUTE_MODE_SPECS, (spec: RouteModeSpec) => {
+                  Column() {
+                    // 档位定位词（稳 / 衡 / 快）：竖排读不出三档的关系，它负责把轴画出来
+                    Text(this.modePosition(spec.value))
+                      .fontSize(TEXT_NAV)
+                      .fontColor(spec.value === this.routePlanMode ? COLOR_ACCENT : COLOR_TEXT_MUTED)
+                      .opacity(spec.value === this.routePlanMode ? 0.9 : 0.7)
+
+                    Text(spec.label)
+                      .fontSize(TEXT_CAPTION)
+                      .fontColor(spec.value === this.routePlanMode ? COLOR_ACCENT : COLOR_TEXT_PRIMARY)
+                      .fontWeight(spec.value === this.routePlanMode ? FontWeight.Bold : FontWeight.Normal)
+                      .maxLines(1)
+                      .margin({ top: 1 })
+
+                    // 距离用"≈"：minClearM 是"愿意绕多远"的偏好而非失败门槛（见 Service 注释）
+                    Text('≈' + spec.minClearM + 'm')
+                      .fontSize(TEXT_NAV)
+                      .fontColor(spec.value === this.routePlanMode ? COLOR_ACCENT : COLOR_TEXT_MUTED)
+                      .maxLines(1)
+                      .margin({ top: 2 })
+                  }
+                  .layoutWeight(1)
+                  .height(MODE_TAB_HEIGHT)
+                  .justifyContent(FlexAlign.Center)
+                  .borderRadius(SIZE_BUTTON_RADIUS)
+                  .backgroundColor(spec.value === this.routePlanMode ? COLOR_ACCENT_FILL : COLOR_BUTTON_BACKGROUND)
+                  .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+                  .onClick(() => {
+                    this.selectMode(spec.value)
+                  })
+                }, (spec: RouteModeSpec) => spec.value)
+              }
+              .width('100%')
+              .margin({ top: 12 })
+
+              // 选中档单独一段说明：竖排时它挂在条目底下，现在收到下面成一张"当前选择"卡，
+              // 切换时内容原地换，用户不用来回扫三行找自己选中的是哪条。
+              Column() {
+                Text(routeModeSpec(this.routePlanMode).summary)
+                  .fontSize(TEXT_CAPTION)
+                  .fontColor(COLOR_TEXT_PRIMARY)
+                  .fontWeight(FontWeight.Medium)
+                  .width('100%')
+
+                // 详细说明沿用 spec.detail：讲清"会得到什么样的路线"，比自拟文案更准
+                Text(routeModeSpec(this.routePlanMode).detail)
+                  .fontSize(TEXT_CAPTION_SMALL)
+                  .fontColor(COLOR_TEXT_SECONDARY)
+                  .lineHeight(18)
+                  .margin({ top: 4 })
+                  .width('100%')
+              }
+              .width('100%')
+              .alignItems(HorizontalAlign.Start)
+              .padding({ left: 12, right: 12, top: 10, bottom: 10 })
+              .margin({ top: 10 })
+              .borderRadius(SIZE_BUTTON_RADIUS - 2)
+              .backgroundColor(COLOR_BUTTON_BACKGROUND)
             }
-            .width('100%')
-            .alignItems(HorizontalAlign.Start)
-            .padding({ left: 12, right: 12, top: 10, bottom: 10 })
-            .margin({ top: 10 })
-            .borderRadius(SIZE_BUTTON_RADIUS - 2)
-            .backgroundColor(COLOR_BUTTON_BACKGROUND)
           }
           .width(CARD_WIDTH)
           .padding(SPACE_CARD_PADDING)
