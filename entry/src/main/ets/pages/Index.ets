@@ -14,9 +14,16 @@ import { BusinessError } from '@kit.BasicServicesKit'
 import { MapPage } from './MapPage'
 import { FavoritesPage } from './FavoritesPage'
 import { MinePage } from './MinePage'
-import { BottomNavigation } from '../components/BottomNavigation'
+import { HdsTabs } from '@kit.UIDesignKit'
 import { PrivacyConsentDialog } from '../components/PrivacyConsentDialog'
-import { COLOR_PAGE_BACKGROUND } from '../utils/AppTheme'
+import {
+  COLOR_ACCENT,
+  COLOR_NAV_BACKGROUND,
+  COLOR_PAGE_BACKGROUND,
+  COLOR_TEXT_NAV_INACTIVE,
+  SIZE_NAV_ICON,
+  TEXT_NAV
+} from '../utils/AppTheme'
 import { privacyConsentService } from '../services/PrivacyConsentService'
 import { favoriteService } from '../services/FavoriteService'
 import { cameraShotService } from '../services/CameraShotService'
@@ -41,6 +48,9 @@ import {
 const TAB_MAP: number = 0
 const TAB_FAVORITES: number = 1
 const TAB_MINE: number = 2
+
+/** 底部导航栏高度（vp）：图标行 + 标签行 */
+const NAV_BAR_HEIGHT: number = 64
 
 @Entry
 @Component
@@ -263,6 +273,27 @@ struct Index {
     this.selectedTab = index
   }
 
+  /** 底部导航项（HdsTabs 的 tabBar 自定义内容）：图标 + 标签，选中态用主题色 */
+  @Builder
+  BottomTab(index: number, icon: string, label: string) {
+    Column() {
+      Text(icon)
+        .fontSize(SIZE_NAV_ICON)
+        .fontColor(this.selectedTab === index ? COLOR_ACCENT : COLOR_TEXT_NAV_INACTIVE)
+
+      Text(label)
+        .fontSize(TEXT_NAV)
+        .fontColor(this.selectedTab === index ? COLOR_ACCENT : COLOR_TEXT_NAV_INACTIVE)
+        .margin({ top: 3 })
+    }
+    .width('100%')
+    .height(NAV_BAR_HEIGHT)
+    .justifyContent(FlexAlign.Center)
+    .alignItems(HorizontalAlign.Center)
+    // 按压态：抬手第一帧就有回弹动画，不等业务逻辑跑完（应用市场点击响应时延口径）
+    .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
+  }
+
   build() {
     // 【Stack 叠加而不是 Column 分配】Tabs 必须拿到首帧就确定的高度。
     //
@@ -277,44 +308,42 @@ struct Index {
     // 底部导航浮在它上面；地图底部被导航栏遮住的那一条，由地图自身的
     // 底部内边距/图例让位逻辑处理，不影响画布尺寸。
     Stack({ alignContent: Alignment.Bottom }) {
-      Tabs({ index: this.selectedTab }) {
+      HdsTabs({ index: this.selectedTab }) {
         TabContent() {
           MapPage({ searchText: this.searchText })
         }
+        .tabBar(this.BottomTab(TAB_MAP, '⌖', '地图'))
 
         TabContent() {
           if (this.favoritesVisited) {
             FavoritesPage()
           }
         }
+        .tabBar(this.BottomTab(TAB_FAVORITES, '☆', '收藏'))
 
         TabContent() {
           if (this.mineVisited) {
             MinePage()
           }
         }
+        .tabBar(this.BottomTab(TAB_MINE, '●', '我的'))
       }
-      // 由 BottomNavigation 接管切换，用户不能左右滑动换页——
-      // 地图本身要横向拖动，滑动换页会和地图手势打架。
-      .barHeight(0)
+      // 用户不能左右滑动换页——地图本身要横向拖动，滑动换页会和地图手势打架。
+      .barPosition(BarPosition.End)
       .scrollable(false)
       .animationDuration(0)
+      // 底栏高度固定：内容区 = 100% - 64，首帧即确定（避免 MapPage 画布高度二次变化）
+      .barHeight(NAV_BAR_HEIGHT)
+      .barBackgroundColor(COLOR_NAV_BACKGROUND)
+      // 点击底栏统一走 switchTab（清搜索词等副作用）；onChange 只同步状态
+      .onTabBarClick((index: number) => {
+        this.switchTab(index)
+      })
       .onChange((index: number) => {
-        // 只同步状态，不在这里调 switchTab：switchTab 负责清空搜索词等副作用，
-        // 而它会再写一次 selectedTab，形成回环。清词逻辑统一放在 switchTab 里，
-        // 由 BottomNavigation 的点击触发。
         this.selectedTab = index
       })
-      // 高度 100%：父 Stack 撑满整页，这里首帧就是确定值，不再经过权重分配
       .width('100%')
       .height('100%')
-
-      BottomNavigation({
-        selectedTab: this.selectedTab,
-        onTabChange: (index: number) => {
-          this.switchTab(index)
-        }
-      })
 
       // 【隐私门禁】未同意前全屏盖住，底部导航也点不到。
       // 必须等 privacyReady：读盘完成前状态是 false，直接判断会误弹。

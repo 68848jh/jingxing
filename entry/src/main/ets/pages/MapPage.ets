@@ -352,7 +352,6 @@ const LEGEND_BAR_RESERVED: number = 62
  *
  * 【别改回外壳高度】安全区已经被 TabContent 扣过，再加会重复扣。
  */
-const BOTTOM_NAV_RESERVED: number = 59
 /**
  * 层级（zIndex）：地图全屏后所有 UI 都是浮在地图上的兄弟节点，
  * 而 MapComponent 内部自带一个铺满全屏的可点击容器，
@@ -3533,10 +3532,6 @@ export struct MapPage {
     //      没有提供位置接口（只有 setMyLocationControlsEnabled 开关），
     //      只能靠缩小地图控件的可用高度把它顶上去；
     //   2. BottomLegendBar 贴底对齐，也需要这段让位。
-    // 用根 Stack 的 padding 而不是给 MapComponent 加 margin：
-    // 子节点 height('100%') 拿到的是"父级扣完 padding 的确定尺寸"，
-    // 首帧就稳定，不会重新引入之前查过的"尺寸不确定"问题。
-    .padding({ bottom: BOTTOM_NAV_RESERVED })
     .backgroundColor(COLOR_PAGE_BACKGROUND)
   }
 
