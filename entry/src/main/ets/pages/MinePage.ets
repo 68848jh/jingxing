@@ -109,6 +109,8 @@ export struct MinePage {
   @StorageProp('hwAccountUnionId') hwUnionId: string = ''
   @StorageProp('hwAccountNickName') hwNickName: string = ''
   @StorageProp('hwAccountAvatarUrl') hwAvatarUrl: string = ''
+  /** 进京证会话状态（none/active/expired，BjzSessionService 广播）：入口描述随它变 */
+  @StorageProp('bjzSessionState') bjzSessionState: string = 'none'
 
   /** 头像网络加载失败：回退到色块头像，不显示破图 */
   @State private avatarLoadFailed: boolean = false
@@ -794,7 +796,7 @@ export struct MinePage {
             // Account Kit 的语义是——本机华为账号已登录、且该账号之前授权过本应用，
             // 点击即返回凭证，系统不弹确认框；而且这份授权由系统按应用记着，
             // 卸载重装也不会让系统重新问一次。不写清这句，用户点完会怀疑登错了账号。
-            Text('将使用本机华为账号一键授权，不再弹确认框；换账号请到系统设置。')
+            Text('一键授权登录，不再弹确认框，本应用不获取账号密码；换账号请到系统设置。')
               .fontSize(TEXT_CAPTION_SMALL)
               .fontColor(COLOR_TEXT_MUTED)
               .width('100%')
@@ -831,23 +833,9 @@ export struct MinePage {
                 color: this.silentLoginConfigBroken ? COLOR_STATUS_ERROR : Color.Transparent
               })
           }
-          // 未登录时路线模式不显示，这里补一句说明它的去向，
-          // 免得用户以为"模式选择不见了"。
-          if (!this.hwAccountLoggedIn) {
-            Text('登录后可设置路线规划模式。')
-              .fontSize(TEXT_CAPTION_SMALL)
-              .fontColor(COLOR_TEXT_MUTED)
-              .width('100%')
-              .margin({ top: 12 })
-          }
-          // 未登录时补一条：登录走的是华为账号授权，本应用拿不到你的密码
-          if (!this.hwAccountLoggedIn) {
-            Text('不会获取你的账号密码。')
-              .fontSize(TEXT_CAPTION_SMALL)
-              .fontColor(COLOR_TEXT_MUTED)
-              .width('100%')
-              .margin({ top: 6 })
-          }
+          // 【为什么不再逐条写"模式在登录后""不拿密码"】副标题已经说了"登录后可使用
+          // 路线规划与导航"，按钮旁的一行合并说明覆盖了授权机制与隐私底线；
+          // 三四条灰字堆在卡片底部只会稀释真正要读的那一句。
         }
         .width(CARD_WIDTH)
         .padding(SPACE_CARD_PADDING)
@@ -951,7 +939,9 @@ export struct MinePage {
         Column() {
           SettingItem({
             title: '进京证',
-            description: '六环外首次申请与自动续办',
+            description: this.bjzSessionState === 'active'
+              ? '已授权 · 六环外首次申请与自动续办'
+              : '六环外首次申请与自动续办',
             icon: $r('sys.symbol.car'),
             onItemClick: (): void => {
               this.openPermit()
