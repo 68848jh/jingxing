@@ -1,5 +1,5 @@
 import { AbilityConstant, ConfigurationConstant, UIAbility, Want } from '@kit.AbilityKit'
-import { window, display } from '@kit.ArkUI'
+import { window } from '@kit.ArkUI'
 import { makeLogger } from '../utils/AppLog'
 import { diagFlush, initDiag } from '../utils/DiagnosticLog'
 import { startCrashWatch } from '../utils/CrashGuard'
@@ -31,26 +31,6 @@ export default class EntryAbility extends UIAbility {
 
   onWindowStageCreate(windowStage: window.WindowStage): void {
     log.i('onWindowStageCreate')
-
-    // 二级页 HDS 沉浸式标题栏的内容预留 = 状态栏真实高度 + MINI 标题栏(56vp)。
-    // 硬编码在不同挖孔屏上不准（真机状态栏明显高于模拟器），这里取系统真实值
-    // 写 AppStorage，页面用 @StorageProp 响应式读取。
-    try {
-      windowStage.getMainWindow((err, win) => {
-        if (err) {
-          log.e('main window failed: ' + String(err.code))
-          return
-        }
-        const area = win.getWindowAvoidArea(window.AvoidAreaType.TYPE_SYSTEM)
-        const density = display.getDefaultDisplaySync().densityPixels
-        const topVp = Math.round(area.topRect.height / density)
-        AppStorage.setOrCreate<number>('statusBarVp', topVp)
-        log.i('status bar vp=' + String(topVp))
-      })
-    } catch (err) {
-      const e = err as Error
-      log.e('status bar measure failed: ' + String(e.message))
-    }
 
     windowStage.loadContent('pages/Index', (err) => {
       if (err.code) {

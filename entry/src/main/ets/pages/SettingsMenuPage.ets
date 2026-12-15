@@ -324,9 +324,6 @@ struct SettingsMenuPage {
 
   private pageInfos: NavPathStack = new NavPathStack()
 
-  /** 状态栏真实高度（vp），EntryAbility 在窗口创建时写入 */
-  @StorageProp('statusBarVp') statusBarVp: number = 0
-
   build() {
     HdsNavigation(this.pageInfos) {
       Column() {
@@ -404,7 +401,7 @@ struct SettingsMenuPage {
         .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true })
       }
       // 预留 HDS MINI 标题栏高度：独立使用 Hds 容器时内容不会自动避让标题栏
-      .padding({ top: this.statusBarVp + 56 })
+      .padding({ top: 56 })
       .width('100%')
       .height('100%')
       .backgroundColor(COLOR_PAGE_BACKGROUND)
