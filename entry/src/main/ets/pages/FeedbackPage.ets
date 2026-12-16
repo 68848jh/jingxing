@@ -44,8 +44,11 @@ import {
   COLOR_TEXT_ON_COLOR,
   COLOR_TEXT_PRIMARY,
   COLOR_TEXT_SECONDARY,
+  HDS_GLASS_TITLE_BAR_STYLE,
+  SIZE_BOTTOM_GESTURE_SAFE_AREA,
   SIZE_BUTTON_RADIUS,
   SIZE_CARD_RADIUS,
+  SIZE_HDS_MINI_TITLE_BAR,
   SIZE_ICON_TOUCH,
   SPACE_PAGE_PADDING,
   TEXT_BUTTON,
@@ -504,11 +507,13 @@ struct FeedbackPage {
     .width('100%')
   }
 
+  private pageScroller: Scroller = new Scroller()
+
   build() {
     HdsNavDestination() {
       Column() {
 
-        Scroll() {
+        Scroll(this.pageScroller) {
           Column() {
             this.TabBar()
 
@@ -682,12 +687,18 @@ struct FeedbackPage {
             }
           }
           .width('100%')
-          .padding({ left: SPACE_PAGE_PADDING, right: SPACE_PAGE_PADDING, top: 8 })
+          .padding({
+            left: SPACE_PAGE_PADDING,
+            right: SPACE_PAGE_PADDING,
+            top: SIZE_HDS_MINI_TITLE_BAR + 8,
+            bottom: this.tab === 'community' ? SIZE_BOTTOM_GESTURE_SAFE_AREA : 0
+          })
         }
         .layoutWeight(1)
         .scrollBar(BarState.Off)
         .align(Alignment.Top)
         .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true })
+        .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.BOTTOM])
 
         // ==================== 底部操作（仅反馈段） ====================
         // 固定在底部：描述写长了也要能一眼看到主按钮，不用滚到最底下找
@@ -730,19 +741,25 @@ struct FeedbackPage {
                 })
             }
             .width('100%')
-            .padding({ left: SPACE_PAGE_PADDING, right: SPACE_PAGE_PADDING, top: 10, bottom: 10 })
+            .padding({
+              left: SPACE_PAGE_PADDING,
+              right: SPACE_PAGE_PADDING,
+              top: 10,
+              bottom: 10 + SIZE_BOTTOM_GESTURE_SAFE_AREA
+            })
           }
           .width('100%')
           .backgroundColor(COLOR_PAGE_BACKGROUND)
+          .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.BOTTOM])
         }
       }
-      // 预留 HDS MINI 标题栏高度：独立使用 Hds 容器时内容不会自动避让标题栏
-      .padding({ top: 56 })
       .width('100%')
       .height('100%')
       .backgroundColor(COLOR_PAGE_BACKGROUND)
+      .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.BOTTOM])
     }
     .titleBar({
+      style: HDS_GLASS_TITLE_BAR_STYLE,
       content: {
         title: { mainTitle: '反馈与交流' },
         backIcon: {
@@ -755,5 +772,9 @@ struct FeedbackPage {
       avoidLayoutSafeArea: false
     })
     .titleMode(HdsNavDestinationTitleMode.MINI)
+    .bindToScrollable([this.pageScroller])
+    .backgroundColor(COLOR_PAGE_BACKGROUND)
+    .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.BOTTOM])
+    .ignoreLayoutSafeArea([LayoutSafeAreaType.SYSTEM], [LayoutSafeAreaEdge.BOTTOM])
   }
 }

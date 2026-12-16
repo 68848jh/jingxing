@@ -18,13 +18,14 @@
 
 import {
   COLOR_ACCENT,
-  COLOR_CARD_BACKGROUND,
   COLOR_DIVIDER,
+  COLOR_GLASS_BORDER,
   COLOR_TEXT_MUTED,
   COLOR_TEXT_PRIMARY,
   COLOR_TEXT_SEARCH_ICON,
   COLOR_TEXT_SECONDARY,
-  SIZE_BUTTON_RADIUS,
+  GLASS_FLOAT_SHADOW,
+  SIZE_GLASS_BORDER_WIDTH,
   SIZE_INPUT_RADIUS,
   SIZE_SEARCH_HEIGHT,
   SIZE_ICON,
@@ -360,12 +361,16 @@ export struct SearchBar {
 
           Text('搜索')
             .fontSize(TEXT_CAPTION_SMALL)
-            .fontColor(COLOR_TEXT_MUTED)
+            .fontColor(COLOR_TEXT_PRIMARY)
         }
         .height(SIZE_ICON_TOUCH)
-        .padding({ left: 10, right: 12 })
-        .backgroundColor(COLOR_CARD_BACKGROUND)
-        .borderRadius(SIZE_BUTTON_RADIUS)
+        .padding({ left: 12, right: 14 })
+        .backgroundColor(Color.Transparent)
+        .backgroundBlurStyle(BlurStyle.COMPONENT_REGULAR)
+        .borderRadius(SIZE_ICON_TOUCH / 2)
+        .border({ width: SIZE_GLASS_BORDER_WIDTH, color: COLOR_GLASS_BORDER })
+        .shadow(GLASS_FLOAT_SHADOW)
+        .clip(true)
         // 整条胶囊垂直居中：图标是固定方框的几何图形，文字由字形撑开，
         // 两者在 Row 里按中心对齐即可，不用再去追字号基线。
         .alignItems(VerticalAlign.Center)
@@ -465,8 +470,12 @@ export struct SearchBar {
         .width('100%')
         .height(SIZE_SEARCH_HEIGHT)
         .padding({ left: 14, right: 14 })
-        .backgroundColor(COLOR_CARD_BACKGROUND)
-        .borderRadius(SIZE_INPUT_RADIUS)
+        .backgroundColor(Color.Transparent)
+        .backgroundBlurStyle(BlurStyle.COMPONENT_THICK)
+        .borderRadius(SIZE_SEARCH_HEIGHT / 2)
+        .border({ width: SIZE_GLASS_BORDER_WIDTH, color: COLOR_GLASS_BORDER })
+        .shadow(GLASS_FLOAT_SHADOW)
+        .clip(true)
         // 整行垂直居中：放大镜方框与输入框同高，容器居中即可对齐
         .alignItems(VerticalAlign.Center)
         // 点在框内空白处（图标外的内边距、行尾空白）也算"点搜索框"：
@@ -577,8 +586,12 @@ export struct SearchBar {
     // 【宽度只在流里写 100%】overlay 里的子组件按"最大约束"测量，
     // width('100%') 会铺满整屏而不是对齐输入框，所以 overlay 挂载时交给内容撑开。
     .width(this.panelAsOverlay ? undefined : '100%')
-    .backgroundColor(COLOR_CARD_BACKGROUND)
+    .backgroundColor(Color.Transparent)
+    .backgroundBlurStyle(BlurStyle.COMPONENT_THICK)
     .borderRadius(SIZE_INPUT_RADIUS)
+    .border({ width: SIZE_GLASS_BORDER_WIDTH, color: COLOR_GLASS_BORDER })
+    .shadow(GLASS_FLOAT_SHADOW)
+    .clip(true)
     .alignItems(HorizontalAlign.Start)
     // 【高度必须按内容收缩】overlay 的测量约束是整屏高，面板里的 Blank/Row
     // 默认会一起被拉伸，实测面板从 276px 一路撑到底变成 2377px，

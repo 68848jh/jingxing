@@ -40,8 +40,11 @@ import {
   COLOR_TEXT_MUTED,
   COLOR_TEXT_PRIMARY,
   COLOR_TEXT_SECONDARY,
+  HDS_GLASS_TITLE_BAR_STYLE,
+  SIZE_BOTTOM_GESTURE_SAFE_AREA,
   SIZE_BUTTON_RADIUS,
   SIZE_CARD_RADIUS,
+  SIZE_HDS_MINI_TITLE_BAR,
   SIZE_ICON_TOUCH,
   SPACE_PAGE_PADDING,
   SPACE_SECTION,
@@ -323,12 +326,13 @@ struct SettingsMenuPage {
 
 
   private pageInfos: NavPathStack = new NavPathStack()
+  private pageScroller: Scroller = new Scroller()
 
   build() {
     HdsNavigation(this.pageInfos) {
       Column() {
 
-        Scroll() {
+        Scroll(this.pageScroller) {
           Column() {
             this.AppCard()
 
@@ -393,20 +397,26 @@ struct SettingsMenuPage {
             .margin({ top: 4, bottom: 24 })
           }
           .width('100%')
-          .padding({ left: SPACE_PAGE_PADDING, right: SPACE_PAGE_PADDING, top: 8 })
+          .padding({
+            left: SPACE_PAGE_PADDING,
+            right: SPACE_PAGE_PADDING,
+            top: SIZE_HDS_MINI_TITLE_BAR + 8,
+            bottom: SIZE_BOTTOM_GESTURE_SAFE_AREA
+          })
         }
         .layoutWeight(1)
         .scrollBar(BarState.Off)
         .align(Alignment.Top)
         .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true })
+        .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.BOTTOM])
       }
-      // 预留 HDS MINI 标题栏高度：独立使用 Hds 容器时内容不会自动避让标题栏
-      .padding({ top: 56 })
       .width('100%')
       .height('100%')
       .backgroundColor(COLOR_PAGE_BACKGROUND)
+      .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.BOTTOM])
     }
     .titleBar({
+      style: HDS_GLASS_TITLE_BAR_STYLE,
       content: {
         title: { mainTitle: '设置' },
         backIcon: {
@@ -419,5 +429,9 @@ struct SettingsMenuPage {
       avoidLayoutSafeArea: false
     })
     .titleMode(HdsNavigationTitleMode.MINI)
+    .bindToScrollable([this.pageScroller])
+    .backgroundColor(COLOR_PAGE_BACKGROUND)
+    .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.BOTTOM])
+    .ignoreLayoutSafeArea([LayoutSafeAreaType.SYSTEM], [LayoutSafeAreaEdge.BOTTOM])
   }
 }

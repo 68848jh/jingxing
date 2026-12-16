@@ -26,6 +26,7 @@ import {
   COLOR_TEXT_SECONDARY,
   SIZE_BUTTON_RADIUS,
   SIZE_CARD_RADIUS,
+  SIZE_FLOATING_NAV_RESERVED,
   SPACE_PAGE_PADDING,
   TEXT_CAPTION,
   TEXT_CAPTION_SMALL
@@ -301,6 +302,7 @@ export struct RouteHistoryView {
           .width('100%')
           .layoutWeight(1)
           .scrollBar(BarState.Off)
+          .contentEndOffset(SIZE_FLOATING_NAV_RESERVED + 12)
           // 规划历史为空或不满一屏时也能拉出回弹：边界反馈是上架 UX 检测项
           .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true })
         }
@@ -316,7 +318,7 @@ export struct RouteHistoryView {
           .padding({ left: 16, right: 16, top: 10, bottom: 10 })
           .backgroundColor(COLOR_CARD_BACKGROUND)
           .borderRadius(SIZE_BUTTON_RADIUS)
-          .margin({ bottom: 24 })
+          .margin({ bottom: 24 + SIZE_FLOATING_NAV_RESERVED })
       }
     }
     .width('100%')

@@ -26,8 +26,11 @@ import {
   COLOR_TEXT_MUTED,
   COLOR_TEXT_PRIMARY,
   COLOR_TEXT_SECONDARY,
+  HDS_GLASS_TITLE_BAR_STYLE,
+  SIZE_BOTTOM_GESTURE_SAFE_AREA,
   SIZE_BUTTON_RADIUS,
   SIZE_CARD_RADIUS,
+  SIZE_HDS_MINI_TITLE_BAR,
   SPACE_CARD_PADDING,
   SPACE_PAGE_PADDING,
   SPACE_SECTION,
@@ -515,18 +518,20 @@ struct PermitApplyPage {
     return COLOR_TEXT_SECONDARY
   }
 
+  private pageScroller: Scroller = new Scroller()
+
   build() {
     HdsNavDestination() {
       Column() {
         this.Content()
       }
-      // 预留 HDS MINI 标题栏高度：独立使用 Hds 容器时内容不会自动避让标题栏
-      .padding({ top: 56 })
       .width('100%')
       .height('100%')
       .backgroundColor(COLOR_PAGE_BACKGROUND)
+      .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.BOTTOM])
     }
     .titleBar({
+      style: HDS_GLASS_TITLE_BAR_STYLE,
       content: {
         title: { mainTitle: '进京证' },
         backIcon: {
@@ -539,6 +544,10 @@ struct PermitApplyPage {
       avoidLayoutSafeArea: false
     })
     .titleMode(HdsNavDestinationTitleMode.MINI)
+    .bindToScrollable([this.pageScroller])
+    .backgroundColor(COLOR_PAGE_BACKGROUND)
+    .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.BOTTOM])
+    .ignoreLayoutSafeArea([LayoutSafeAreaType.SYSTEM], [LayoutSafeAreaEdge.BOTTOM])
   }
 
   /**
@@ -710,7 +719,7 @@ struct PermitApplyPage {
 
   @Builder
   Content() {
-    Scroll() {
+    Scroll(this.pageScroller) {
       Column() {
         if (!this.ready) {
           Text(this.initFailed ? '本地数据读取失败，已暂停办理，请重启后重试' : '正在读取本地设置…')
@@ -733,14 +742,15 @@ struct PermitApplyPage {
         this.FootNote()
       }
       .width('100%')
-      // 卡片是 calc 宽度（比屏窄 32vp），父列必须居中，否则整列贴左
+      // 卡片是 calc 宽度（比屏窄 32vp），父列必须居中，否则整列贴左；顶部预留标题栏高度以支持上滑穿透顶栏模糊，底部让开手势区
       .alignItems(HorizontalAlign.Center)
-      .padding({ bottom: 24 })
+      .padding({ top: SIZE_HDS_MINI_TITLE_BAR, bottom: 24 + SIZE_BOTTOM_GESTURE_SAFE_AREA })
     }
     .width('100%')
     .layoutWeight(1)
     .scrollBar(BarState.Off)
     .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true })
+    .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.BOTTOM])
   }
 
   /** 未授权态 */

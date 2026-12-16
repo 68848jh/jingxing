@@ -12,10 +12,11 @@
 import { CAMERA_FILTERS, CameraFilterKind, cameraFilterLabel } from '../models/MapDataSource'
 import {
   COLOR_ACCENT,
-  COLOR_BUTTON_BACKGROUND,
-  COLOR_TEXT_BRAND_BUTTON,
-  COLOR_TEXT_SECONDARY,
-  SIZE_BUTTON_RADIUS,
+  COLOR_GLASS_BORDER,
+  COLOR_TEXT_ON_COLOR,
+  COLOR_TEXT_PRIMARY,
+  GLASS_FLOAT_SHADOW,
+  SIZE_GLASS_BORDER_WIDTH,
   SIZE_ICON_TOUCH,
   TEXT_CHIP_TIGHT
 } from '../utils/AppTheme'
@@ -27,14 +28,16 @@ export struct CameraFilterChips {
   onSelect: (filter: CameraFilterKind) => void = () => {}
 
   build() {
-    // 高度 40 = 点击热区下限（40vp×40vp），与左侧搜索胶囊等高，一行看起来是同一排控件
-    Row({ space: 6 }) {
+    // 整条合一的液态玻璃胶囊轨道（单层组件毛玻璃 + 镜面高光包边），
+    // 每项维持 40vp 满高点击热区，选中项以主题色胶囊高亮
+    Row() {
       ForEach(CAMERA_FILTERS, (filter: CameraFilterKind) => {
         Text(cameraFilterLabel(filter))
           .fontSize(TEXT_CHIP_TIGHT)
-          .fontColor(this.filter === filter ? COLOR_TEXT_BRAND_BUTTON : COLOR_TEXT_SECONDARY)
-          .backgroundColor(this.filter === filter ? COLOR_ACCENT : COLOR_BUTTON_BACKGROUND)
-          .borderRadius(SIZE_BUTTON_RADIUS)
+          .fontWeight(this.filter === filter ? FontWeight.Medium : FontWeight.Normal)
+          .fontColor(this.filter === filter ? COLOR_TEXT_ON_COLOR : COLOR_TEXT_PRIMARY)
+          .backgroundColor(this.filter === filter ? COLOR_ACCENT : Color.Transparent)
+          .borderRadius(SIZE_ICON_TOUCH / 2)
           .textAlign(TextAlign.Center)
           .layoutWeight(1)
           .height(SIZE_ICON_TOUCH)
@@ -52,5 +55,12 @@ export struct CameraFilterChips {
       }, (filter: CameraFilterKind) => filter)
     }
     .width('100%')
+    .height(SIZE_ICON_TOUCH)
+    .borderRadius(SIZE_ICON_TOUCH / 2)
+    .backgroundColor(Color.Transparent)
+    .backgroundBlurStyle(BlurStyle.COMPONENT_REGULAR)
+    .border({ width: SIZE_GLASS_BORDER_WIDTH, color: COLOR_GLASS_BORDER })
+    .shadow(GLASS_FLOAT_SHADOW)
+    .clip(true)
   }
 }

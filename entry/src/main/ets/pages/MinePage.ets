@@ -57,6 +57,7 @@ import {
   SIZE_AVATAR,
   SIZE_BUTTON_RADIUS,
   SIZE_CARD_RADIUS,
+  SIZE_FLOATING_NAV_RESERVED,
   SIZE_ICON,
   SIZE_ICON_TOUCH,
   SPACE_CARD_PADDING,
@@ -1018,8 +1019,8 @@ export struct MinePage {
       }
       .width('100%')
       .alignItems(HorizontalAlign.Start)
-      // 内容列底部留白：内容不满一屏时滚动到底也能和导航栏拉开距离。
-      .padding({ bottom: 16 })
+      // 内容列底部留白：让开悬浮液态玻璃导航栏，内容不满一屏或滚动到底时都能和胶囊拉开距离。
+      .padding({ bottom: 16 + SIZE_FLOATING_NAV_RESERVED })
     }
     .width('100%')
     .height('100%')

@@ -29,6 +29,7 @@ import {
   COLOR_TEXT_SECONDARY,
   SIZE_BUTTON_RADIUS,
   SIZE_CARD_RADIUS,
+  SIZE_FLOATING_NAV_RESERVED,
   SIZE_ICON_TOUCH,
   SPACE_PAGE_PADDING,
   TEXT_BODY,
@@ -351,6 +352,7 @@ export struct FavoritesPage {
           }
           .width('calc(100% - ' + (SPACE_PAGE_PADDING * 2) + 'vp)')
           .layoutWeight(1)
+          .contentEndOffset(SIZE_FLOATING_NAV_RESERVED + 12)
           // 收藏为空或不满一屏时也能拉出回弹：边界反馈是上架 UX 检测项
           .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true })
           .margin({
@@ -385,7 +387,7 @@ export struct FavoritesPage {
         visible: this.toastVisible,
         isError: this.toastIsError
       })
-        .margin({ bottom: 30 })
+        .margin({ bottom: 24 + SIZE_FLOATING_NAV_RESERVED })
     }
     .width('100%')
     .layoutWeight(1)

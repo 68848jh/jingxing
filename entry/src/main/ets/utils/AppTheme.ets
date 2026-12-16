@@ -18,6 +18,13 @@
  *   SIZE_*   控件尺寸 / 圆角
  */
 
+import {
+  BlurStrategy,
+  hdsMaterial,
+  ScrollEffectType,
+  TitleBarStyleOptions
+} from '@kit.UIDesignKit'
+
 // ==============================
 // 颜色 - 背景层（随系统深浅色切换）
 // ==============================
@@ -282,3 +289,49 @@ export const SIZE_AVATAR: number = 54
 
 /** 底部导航图标字号 */
 export const SIZE_NAV_ICON: number = SIZE_ICON
+
+/** 底部悬浮胶囊导航栏高度（vp） */
+export const SIZE_NAV_BAR_HEIGHT: number = 64
+
+/** 底部悬浮胶囊距底部安全区边距（vp） */
+export const SIZE_NAV_BOTTOM_MARGIN: number = 8
+
+/** 底部悬浮胶囊占用的总避让高度（vp）：barOverlap 开启后内容穿透到底栏下，底部控件需让开此高度 */
+export const SIZE_FLOATING_NAV_RESERVED: number = SIZE_NAV_BAR_HEIGHT + SIZE_NAV_BOTTOM_MARGIN
+
+/** 系统底部手势导航条安全区高度（vp）：MapComponent 内部 XComponent 不传递 expandSafeArea，需显式向下延伸此高度铺满屏底 */
+export const SIZE_BOTTOM_GESTURE_SAFE_AREA: number = 28
+
+/** HDS MINI 标题栏高度（vp）：二级页 Scroll 顶部内边距需让开此高度，使内容静止不遮挡、上滑可穿透顶栏触发液态玻璃模糊 */
+export const SIZE_HDS_MINI_TITLE_BAR: number = 56
+
+// ==============================
+// 液态玻璃（系统沉浸材质与自定义浮层玻璃令牌）
+// ==============================
+
+/** 液态玻璃胶囊/浮层高光描边色（随浅/深色切换镜面边缘亮度，匹配 HdsTabs 与 HdsNavigation 返回圆钮包边） */
+export const COLOR_GLASS_BORDER: Resource = $r('app.color.glass_border')
+
+/** 液态玻璃包边线宽（vp） */
+export const SIZE_GLASS_BORDER_WIDTH: number = 0.6
+
+/** 地图悬浮玻璃控件柔和投影 */
+export const GLASS_FLOAT_SHADOW: ShadowOptions = {
+  radius: 18,
+  color: '#24000000',
+  offsetX: 0,
+  offsetY: 4
+}
+
+/** 二级页 HDS 标题栏统一液态玻璃样式：返回圆钮沉浸玻璃高光包边 + 滚动穿透沉浸渐变模糊 */
+export const HDS_GLASS_TITLE_BAR_STYLE: TitleBarStyleOptions = {
+  blurStrategy: BlurStrategy.ENABLE,
+  scrollEffectOpts: {
+    enableScrollEffect: true,
+    scrollEffectType: ScrollEffectType.IMMERSIVE_GRADIENT_BLUR
+  },
+  systemMaterialEffect: {
+    materialType: hdsMaterial.MaterialType.IMMERSIVE,
+    materialLevel: hdsMaterial.MaterialLevel.EXQUISITE
+  }
+}

@@ -35,8 +35,11 @@ import {
   COLOR_TEXT_MUTED,
   COLOR_TEXT_PRIMARY,
   COLOR_TEXT_SECONDARY,
+  HDS_GLASS_TITLE_BAR_STYLE,
+  SIZE_BOTTOM_GESTURE_SAFE_AREA,
   SIZE_BUTTON_RADIUS,
   SIZE_CARD_RADIUS,
+  SIZE_HDS_MINI_TITLE_BAR,
   SPACE_PAGE_PADDING,
   TEXT_BODY,
   TEXT_BUTTON,
@@ -221,11 +224,13 @@ struct DiagnosticPage {
     })
   }
 
+  private pageScroller: Scroller = new Scroller()
+
   build() {
     HdsNavDestination() {
       Column() {
 
-        Scroll() {
+        Scroll(this.pageScroller) {
           Column() {
             Text('遇到闪退或路线异常时，把日志导出发给作者。')
               .fontSize(TEXT_CAPTION)
@@ -382,20 +387,26 @@ struct DiagnosticPage {
               .margin({ top: 4, bottom: 24 })
           }
           .width('100%')
-          .padding({ left: SPACE_PAGE_PADDING, right: SPACE_PAGE_PADDING, top: 8 })
+          .padding({
+            left: SPACE_PAGE_PADDING,
+            right: SPACE_PAGE_PADDING,
+            top: SIZE_HDS_MINI_TITLE_BAR + 8,
+            bottom: SIZE_BOTTOM_GESTURE_SAFE_AREA
+          })
         }
         .layoutWeight(1)
         .scrollBar(BarState.Off)
         .align(Alignment.Top)
         .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true })
+        .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.BOTTOM])
       }
-      // 预留 HDS MINI 标题栏高度：独立使用 Hds 容器时内容不会自动避让标题栏
-      .padding({ top: 56 })
       .width('100%')
       .height('100%')
       .backgroundColor(COLOR_PAGE_BACKGROUND)
+      .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.BOTTOM])
     }
     .titleBar({
+      style: HDS_GLASS_TITLE_BAR_STYLE,
       content: {
         title: { mainTitle: '诊断日志' },
         backIcon: {
@@ -408,5 +419,9 @@ struct DiagnosticPage {
       avoidLayoutSafeArea: false
     })
     .titleMode(HdsNavDestinationTitleMode.MINI)
+    .bindToScrollable([this.pageScroller])
+    .backgroundColor(COLOR_PAGE_BACKGROUND)
+    .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.BOTTOM])
+    .ignoreLayoutSafeArea([LayoutSafeAreaType.SYSTEM], [LayoutSafeAreaEdge.BOTTOM])
   }
 }

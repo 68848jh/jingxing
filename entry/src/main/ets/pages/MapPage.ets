@@ -211,17 +211,21 @@ import {
   COLOR_CAMERA_STOPPED,
   COLOR_CARD_BACKGROUND,
   COLOR_DIVIDER,
+  COLOR_GLASS_BORDER,
   COLOR_PAGE_BACKGROUND,
   COLOR_SCRIM_LIGHT,
-  COLOR_SCRIM_NAV,
   COLOR_STATUS_ERROR,
   COLOR_STATUS_WARNING,
   COLOR_TEXT_BRAND_BUTTON,
   COLOR_TEXT_MUTED,
   COLOR_TEXT_PRIMARY,
   COLOR_TEXT_SECONDARY,
+  GLASS_FLOAT_SHADOW,
+  SIZE_BOTTOM_GESTURE_SAFE_AREA,
   SIZE_BUTTON_RADIUS,
   SIZE_CARD_RADIUS,
+  SIZE_FLOATING_NAV_RESERVED,
+  SIZE_GLASS_BORDER_WIDTH,
   SIZE_ICON,
   SIZE_ICON_TOUCH,
   SPACE_PAGE_PADDING,
@@ -329,7 +333,7 @@ const LEGEND_CARD_WIDTH: number = 148
  * 加上底部外边距 8（BottomLegendBar 的 padding.bottom），共约 54。
  * 再留 8 的呼吸，取 62 —— 太小会让信息卡按钮压回色标上，太大浪费地图视野。
  */
-const LEGEND_BAR_RESERVED: number = 62
+const LEGEND_BAR_RESERVED: number = 62 + SIZE_FLOATING_NAV_RESERVED
 /**
  * 底部导航栏浮层盖住的布局高度（vp），地图页贴底的浮层要让开这一段。
  *
@@ -735,7 +739,7 @@ export struct MapPage {
   // 标记点编辑面板（管理员）
 
   // 应用内路线规划（Map Kit navi 驾车规划 + 途经拍摄点比对）
-  @State routePanelVisible: boolean = false
+  @State @Watch('syncBottomSheetState') routePanelVisible: boolean = false
   @State routeLoading: boolean = false
   /**
    * 规划阶段文案（"正在请求路线规划…"等）。
@@ -822,7 +826,7 @@ export struct MapPage {
   routePlanSeq: number = 0
 
   // 应用内导航（沿已规划路线跟踪进度，不做 turn-by-turn 引导）
-  @State navActive: boolean = false
+  @State @Watch('syncBottomSheetState') navActive: boolean = false
   @State navArrived: boolean = false
   @State navRemainM: number = 0
   @State navRemainS: number = 0
@@ -3345,7 +3349,9 @@ export struct MapPage {
           mapCallback: this.onMapCallback
         })
           .width('100%')
-          .height('100%')
+          // MapComponent 内部子容器不会继承 expandSafeArea，用确定性 calc 将画布延伸至系统底部手势区（消除屏底断层黑边）
+          .height('calc(100% + ' + SIZE_BOTTOM_GESTURE_SAFE_AREA + 'vp)')
+          .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.BOTTOM])
           .onTouch((e: TouchEvent): void => {
             this.onMapTouch(e)
           })
@@ -3526,13 +3532,12 @@ export struct MapPage {
     }
     .width('100%')
     .height('100%')
-    // 【底部让开导航栏】Index.ets 里 BottomNavigation 是浮在 Tabs 之上的，
-    // 而 Tabs 撑满整页，所以本页坐标系是"整屏到底"。这里统一留出导航栏高度：
-    //   1. 地图自带的"回到当前位置"按钮由 SDK 固定在控件右下角，
-    //      没有提供位置接口（只有 setMyLocationControlsEnabled 开关），
-    //      只能靠缩小地图控件的可用高度把它顶上去；
-    //   2. BottomLegendBar 贴底对齐，也需要这段让位。
     .backgroundColor(COLOR_PAGE_BACKGROUND)
+    .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.BOTTOM])
+  }
+
+  private syncBottomSheetState(): void {
+    AppStorage.setOrCreate('mapBottomSheetActive', this.routePanelVisible || this.navActive)
   }
 
   /**
@@ -3698,35 +3703,10 @@ export struct MapPage {
       // 下面的地图亮一截：信息卡的暗化层压在它之上也压不暗（实底本身就是
       // 不透明的页面色），卡片弹出后顶栏留下一条亮带。
       // 现在渐变在 0.92 处还是满色，输入框周围本来就是页面色，实底冗余，删掉。
-      // 只让这一行里的实际控件吃点击，空白处不吃
+      // 只让这一行里的实际控件吃点击，空白处透传给地图拖动；
+      // 搜索胶囊与筛选轨道已改用液态玻璃材质直接悬浮于地图上，不再铺设不透明实色渐变顶棚
       .hitTestBehavior(HitTestMode.Transparent)
-      // 顶部留 8：胶囊不能贴到状态栏下沿。实测状态栏区到 131px（约 33vp），
-      // 胶囊上沿只差 6px 时会被状态栏的深色压住上边框，看起来像被裁掉一截。
       .padding({ left: SPACE_PAGE_PADDING, right: SPACE_PAGE_PADDING, top: 8, bottom: 6 })
-      // 【渐变底挂在这一行上，不挂外层 Column】
-      // 外层 Column 的高度会被 SearchBar 内部展开的历史面板一起撑高，
-      // 渐变如果挂在外层，就会顺着面板的两侧一起往下延伸，面板左右各露一条
-      // 顶栏色的竖边——看起来像给面板镶了黑框。挂到这一行后，渐变只覆盖
-      // 搜索栏本身，面板完全浮在它下方，背景由面板自己那张白卡负责。
-      //
-      // 淡出点必须晚于控件下沿（控件底边落在 (8+40)/(8+40+6) ≈ 89%），
-      // 否则 chips 下半截会压在过渡带上和地图路名糊在一起。
-      //
-      // 【淡出色的 RGB 必须等于页面底色，只能变 alpha】这里原先写的是
-      // `#B3101923` → `#00101923`（深色主题的页面底色）。浅色模式下页面底色是
-      // `#F4F6F9`，于是渐变从浅灰直接掉到近黑再透明——顶栏下沿就是一条黑线
-      // （实测 y=229~230 整行亮度掉到 91/255，上下各约 5px 渐变）。
-      // 不能改成 `#00000000`：RGB 会一起插值到黑，同样出灰带。
-      // 只能"同 RGB、只降 alpha"，所以颜色走资源、浅深两套各自取值。
-      .linearGradient({
-        angle: 180,
-        colors: [
-          [COLOR_PAGE_BACKGROUND, 0.0],
-          [COLOR_PAGE_BACKGROUND, 0.92],
-          [$r('app.color.page_background_fade'), 0.97],
-          [$r('app.color.page_background_fade_end'), 1.0]
-        ]
-      })
     }
     .width('100%')
     // 必须显式提层：地图自带的可点击容器会抢走浮层的点击（详见 Z_TOPBAR 注释）
@@ -3907,8 +3887,12 @@ export struct MapPage {
               .margin({ left: 2 })
           }
           .padding({ left: 10, right: 10, top: 7, bottom: 7 })
-          .backgroundColor(COLOR_SCRIM_NAV)
+          .backgroundColor(Color.Transparent)
+          .backgroundBlurStyle(BlurStyle.COMPONENT_REGULAR)
           .borderRadius(SIZE_CARD_RADIUS)
+          .border({ width: SIZE_GLASS_BORDER_WIDTH, color: COLOR_GLASS_BORDER })
+          .shadow(GLASS_FLOAT_SHADOW)
+          .clip(true)
           .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.95 })
           .onClick((): void => {
             this.legendCollapsed = false
@@ -3931,8 +3915,12 @@ export struct MapPage {
           }
           // 色标卡上下各 6，与操作卡的上下 6 对齐，两块卡片视觉上等高
           .padding({ left: 10, right: 10, top: 6, bottom: 3 })
-          .backgroundColor(COLOR_SCRIM_NAV)
+          .backgroundColor(Color.Transparent)
+          .backgroundBlurStyle(BlurStyle.COMPONENT_REGULAR)
           .borderRadius(SIZE_CARD_RADIUS)
+          .border({ width: SIZE_GLASS_BORDER_WIDTH, color: COLOR_GLASS_BORDER })
+          .shadow(GLASS_FLOAT_SHADOW)
+          .clip(true)
           // 色标是纯展示，不该被当成可点的块
           .hitTestBehavior(HitTestMode.None)
 
@@ -3946,8 +3934,8 @@ export struct MapPage {
         .padding({ right: MAP_LOCATE_BTN_RESERVED })
       }
     }
-    // 底部只留 8：卡片本身已有内边距，再大就会贴着底部导航栏
-    .padding({ left: SPACE_PAGE_PADDING, right: SPACE_PAGE_PADDING, bottom: 8 })
+    // 底部让开悬浮液态玻璃导航栏（SIZE_FLOATING_NAV_RESERVED）+ 8vp 呼吸间距
+    .padding({ left: SPACE_PAGE_PADDING, right: SPACE_PAGE_PADDING, bottom: 8 + SIZE_FLOATING_NAV_RESERVED })
     // 铺满整页高度只为了把卡片顶到底部；不写 width('100%')，
     // 让 padding 先在父级算好可用宽度，否则卡片会超出左右边距。
     .height('100%')
@@ -4000,8 +3988,12 @@ export struct MapPage {
           Row()
             .width('100%')
             .height(NOTICE_BAR_VISUAL_HEIGHT)
-            .backgroundColor(COLOR_PAGE_BACKGROUND)
-            .borderRadius(6)
+            .backgroundColor(Color.Transparent)
+            .backgroundBlurStyle(BlurStyle.COMPONENT_REGULAR)
+            .borderRadius(NOTICE_BAR_VISUAL_HEIGHT / 2)
+            .border({ width: SIZE_GLASS_BORDER_WIDTH, color: COLOR_GLASS_BORDER })
+            .shadow(GLASS_FLOAT_SHADOW)
+            .clip(true)
             .hitTestBehavior(HitTestMode.Transparent)
 
           Row() {
@@ -4186,9 +4178,12 @@ export struct MapPage {
               .width(40)
               .height(40)
               .textAlign(TextAlign.Center)
-              .backgroundColor(COLOR_CARD_BACKGROUND)
-              .borderRadius(8)
-              .opacity(0.94)
+              .backgroundColor(Color.Transparent)
+              .backgroundBlurStyle(BlurStyle.COMPONENT_REGULAR)
+              .borderRadius(12)
+              .border({ width: SIZE_GLASS_BORDER_WIDTH, color: COLOR_GLASS_BORDER })
+              .shadow(GLASS_FLOAT_SHADOW)
+              .clip(true)
               .clickEffect({ level: ClickEffectLevel.LIGHT })
               .onClick(() => {
                 this.onZoomIn()
@@ -4200,9 +4195,12 @@ export struct MapPage {
               .width(40)
               .height(40)
               .textAlign(TextAlign.Center)
-              .backgroundColor(COLOR_CARD_BACKGROUND)
-              .borderRadius(8)
-              .opacity(0.94)
+              .backgroundColor(Color.Transparent)
+              .backgroundBlurStyle(BlurStyle.COMPONENT_REGULAR)
+              .borderRadius(12)
+              .border({ width: SIZE_GLASS_BORDER_WIDTH, color: COLOR_GLASS_BORDER })
+              .shadow(GLASS_FLOAT_SHADOW)
+              .clip(true)
               .margin({ top: 8 })
               .clickEffect({ level: ClickEffectLevel.LIGHT })
               .onClick(() => {
@@ -4216,9 +4214,12 @@ export struct MapPage {
               .width(40)
               .height(40)
               .textAlign(TextAlign.Center)
-              .backgroundColor(COLOR_CARD_BACKGROUND)
-              .borderRadius(8)
-              .opacity(0.94)
+              .backgroundColor(Color.Transparent)
+              .backgroundBlurStyle(BlurStyle.COMPONENT_REGULAR)
+              .borderRadius(12)
+              .border({ width: SIZE_GLASS_BORDER_WIDTH, color: COLOR_GLASS_BORDER })
+              .shadow(GLASS_FLOAT_SHADOW)
+              .clip(true)
               .margin({ top: 8 })
               .clickEffect({ level: ClickEffectLevel.LIGHT })
               .onClick(() => {
@@ -4388,9 +4389,12 @@ export struct MapPage {
     }
     .width(152)
     .padding({ left: 10, right: 10, top: 10, bottom: 8 })
-    .backgroundColor(COLOR_CARD_BACKGROUND)
+    .backgroundColor(Color.Transparent)
+    .backgroundBlurStyle(BlurStyle.COMPONENT_THICK)
     .borderRadius(SIZE_CARD_RADIUS)
-    .opacity(0.96)
+    .border({ width: SIZE_GLASS_BORDER_WIDTH, color: COLOR_GLASS_BORDER })
+    .shadow(GLASS_FLOAT_SHADOW)
+    .clip(true)
     .margin({ top: this.layerPanelTop(), right: 10 })
   }
 

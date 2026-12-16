@@ -14,13 +14,21 @@ import { BusinessError } from '@kit.BasicServicesKit'
 import { MapPage } from './MapPage'
 import { FavoritesPage } from './FavoritesPage'
 import { MinePage } from './MinePage'
-import { HdsTabs, hdsMaterial, HdsTabsFloatingStyle } from '@kit.UIDesignKit'
+import {
+  DividerMode,
+  HdsAnimationMode,
+  HdsTabs,
+  HdsTabsController,
+  HdsTabsFloatingStyle,
+  hdsMaterial
+} from '@kit.UIDesignKit'
 import { PrivacyConsentDialog } from '../components/PrivacyConsentDialog'
 import {
   COLOR_ACCENT,
-  COLOR_NAV_BACKGROUND,
   COLOR_PAGE_BACKGROUND,
   COLOR_TEXT_NAV_INACTIVE,
+  SIZE_NAV_BAR_HEIGHT,
+  SIZE_NAV_BOTTOM_MARGIN,
   SIZE_NAV_ICON,
   TEXT_NAV
 } from '../utils/AppTheme'
@@ -49,15 +57,11 @@ const TAB_MAP: number = 0
 const TAB_FAVORITES: number = 1
 const TAB_MINE: number = 2
 
-/** 底部导航栏高度（vp）：图标行 + 标签行 */
-const NAV_BAR_HEIGHT: number = 64
-
 /** HdsTabs 底栏浮动材质：胶囊悬浮 + 系统沉浸玻璃（液态玻璃观感） */
 const FLOATING_STYLE: HdsTabsFloatingStyle = {
   barWidth: { smallWidth: 280, mediumWidth: 300, largeWidth: 340 },
   barSideMargin: 16,
-  barBottomMargin: 8,
-  barOpacity: 0.9,
+  barBottomMargin: SIZE_NAV_BOTTOM_MARGIN,
   systemMaterialEffect: {
     materialType: hdsMaterial.MaterialType.IMMERSIVE,
     materialLevel: hdsMaterial.MaterialLevel.EXQUISITE
@@ -75,7 +79,11 @@ struct Index {
    * AppStorage.setOrCreate('selectedTab', 0) 主动切回地图页——
    * 例如收藏页点击"定位/路线/导航"时。Props 单项传递做不到这种"子页反向控制"。
    */
-  @StorageLink('selectedTab') selectedTab: number = TAB_MAP
+  @StorageLink('selectedTab') @Watch('syncFloatingBarVisibility') selectedTab: number = TAB_MAP
+  /** 地图页底部抽屉（路线规划 / 导航面板）展开时自动收起悬浮底栏，避免遮挡面板底部按钮 */
+  @StorageProp('mapBottomSheetActive') @Watch('syncFloatingBarVisibility') mapBottomSheetActive: boolean = false
+  private tabsController: HdsTabsController = new HdsTabsController()
+  private tabBarHidden: boolean = false
   /** 次级 Tab 首次访问才创建，之后继续保活。 */
   @State private favoritesVisited: boolean = false
   @State private mineVisited: boolean = false
@@ -268,6 +276,19 @@ struct Index {
     })
   }
 
+  private syncFloatingBarVisibility(): void {
+    const shouldHide: boolean = this.selectedTab === TAB_MAP && this.mapBottomSheetActive
+    if (shouldHide === this.tabBarHidden) {
+      return
+    }
+    this.tabBarHidden = shouldHide
+    if (shouldHide) {
+      this.tabsController.applyHideAnimation(HdsAnimationMode.CLICK_ANIMATION)
+    } else {
+      this.tabsController.applyShowAnimation(HdsAnimationMode.CLICK_ANIMATION)
+    }
+  }
+
   private switchTab(index: number): void {
     if (index === this.selectedTab) {
       return
@@ -289,17 +310,29 @@ struct Index {
   @Builder
   BottomTab(index: number, icon: string, label: string) {
     Column() {
-      Text(icon)
-        .fontSize(SIZE_NAV_ICON)
-        .fontColor(this.selectedTab === index ? COLOR_ACCENT : COLOR_TEXT_NAV_INACTIVE)
+      // 固定 26×26 图标盒居中承载：字符 ⌖ 的回退字体默认行高约为 ☆/● 的 1.45 倍，
+      // 必须钉死盒子高度与行高，保证三项标签基线严格处于同一像素行。
+      Stack({ alignContent: Alignment.Center }) {
+        Text(icon)
+          .fontSize(SIZE_NAV_ICON)
+          .lineHeight(SIZE_NAV_ICON + 2)
+          .height(SIZE_NAV_ICON + 2)
+          .textAlign(TextAlign.Center)
+          .fontColor(this.selectedTab === index ? COLOR_ACCENT : COLOR_TEXT_NAV_INACTIVE)
+      }
+      .width(SIZE_NAV_ICON + 2)
+      .height(SIZE_NAV_ICON + 2)
 
       Text(label)
         .fontSize(TEXT_NAV)
+        .lineHeight(TEXT_NAV + 4)
+        .height(TEXT_NAV + 4)
         .fontColor(this.selectedTab === index ? COLOR_ACCENT : COLOR_TEXT_NAV_INACTIVE)
-        .margin({ top: 3 })
+        .margin({ top: 2 })
     }
     .width('100%')
-    .height(NAV_BAR_HEIGHT)
+    // 用 100% 贴合 HdsTabs 悬浮胶囊内部槽位高度（64vp 扣掉胶囊内边距后约 56vp），避免写死 64vp 导致内容下溢
+    .height('100%')
     .justifyContent(FlexAlign.Center)
     .alignItems(HorizontalAlign.Center)
     // 按压态：抬手第一帧就有回弹动画，不等业务逻辑跑完（应用市场点击响应时延口径）
@@ -320,11 +353,12 @@ struct Index {
     // 底部导航浮在它上面；地图底部被导航栏遮住的那一条，由地图自身的
     // 底部内边距/图例让位逻辑处理，不影响画布尺寸。
     Stack({ alignContent: Alignment.Bottom }) {
-      HdsTabs({ index: this.selectedTab }) {
+      HdsTabs({ index: this.selectedTab, controller: this.tabsController }) {
         TabContent() {
           MapPage({ searchText: this.searchText })
         }
         .tabBar(this.BottomTab(TAB_MAP, '⌖', '地图'))
+        .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.BOTTOM])
 
         TabContent() {
           if (this.favoritesVisited) {
@@ -332,6 +366,7 @@ struct Index {
           }
         }
         .tabBar(this.BottomTab(TAB_FAVORITES, '☆', '收藏'))
+        .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.BOTTOM])
 
         TabContent() {
           if (this.mineVisited) {
@@ -339,14 +374,19 @@ struct Index {
           }
         }
         .tabBar(this.BottomTab(TAB_MINE, '●', '我的'))
+        .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.BOTTOM])
       }
       // 用户不能左右滑动换页——地图本身要横向拖动，滑动换页会和地图手势打架。
+      // barOverlap(true) + vertical(false) + barPosition(End) 是 HdsTabs 激活悬浮胶囊与液态玻璃的必要条件：
+      // TabContent 铺满到底部安全区，地图/列表画面直接透到底栏下方供玻璃材质折射。
       .barPosition(BarPosition.End)
+      .vertical(false)
+      .barOverlap(true)
       .scrollable(false)
       .animationDuration(0)
-      // 底栏高度固定：内容区 = 100% - 64，首帧即确定（避免 MapPage 画布高度二次变化）
-      .barHeight(NAV_BAR_HEIGHT)
-      .barBackgroundColor(COLOR_NAV_BACKGROUND)
+      .barHeight(SIZE_NAV_BAR_HEIGHT)
+      .barBackgroundColor(Color.Transparent)
+      .divider({ mode: DividerMode.NONE })
       // 液态玻璃：浮动胶囊底栏 + HDS 系统沉浸材质（IMMERSIVE 最高档）
       .barFloatingStyle(FLOATING_STYLE)
       // 点击底栏统一走 switchTab（清搜索词等副作用）；onChange 只同步状态
@@ -358,6 +398,7 @@ struct Index {
       })
       .width('100%')
       .height('100%')
+      .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.BOTTOM])
 
       // 【隐私门禁】未同意前全屏盖住，底部导航也点不到。
       // 必须等 privacyReady：读盘完成前状态是 false，直接判断会误弹。
@@ -375,5 +416,6 @@ struct Index {
     .width('100%')
     .height('100%')
     .backgroundColor(COLOR_PAGE_BACKGROUND)
+    .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.BOTTOM])
   }
 }

@@ -55,7 +55,9 @@ import { image } from '@kit.ImageKit'
 import {
   CANVAS_ACCENT_LIGHT,
   CANVAS_ENDPOINT_DEST,
-  CANVAS_ENDPOINT_START
+  CANVAS_ENDPOINT_START,
+  SIZE_BOTTOM_GESTURE_SAFE_AREA,
+  SIZE_FLOATING_NAV_RESERVED
 } from '../utils/AppTheme'
 import {
   CameraClass,
@@ -614,6 +616,18 @@ export class MapEngine {
       ctrl.setMyLocationControlsEnabled(this.privacyAgreed)
     } catch (err) {
       logw('setMyLocationControlsEnabled failed: ' + sv(err))
+    }
+    // 地图画布向下延伸了底部手势区（SIZE_BOTTOM_GESTURE_SAFE_AREA）并铺到底栏下供液态玻璃折射，
+    // 通过 setPadding 将内置定位按钮与华为地图 Logo 上移避开手势区与悬浮胶囊
+    try {
+      ctrl.setPadding({
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: Math.round((SIZE_FLOATING_NAV_RESERVED + SIZE_BOTTOM_GESTURE_SAFE_AREA) * this.displayDensity)
+      })
+    } catch (err) {
+      logw('setPadding failed: ' + sv(err))
     }
     this.myLocationLayerOn = true
     this.applyMyLocationLayer(ctrl)
