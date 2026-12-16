@@ -65,10 +65,34 @@ interface RoadOption {
   code: string
 }
 
-/** 北京 16 区：官方抓包口径 jjdq 可直接传区名 */
-const BEIJING_DISTRICTS: string[] = [
-  '东城区', '西城区', '朝阳区', '海淀区', '丰台区', '石景山区', '门头沟区', '房山区',
-  '通州区', '顺义区', '昌平区', '大兴区', '怀柔区', '平谷区', '密云区', '延庆区'
+interface DistrictOption {
+  name: string
+  /** 高德坐标（GCJ02）：区中心点，选地区时自动填入坐标（表单不展示） */
+  longitude: number
+  latitude: number
+  /** 百度坐标（BD09） */
+  mapLongitude: number
+  mapLatitude: number
+}
+
+/** 北京 16 区（区中心坐标）：官方抓包口径 jjdq 可直接传区名 */
+const BEIJING_DISTRICTS: DistrictOption[] = [
+  { name: '东城区', longitude: 116.4165, latitude: 39.9283, mapLongitude: 116.422903, mapLatitude: 39.93452 },
+  { name: '西城区', longitude: 116.366, latitude: 39.912, mapLongitude: 116.372514, mapLatitude: 39.917924 },
+  { name: '朝阳区', longitude: 116.4865, latitude: 39.9215, mapLongitude: 116.493005, mapLatitude: 39.92743 },
+  { name: '海淀区', longitude: 116.298, latitude: 39.9593, mapLongitude: 116.304429, mapLatitude: 39.965505 },
+  { name: '丰台区', longitude: 116.2865, latitude: 39.8585, mapLongitude: 116.292903, mapLatitude: 39.864834 },
+  { name: '石景山区', longitude: 116.2228, latitude: 39.9062, mapLongitude: 116.229412, mapLatitude: 39.911853 },
+  { name: '门头沟区', longitude: 116.1018, latitude: 39.9395, mapLongitude: 116.108403, mapLatitude: 39.945148 },
+  { name: '房山区', longitude: 116.143, latitude: 39.749, mapLongitude: 116.149444, mapLatitude: 39.755226 },
+  { name: '通州区', longitude: 116.6564, latitude: 39.91, mapLongitude: 116.662812, mapLatitude: 39.916225 },
+  { name: '顺义区', longitude: 116.6546, latitude: 40.13, mapLongitude: 116.661023, mapLatitude: 40.136256 },
+  { name: '昌平区', longitude: 116.231, latitude: 40.2207, mapLongitude: 116.237618, mapLatitude: 40.226413 },
+  { name: '大兴区', longitude: 116.3413, latitude: 39.7268, mapLongitude: 116.347926, mapLatitude: 39.732454 },
+  { name: '怀柔区', longitude: 116.6317, latitude: 40.316, mapLongitude: 116.638086, mapLatitude: 40.322316 },
+  { name: '平谷区', longitude: 117.1213, latitude: 40.1406, mapLongitude: 117.127679, mapLatitude: 40.14695 },
+  { name: '密云区', longitude: 116.8432, latitude: 40.3765, mapLongitude: 116.849746, mapLatitude: 40.382379 },
+  { name: '延庆区', longitude: 115.9748, latitude: 40.4567, mapLongitude: 115.981431, mapLatitude: 40.46237 }
 ]
 
 /** 常见进京道路：仅京藏高速(00401)/其他道路(00606)有公开代码，其余道路代码由用户核对填写 */
@@ -473,10 +497,15 @@ struct PermitApplyPage {
     }
   }
 
-  private selectDistrict(d: string): void {
-    this.editField(0, d)
+  private selectDistrict(d: DistrictOption): void {
+    this.editField(0, d.name)
     // jjdq 官方抓包口径可直接传区名
-    this.draft[1] = d
+    this.draft[1] = d.name
+    // 坐标不再让用户手填：按所选地区中心点自动带入（高德 + 百度两套）
+    this.draft[3] = String(d.longitude)
+    this.draft[4] = String(d.latitude)
+    this.draft[5] = String(d.mapLongitude)
+    this.draft[6] = String(d.mapLatitude)
   }
 
   private selectRoad(r: RoadOption): void {
@@ -1242,46 +1271,22 @@ struct PermitApplyPage {
             Text('选择地区')
               .fontSize(TEXT_CAPTION_SMALL).fontColor(COLOR_TEXT_SECONDARY).width('100%')
             Flex({ wrap: FlexWrap.Wrap }) {
-              ForEach(BEIJING_DISTRICTS, (d: string) => {
-                Text(d)
+              ForEach(BEIJING_DISTRICTS, (d: DistrictOption) => {
+                Text(d.name)
                   .fontSize(TEXT_CAPTION_SMALL)
-                  .fontColor(this.draft[0] === d ? Color.White : COLOR_TEXT_PRIMARY)
+                  .fontColor(this.draft[0] === d.name ? Color.White : COLOR_TEXT_PRIMARY)
                   .padding({ left: 10, right: 10, top: 6, bottom: 6 })
-                  .backgroundColor(this.draft[0] === d ? COLOR_ACCENT : COLOR_BUTTON_BACKGROUND)
+                  .backgroundColor(this.draft[0] === d.name ? COLOR_ACCENT : COLOR_BUTTON_BACKGROUND)
                   .borderRadius(SIZE_BUTTON_RADIUS)
                   .margin({ right: 6, bottom: 6 })
                   .onClick((): void => { this.selectDistrict(d) })
-              }, (d: string) => d)
+              }, (d: DistrictOption) => d.name)
             }.width('100%')
             Row() {
               Text('详细地址').width('40%').fontSize(TEXT_CAPTION_SMALL).fontColor(COLOR_TEXT_PRIMARY)
               TextInput({ text: this.draft[2], placeholder: '请填写详细目的地' })
                 .fontSize(TEXT_CAPTION).layoutWeight(1).maxLength(100)
                 .onChange((value: string): void => { this.editField(2, value) })
-            }
-            Row() {
-              Text('高德经度').width('40%').fontSize(TEXT_CAPTION_SMALL).fontColor(COLOR_TEXT_PRIMARY)
-              TextInput({ text: this.draft[3], placeholder: '请填写' })
-                .fontSize(TEXT_CAPTION).layoutWeight(1).maxLength(30)
-                .onChange((value: string): void => { this.editField(3, value) })
-            }
-            Row() {
-              Text('高德纬度').width('40%').fontSize(TEXT_CAPTION_SMALL).fontColor(COLOR_TEXT_PRIMARY)
-              TextInput({ text: this.draft[4], placeholder: '请填写' })
-                .fontSize(TEXT_CAPTION).layoutWeight(1).maxLength(30)
-                .onChange((value: string): void => { this.editField(4, value) })
-            }
-            Row() {
-              Text('百度经度').width('40%').fontSize(TEXT_CAPTION_SMALL).fontColor(COLOR_TEXT_PRIMARY)
-              TextInput({ text: this.draft[5], placeholder: '请填写' })
-                .fontSize(TEXT_CAPTION).layoutWeight(1).maxLength(30)
-                .onChange((value: string): void => { this.editField(5, value) })
-            }
-            Row() {
-              Text('百度纬度').width('40%').fontSize(TEXT_CAPTION_SMALL).fontColor(COLOR_TEXT_PRIMARY)
-              TextInput({ text: this.draft[6], placeholder: '请填写' })
-                .fontSize(TEXT_CAPTION).layoutWeight(1).maxLength(30)
-                .onChange((value: string): void => { this.editField(6, value) })
             }
           }
         }.width('100%').alignItems(HorizontalAlign.Start)
