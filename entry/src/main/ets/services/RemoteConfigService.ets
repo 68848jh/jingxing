@@ -45,7 +45,7 @@
  *
  *   【纯参数区块没有关闭态】app / community / feedback 是文案与联系方式，
  *   没有入口可藏，区间外只能回退编译期默认——给它们写区间基本没有意义。
- *   update / comment / shot / trafficRule / routeLearning / notice 才有"关闭"这一态。
+ *   update / comment / shot / trafficRule / routeLearning / permit / notice 才有"关闭"这一态。
  *
  *   顶层的 `configVersion` 与版本闸门无关：它只是这份配置内容自身的版本号，
  *   用于日志与灰度追溯，客户端不比大小、不做降级保护（后拉到即覆盖）。
@@ -156,6 +156,10 @@ export interface RemoteShotConfig {
   ttlMs: number
 }
 
+export interface RemotePermitConfig {
+  enabled: boolean
+}
+
 export interface RemoteNoticeConfig {
   enabled: boolean
   id: string
@@ -180,6 +184,7 @@ export interface RemoteConfigData {
   feedback: RemoteFeedbackConfig
   update: RemoteUpdateConfig
   shot: RemoteShotConfig
+  permit: RemotePermitConfig
   /**
    * 单条公告（旧协议）。
    *
@@ -226,6 +231,9 @@ function buildDefaultConfig(): RemoteConfigData {
       timeoutMs: SHOT_TIMEOUT_MS,
       cacheMaxCount: SHOT_CACHE_MAX_COUNT,
       ttlMs: SHOT_TTL_MS
+    },
+    permit: {
+      enabled: true
     },
     notice: {
       enabled: false,
@@ -482,6 +490,11 @@ export class RemoteConfigService {
     return this.current.shot.enabled && this.current.shot.baseUrl !== ''
   }
 
+  /** 「我的」页进京证菜单及自动续办是否启用 */
+  isPermitEnabled(): boolean {
+    return this.current.permit.enabled
+  }
+
   /** 公共路线学习远端同步是否启用 */
   isRouteLearningRemoteEnabled(): boolean {
     // 路线学习已挪到编译期常量（见 FixedConfig），这里保留方法名给调用方用
@@ -648,6 +661,7 @@ export class RemoteConfigService {
     this.bumpRevision()
     logi('remote config updated: v' + parsed.configVersion
       + ' shot=' + String(this.isShotEnabled())
+      + ' permit=' + String(this.isPermitEnabled())
       + ' learning=' + String(this.isRouteLearningRemoteEnabled())
       + ' notice=' + (parsed.notice.enabled ? parsed.notice.id : 'off')
       + ' notices=' + parsed.notices.length)
@@ -824,6 +838,8 @@ export class RemoteConfigService {
       this.sectionOf(root.update, 'update', off, offBlock('baseUrl', ''))
     const shotSec: Record<string, Object> | null =
       this.sectionOf(root.shot, 'shot', off, offBlock('enabled', false))
+    const permitSec: Record<string, Object> | null =
+      this.sectionOf(root.permit, 'permit', off, offBlock('enabled', false))
     const noticeSec: Record<string, Object> | null =
       this.sectionOf(root.notice, 'notice', off, offBlock('enabled', false))
     if (off.length > 0) {
@@ -918,6 +934,11 @@ export class RemoteConfigService {
         ttlMs: shotSec !== null
           ? clampInt(shotSec.ttlMs, def.shot.ttlMs, 60000, 30 * 24 * 60 * 60 * 1000)
           : def.shot.ttlMs
+      },
+      permit: {
+        enabled: permitSec !== null
+          ? readBool(permitSec.enabled, def.permit.enabled)
+          : def.permit.enabled
       },
       notice: legacyNotice,
       notices: notices

@@ -61,16 +61,19 @@ export default class EntryAbility extends UIAbility {
     if (AppStorage.get<boolean>('privacyAgreed') === true) {
       remoteConfigService.init(this.context)
         .then((): Promise<boolean> => remoteConfigService.refresh(false))
-        .catch((err: Object): void => {
+        .catch((err: Object): boolean => {
           log.w('foreground remote config refresh failed: ' + String(err))
+          return false
         })
-      if (AppStorage.get<boolean>('bjzServicesReady') === true) {
-        bjzRenewService.autoRenewIfDue().then((result): void => {
-          log.i('bjz foreground check outcome=' + String(result.outcome))
-        }).catch((err: Object): void => {
-          log.w('bjz foreground check failed: ' + String(err))
+        .then((): void => {
+          if (AppStorage.get<boolean>('bjzServicesReady') === true && remoteConfigService.isPermitEnabled()) {
+            bjzRenewService.autoRenewIfDue().then((result): void => {
+              log.i('bjz foreground check outcome=' + String(result.outcome))
+            }).catch((err: Object): void => {
+              log.w('bjz foreground check failed: ' + String(err))
+            })
+          }
         })
-      }
     }
   }
 

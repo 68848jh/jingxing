@@ -323,15 +323,15 @@ export const GLASS_FLOAT_SHADOW: ShadowOptions = {
   offsetY: 4
 }
 
-/** 二级页 HDS 标题栏统一液态玻璃样式：返回圆钮沉浸玻璃高光包边 + 滚动穿透沉浸渐变模糊 */
+/** 二级页 HDS 标题栏统一液态玻璃样式：返回圆钮液态玻璃高光包边 + 滚动穿透渐变模糊（随浅/深色自适应前景） */
 export const HDS_GLASS_TITLE_BAR_STYLE: TitleBarStyleOptions = {
   blurStrategy: BlurStrategy.ENABLE,
   scrollEffectOpts: {
     enableScrollEffect: true,
-    scrollEffectType: ScrollEffectType.IMMERSIVE_GRADIENT_BLUR
+    scrollEffectType: ScrollEffectType.GRADIENT_BLUR
   },
   systemMaterialEffect: {
-    materialType: hdsMaterial.MaterialType.IMMERSIVE,
+    materialType: hdsMaterial.MaterialType.ADAPTIVE,
     materialLevel: hdsMaterial.MaterialLevel.EXQUISITE
   }
 }

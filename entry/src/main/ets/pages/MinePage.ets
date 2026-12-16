@@ -20,6 +20,7 @@ import { BusinessError, pasteboard } from '@kit.BasicServicesKit'
 import { hilog } from '@kit.PerformanceAnalysisKit'
 import { PageHeader } from '../components/PageHeader'
 import { SettingItem } from '../components/SettingItem'
+import { REMOTE_CONFIG_VERSION_KEY, remoteConfigService } from '../services/RemoteConfigService'
 import {
   describeHuaweiAuthError,
   huaweiAccountService,
@@ -112,6 +113,11 @@ export struct MinePage {
   @StorageProp('hwAccountAvatarUrl') hwAvatarUrl: string = ''
   /** 进京证会话状态（none/active/expired，BjzSessionService 广播）：入口描述随它变 */
   @StorageProp('bjzSessionState') bjzSessionState: string = 'none'
+  @StorageProp(REMOTE_CONFIG_VERSION_KEY)
+  @Watch('onRemoteConfigChanged')
+  remoteConfigVersion: number = 0
+  /** 是否展示进京证菜单（受远程配置 permit.enabled 与版本区间控制） */
+  @State private permitMenuVisible: boolean = remoteConfigService.isPermitEnabled()
 
   /** 头像网络加载失败：回退到色块头像，不显示破图 */
   @State private avatarLoadFailed: boolean = false
@@ -159,6 +165,14 @@ export struct MinePage {
         credential: loginComponentManager.HuaweiIDCredential) => {
         this.handleLoginResult(error, credential)
       })
+
+  aboutToAppear(): void {
+    this.permitMenuVisible = remoteConfigService.isPermitEnabled()
+  }
+
+  private onRemoteConfigChanged(): void {
+    this.permitMenuVisible = remoteConfigService.isPermitEnabled()
+  }
 
   /** 处理授权登录回调：成功保存登录态，失败按错误码就地提示 */
   private handleLoginResult(error: BusinessError | undefined,
@@ -472,6 +486,9 @@ export struct MinePage {
   }
 
   private openPermit(): void {
+    if (!remoteConfigService.isPermitEnabled()) {
+      return
+    }
     this.getUIContext().getRouter().pushUrl({
       url: 'pages/PermitApplyPage'
     }).catch((err: BusinessError) => {
@@ -976,20 +993,22 @@ export struct MinePage {
         // 单独占一张卡会和身份卡抢权重；放设置页里又不对——设置页三组都是
         // "配置说明"，进京证是"授权 + 自动续办"，性质不同。
         Column() {
-          SettingItem({
-            title: '进京证',
-            description: this.bjzSessionState === 'active'
-              ? '已授权 · 六环外首次申请与自动续办'
-              : '六环外首次申请与自动续办',
-            icon: $r('sys.symbol.car'),
-            onItemClick: (): void => {
-              this.openPermit()
-            }
-          })
+          if (this.permitMenuVisible) {
+            SettingItem({
+              title: '进京证',
+              description: this.bjzSessionState === 'active'
+                ? '已授权 · 六环外首次申请与自动续办'
+                : '六环外首次申请与自动续办',
+              icon: $r('sys.symbol.car'),
+              onItemClick: (): void => {
+                this.openPermit()
+              }
+            })
 
-          Divider()
-            .color(COLOR_DIVIDER)
-            .margin({ left: 60 })
+            Divider()
+              .color(COLOR_DIVIDER)
+              .margin({ left: 60 })
+          }
 
           SettingItem({
             title: '设置',

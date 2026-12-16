@@ -171,13 +171,16 @@ struct Index {
       return
     }
     this.bjzRenewChecked = true
+    if (!remoteConfigService.isPermitEnabled()) {
+      return
+    }
     bjzRenewService.autoRenewIfDue().catch((): void => {
       console.warn('bjz startup check failed')
     })
   }
 
   private async initBjzServices(ctx: common.Context): Promise<void> {
-    await Promise.all([bjzSessionService.init(ctx), bjzRenewService.init(ctx)])
+    await Promise.all([remoteConfigService.init(ctx), bjzSessionService.init(ctx), bjzRenewService.init(ctx)])
     AppStorage.setOrCreate('bjzServicesReady', true)
     this.checkBjzRenew()
   }
