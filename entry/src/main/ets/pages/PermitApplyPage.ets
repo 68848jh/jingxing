@@ -1009,6 +1009,12 @@ struct PermitApplyPage {
         .fontSize(TEXT_CAPTION_SMALL)
         .fontColor(COLOR_TEXT_SECONDARY)
         .margin({ top: 4 })
+      if (this.typeBlockReason(type) !== '') {
+        Text(this.typeBlockReason(type))
+          .fontSize(TEXT_CAPTION_SMALL)
+          .fontColor(COLOR_STATUS_WARNING)
+          .margin({ top: 4 })
+      }
     }
     .width('100%')
     .alignItems(HorizontalAlign.Start)
@@ -1016,8 +1022,11 @@ struct PermitApplyPage {
     .borderRadius(SIZE_BUTTON_RADIUS)
     .backgroundColor(this.applyType === type ? COLOR_ACCENT_FILL : COLOR_BUTTON_BACKGROUND)
     .border({ width: 1, color: this.applyType === type ? COLOR_ACCENT : COLOR_DIVIDER })
+    .opacity(this.typeBlockReason(type) === '' ? 1 : 0.55)
     .onClick((): void => {
-      this.applyType = type
+      if (this.typeBlockReason(type) === '') {
+        this.applyType = type
+      }
     })
   }
 
@@ -1048,6 +1057,7 @@ struct PermitApplyPage {
         this.PermitTypeOption(BjzPermitType.OUTER, '进京证（六环外）', '不限办理次数，每次限通行 7 天')
         this.PermitTypeOption(BjzPermitType.INNER, '进京证（六环内）', '每年每车最多 12 次，每次限通行 7 天')
         Button('下一步').width('100%').backgroundColor(COLOR_ACCENT)
+          .enabled(this.typeBlockReason(this.applyType) === '')
           .onClick((): void => {
             this.applyStep = 2
           })
@@ -1059,7 +1069,9 @@ struct PermitApplyPage {
         } else if (this.driverInfo) {
           this.DriverRow('姓名', this.driverInfo.name)
           this.DriverRow('驾驶证号', this.driverInfo.licenseNo)
-          this.DriverRow('档案编号', this.driverInfo.fileNo)
+          if (this.driverInfo.fileNo !== '') {
+            this.DriverRow('档案编号', this.driverInfo.fileNo)
+          }
         } else {
           Text('未读取到驾驶人信息，请稍后重试').fontSize(TEXT_CAPTION_SMALL)
             .fontColor(COLOR_STATUS_WARNING).width('100%')
@@ -1241,15 +1253,6 @@ struct PermitApplyPage {
           .fontSize(TEXT_CAPTION)
           .fontColor(COLOR_TEXT_MUTED)
           .layoutWeight(1)
-        if (applicationBlock(this.permits, vehicle, true, BjzPermitType.INNER) === '') {
-          Text('申请')
-            .fontSize(TEXT_CAPTION_SMALL)
-            .fontColor(COLOR_ACCENT)
-            .padding({ left: 10, right: 10, top: 6, bottom: 6 })
-            .onClick((): void => {
-              this.editTrip(vehicle, true, BjzPermitType.INNER)
-            })
-        }
       }
       .width('100%')
       .margin({ top: 6 })
@@ -1258,8 +1261,14 @@ struct PermitApplyPage {
           .fontColor(COLOR_STATUS_WARNING).fontSize(TEXT_CAPTION_SMALL).margin({ top: 12 })
         Button('已在官方渠道核实结果').onClick((): void => { this.review(vehicle) })
           .enabled(!this.renewing).fontSize(TEXT_CAPTION).margin({ top: 8 })
-      } else if (applicationBlock(this.permits, vehicle, true) === '') {
-        Button('首次申请六环外').onClick((): void => { this.editTrip(vehicle, true) })
+      } else if (this.canFirstApply(vehicle)) {
+        // 六环外首办可办，或六环内可办且无六环外历史（如六环内到期日续办）：
+        // 统一一个入口，证件类型在向导第 1 步选，不再并排两个按钮
+        Button('申请进京证').onClick((): void => {
+          const type: BjzPermitType = applicationBlock(this.permits, vehicle, true) === ''
+            ? BjzPermitType.OUTER : BjzPermitType.INNER
+          this.editTrip(vehicle, true, type)
+        })
           .enabled(!this.renewing).fontSize(TEXT_CAPTION).margin({ top: 12 })
       } else if (vehicle.listsComplete && this.outerPermitOf(vehicle.vId) !== undefined) {
         // 有历史六环外记录时，首次申请的判定会先返回"请使用续办"，
@@ -1282,6 +1291,24 @@ struct PermitApplyPage {
     .backgroundColor(COLOR_CARD_BACKGROUND)
     .borderRadius(SIZE_CARD_RADIUS)
     .margin({ top: 12 })
+  }
+
+  /** 是否可以进入首次申请向导：六环外首办可办，或六环内可办且本车无六环外历史 */
+  private canFirstApply(vehicle: BjzVehicle): boolean {
+    if (applicationBlock(this.permits, vehicle, true) === '') {
+      return true
+    }
+    return applicationBlock(this.permits, vehicle, true, BjzPermitType.INNER) === ''
+      && this.outerPermitOf(vehicle.vId) === undefined
+  }
+
+  /** 向导第 1 步：某证件类型当前是否可办（空串 = 可办） */
+  private typeBlockReason(type: BjzPermitType): string {
+    const car: BjzVehicle | undefined = this.selected
+    if (!car) {
+      return ''
+    }
+    return applicationBlock(this.permits, car, true, type)
   }
 
   private innerSummary(vId: string): string {

@@ -80,8 +80,9 @@ interface DriverRaw {
   xm?: string
   jszh?: string
   sfzmhm?: string
-  dabh?: string
-  dabhbh?: string
+  /** 档案编号：官方返回可能是数字（实测），统一按 string | number 接收再转字符串 */
+  dabh?: string | number
+  dabhbh?: string | number
 }
 
 interface DriverBody {
@@ -408,16 +409,24 @@ export class BjzPermitService {
     }
     const raw: DriverRaw | undefined = body && body.code === BJZ_CODE_OK ? body.data : undefined
     if (!raw) {
+      log.w('getJsrxx no data: code=' + String(body && body.code !== undefined ? body.code : -1)
+        + ' msg=' + String(body && body.msg !== undefined ? body.msg : ''))
       return undefined
     }
     const name: string = raw.jsrxm !== undefined && raw.jsrxm !== ''
       ? raw.jsrxm : (raw.xm !== undefined ? raw.xm : '')
     const licenseNo: string = raw.jszh !== undefined && raw.jszh !== ''
       ? raw.jszh : (raw.sfzmhm !== undefined ? raw.sfzmhm : '')
-    const fileNo: string = raw.dabh !== undefined && raw.dabh !== ''
-      ? raw.dabh : (raw.dabhbh !== undefined ? raw.dabhbh : '')
-    if (!filled(name) || !filled(licenseNo) || !filled(fileNo)) {
-      log.w('driver info incomplete')
+    const fileNo: string = raw.dabh !== undefined && raw.dabh !== null && String(raw.dabh) !== ''
+      ? String(raw.dabh)
+      : (raw.dabhbh !== undefined && raw.dabhbh !== null ? String(raw.dabhbh) : '')
+    // 【档案编号可为空】官方 getJsrxx 实测只返回姓名与驾驶证号（dabh 为空），
+    // 官方 App「人员信息」步骤也只有这两项。checkNum/申请里的 dabh 按官方
+    // 抓包口径传字符串 "null"。真正必需的只有姓名与驾驶证号。
+    if (!filled(name) || !filled(licenseNo)) {
+      log.w('driver info incomplete: keys=' + Object.keys(raw).join(',')
+        + ' name=' + String(filled(name)) + ' license=' + String(filled(licenseNo))
+        + ' file=' + String(filled(fileNo)))
       return undefined
     }
     return { name: name, licenseNo: licenseNo, fileNo: fileNo }
@@ -427,7 +436,8 @@ export class BjzPermitService {
     const request: CheckNumRequest = {
       jsrxm: driver.name,
       jszh: driver.licenseNo,
-      dabh: driver.fileNo,
+      // 档案编号官方未返回时按抓包口径传字符串 "null"
+      dabh: driver.fileNo !== '' ? driver.fileNo : 'null',
       txrxx: [],
       txrkg: '0',
       wtxr: ''
