@@ -447,8 +447,11 @@ struct PermitApplyPage {
     if (!this.first || !trip || this.renewing) {
       return
     }
-    // 不沿用其他地点的坐标、地区代码或道路代码。
-    this.draft = [trip.district, '', trip.address, '', '', '', '', this.draft[7], this.draft[8], trip.roadName, '']
+    // 参考地按填报表单格式一次填满：区县/地址/高德+百度坐标/进京目的(自驾旅游 01)/道路名；
+    // 地区代码与道路代码官方字典未公开，留空由用户核对填写。
+    this.draft = [trip.district, trip.districtCode, trip.address,
+      String(trip.longitude), String(trip.latitude), String(trip.mapLongitude), String(trip.mapLatitude),
+      trip.reasonLabel, trip.reasonCode, trip.roadName, trip.roadCode]
     this.suggestion = undefined
     this.tip = ''
   }
