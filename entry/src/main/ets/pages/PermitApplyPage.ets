@@ -609,10 +609,23 @@ struct PermitApplyPage {
     this.renewing = true
     if (first) {
       const res = await bjzRenewService.submitFirstApplication(car, info, true, this.applyType)
+      const ok: boolean = res.outcome === BjzRenewOutcome.SUCCESS
+        || res.outcome === BjzRenewOutcome.PENDING_VERIFY
+      if (ok) {
+        // 【自动申请闭环】首次申请成功即保存固定续办行程并开启自动续办：
+        // 到期当天打开 App（启动/回前台）由 autoRenewIfDue 自动提交次日续办，
+        // 不再需要用户手动再点一次「申请」。
+        await bjzRenewService.saveTrip(car, info)
+        await bjzRenewService.setAutoRenew(true)
+        this.autoRenew = bjzRenewService.isAutoRenewEnabled()
+      }
       if (res.outcome !== BjzRenewOutcome.FAILED || bjzRenewService.pendingDate(car) || !bjzSessionService.hasSession()) {
         this.cancelEditing()
       }
       this.showResult(res)
+      if (ok) {
+        this.tip = this.tip + '；已保存为续办行程并开启自动续办，到期当天自动申请'
+      }
     } else {
       const saved = await bjzRenewService.saveTrip(car, info)
       if (saved) {
