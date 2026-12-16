@@ -90,6 +90,8 @@ const TAG: string = 'RemoteConfig'
 const STORE_NAME: string = 'jingxing_remote_config'
 const KEY_CONFIG_JSON: string = 'configJson'
 const KEY_LAST_FETCH_MS: string = 'lastFetchMs'
+/** 缓存配置所属的客户端 versionCode：升级后旧缓存不可信，丢弃并立即刷新 */
+const KEY_CONFIG_VERSION_CODE: string = 'configVersionCode'
 /**
  * 旧版本持久化"已关闭公告"用的键。现在关闭只对本次使用有效，不再写入；
  * 保留常量只为启动时把老包写下的数据清掉，免得升级后旧公告仍被永久挡住。
@@ -233,7 +235,10 @@ function buildDefaultConfig(): RemoteConfigData {
       ttlMs: SHOT_TTL_MS
     },
     permit: {
-      enabled: true
+      // 【默认关闭】进京证是版本闸门控制的功能：没拉到远程配置前一律不展示，
+      // 拉到后由 permit 区块（enabled + minVersionCode）决定是否开放。
+      // 默认 true 会让 1.0.1（闸门 min=1.1.0）在拉取完成前先闪出入口。
+      enabled: false
     },
     notice: {
       enabled: false,
@@ -615,17 +620,30 @@ export class RemoteConfigService {
         await store.flush()
       }
       if (typeof savedJson === 'string' && savedJson !== '') {
-        const parsed: RemoteConfigData | null = this.parseConfig(savedJson)
-        if (parsed !== null) {
-          this.current = parsed
-          logi('loaded cached remote config v' + parsed.configVersion)
-        } else {
-          // 缓存已损坏：清掉，免得每次启动重复解析；同时清空拉取时间，让下次刷新不受冷却限制
-          logw('cached remote config corrupted, cleared')
-          this.lastFetchMs = 0
+        const savedCode: number = store.getSync(KEY_CONFIG_VERSION_CODE, 0) as number
+        if (savedCode !== this.appVersionCode) {
+          // 应用升级后旧版本时期拉的配置不再可信（可能缺新版本区块/闸门），
+          // 丢弃缓存并清 lastFetchMs，让本次启动立即刷新；刷新前用默认值（permit 默认关）
+          logi('drop cached remote config from other app version: cached=' + String(savedCode)
+            + ' current=' + String(this.appVersionCode))
           store.deleteSync(KEY_CONFIG_JSON)
           store.deleteSync(KEY_LAST_FETCH_MS)
+          store.deleteSync(KEY_CONFIG_VERSION_CODE)
           await store.flush()
+          this.lastFetchMs = 0
+        } else {
+          const parsed: RemoteConfigData | null = this.parseConfig(savedJson)
+          if (parsed !== null) {
+            this.current = parsed
+            logi('loaded cached remote config v' + parsed.configVersion)
+          } else {
+          // 缓存已损坏：清掉，免得每次启动重复解析；同时清空拉取时间，让下次刷新不受冷却限制
+            logw('cached remote config corrupted, cleared')
+            this.lastFetchMs = 0
+            store.deleteSync(KEY_CONFIG_JSON)
+            store.deleteSync(KEY_LAST_FETCH_MS)
+            await store.flush()
+          }
         }
       }
     } catch (err) {
@@ -653,6 +671,7 @@ export class RemoteConfigService {
       try {
         await store.put(KEY_CONFIG_JSON, body)
         await store.put(KEY_LAST_FETCH_MS, this.lastFetchMs)
+        await store.put(KEY_CONFIG_VERSION_CODE, this.appVersionCode)
         await store.flush()
       } catch (err) {
         logw('persist remote config failed: ' + String(err))
