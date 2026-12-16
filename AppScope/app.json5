@@ -2,7 +2,7 @@
   "app": {
     "bundleName": "com.jingxingmap.client",
     "vendor": "jingxing",
-    "versionCode": 1010000,
+    "versionCode": 1010001,
     "versionName": "1.1.0",
     "buildVersion": "1",
     "icon": "$media:layered_image",
