@@ -434,3 +434,18 @@ test('inner application submits jjzzl=01 with day-2 date', async () => {
   assert.equal(mock.sent[0].jjzzl, '01')
   assert.equal(mock.sent[0].jjrq, date(1))
 })
+
+test('inBeijing trip uses stay address and jingState=1', async () => {
+  const { car, trip, date, validTrip, buildOuterPayload } = harness()
+  const c = car(1)
+  const driver = { name: '张三', licenseNo: '110101199001011234', fileNo: '' }
+  const inBj = { ...trip, inBeijing: true, stayAddress: '北京市朝阳区某小区', roadName: '', roadCode: '' }
+  assert.equal(validTrip(inBj), true)
+  const payload = buildOuterPayload(c, driver, inBj, date(1))
+  assert.equal(payload.jingState, '1')
+  assert.equal(payload.zjxxdz, '北京市朝阳区某小区')
+  // 在京但无在京地址 → 无效
+  assert.equal(validTrip({ ...inBj, stayAddress: '' }), false)
+  // 不在京必须有道路名称与代码
+  assert.equal(validTrip({ ...trip, roadCode: '' }), false)
+})

@@ -186,6 +186,10 @@ export interface BjzOuterApplicationInfo {
   roadCode: string
   roadName: string
   applyDate: string
+  /** 车辆是否已在京：是则填在京详细地址（不再选进京道路） */
+  inBeijing?: boolean
+  /** 在京详细地址（inBeijing 时必填） */
+  stayAddress?: string
 }
 
 export interface BjzQualification {
@@ -198,12 +202,19 @@ function filled(value: string): boolean {
 }
 
 export function validTrip(info: BjzOuterApplicationInfo): boolean {
-  return !!info && filled(info.district) && filled(info.address) && filled(info.districtCode)
-    && filled(info.reasonCode) && filled(info.reasonLabel) && filled(info.roadName) && filled(info.roadCode)
-    && Number.isFinite(info.longitude) && Number.isFinite(info.latitude)
-    && Number.isFinite(info.mapLongitude) && Number.isFinite(info.mapLatitude)
-    && info.longitude >= 115 && info.longitude <= 118 && info.latitude >= 39 && info.latitude <= 42
-    && info.mapLongitude >= 115 && info.mapLongitude <= 118 && info.mapLatitude >= 39 && info.mapLatitude <= 42
+  if (!info || !filled(info.district) || !filled(info.address) || !filled(info.districtCode)
+    || !filled(info.reasonCode) || !filled(info.reasonLabel)
+    || !Number.isFinite(info.longitude) || !Number.isFinite(info.latitude)
+    || !Number.isFinite(info.mapLongitude) || !Number.isFinite(info.mapLatitude)
+    || info.longitude < 115 || info.longitude > 118 || info.latitude < 39 || info.latitude > 42
+    || info.mapLongitude < 115 || info.mapLongitude > 118 || info.mapLatitude < 39 || info.mapLatitude > 42) {
+    return false
+  }
+  // 车辆已在京：填在京详细地址，不选进京道路；不在京：必须选进京道路（名称 + 代码）
+  if (info.inBeijing === true) {
+    return filled(info.stayAddress ?? '')
+  }
+  return filled(info.roadName) && filled(info.roadCode)
 }
 
 export function buildOuterPayload(vehicle: BjzVehicle, driver: BjzDriver,
@@ -212,7 +223,8 @@ export function buildOuterPayload(vehicle: BjzVehicle, driver: BjzDriver,
   const time: number = parseBjzTime(date)
   if (!validTrip(info) || time < todayStart() || formatBjzDate(time) !== date || !vehicle.listsComplete
     || !filled(vehicle.vId) || !filled(vehicle.hphm) || !filled(vehicle.hpzl)
-    || !filled(driver.name) || !filled(driver.licenseNo) || !filled(driver.fileNo)) {
+    || !filled(driver.name) || !filled(driver.licenseNo)) {
+    // 档案编号（dabh）官方 getJsrxx 不返回、可为空，不作为提交前置条件
     return undefined
   }
   return {
@@ -222,7 +234,7 @@ export function buildOuterPayload(vehicle: BjzVehicle, driver: BjzDriver,
     sqdzbdwd: String(info.mapLatitude),
     xxdz: info.address.trim(),
     sfzj: '1',
-    zjxxdz: info.address.trim(),
+    zjxxdz: info.inBeijing === true ? (info.stayAddress ?? '').trim() : info.address.trim(),
     hpzl: vehicle.hpzl,
     vId: vehicle.vId,
     jsrxm: driver.name,
@@ -237,7 +249,8 @@ export function buildOuterPayload(vehicle: BjzVehicle, driver: BjzDriver,
     area: info.district.trim(),
     jjdzgdwd: '',
     jjdzgdjd: '',
-    jingState: '',
+    // 车辆是否在京：在京填 '1'（zjxxdz 用用户填写的在京详细地址），不在京保持空串（官方抓包口径）
+    jingState: info.inBeijing === true ? '1' : '',
     zjxxdzgdjd: String(info.longitude),
     zjxxdzgdwd: String(info.latitude),
     jjlkgdjd: '',

@@ -60,6 +60,31 @@ const REASON_OPTIONS: ReasonOption[] = [
   { code: '06', label: '其他' }
 ]
 
+interface RoadOption {
+  name: string
+  code: string
+}
+
+/** 北京 16 区：官方抓包口径 jjdq 可直接传区名 */
+const BEIJING_DISTRICTS: string[] = [
+  '东城区', '西城区', '朝阳区', '海淀区', '丰台区', '石景山区', '门头沟区', '房山区',
+  '通州区', '顺义区', '昌平区', '大兴区', '怀柔区', '平谷区', '密云区', '延庆区'
+]
+
+/** 常见进京道路：仅京藏高速(00401)/其他道路(00606)有公开代码，其余道路代码由用户核对填写 */
+const ROAD_OPTIONS: RoadOption[] = [
+  { name: '京藏高速', code: '00401' },
+  { name: '京承高速', code: '' },
+  { name: '京平高速', code: '' },
+  { name: '大广高速', code: '' },
+  { name: '京港澳高速', code: '' },
+  { name: '京哈高速', code: '' },
+  { name: '京沪高速', code: '' },
+  { name: '京开高速', code: '' },
+  { name: '京新高速', code: '' },
+  { name: '其他道路', code: '00606' }
+]
+
 @Entry
 @Component
 struct PermitApplyPage {
@@ -103,6 +128,11 @@ struct PermitApplyPage {
   /** 可选进京日期（第 2~4 日，官方 checkHandle 返回后过滤） */
   @State private dateOptions: string[] = []
   @State private datesLoading: boolean = false
+  /** 车辆是否在京（是 → 在京详细地址；否 → 选择进京道路） */
+  @State private inBeijing: boolean = false
+  @State private stayAddress: string = ''
+  @State private destOpen: boolean = false
+  @State private roadOpen: boolean = false
   private selected: BjzVehicle | undefined = undefined
   private fields: string[] = ['目的地区县', '进京地区代码', '详细目的地', '高德经度', '高德纬度', '百度经度', '百度纬度',
     '进京目的', '目的代码', '进京道路', '道路代码']
@@ -374,6 +404,10 @@ struct PermitApplyPage {
     this.entryDate = ''
     this.applyStep = 1
     this.applyType = BjzPermitType.OUTER
+    this.inBeijing = false
+    this.stayAddress = ''
+    this.destOpen = false
+    this.roadOpen = false
     this.driverInfo = undefined
     this.driverLoading = false
     this.dateOptions = []
@@ -397,6 +431,10 @@ struct PermitApplyPage {
     this.draft = info ? [info.district, info.districtCode, info.address, String(info.longitude), String(info.latitude),
       String(info.mapLongitude), String(info.mapLatitude), info.reasonLabel, info.reasonCode, info.roadName, info.roadCode]
       : this.fields.map((): string => '')
+    this.inBeijing = info !== undefined && info.inBeijing === true
+    this.stayAddress = info !== undefined && info.stayAddress !== undefined ? info.stayAddress : ''
+    this.destOpen = false
+    this.roadOpen = false
     this.editing = true
     if (first) {
       this.loadApplyMeta(car, type)
@@ -433,6 +471,33 @@ struct PermitApplyPage {
       this.driverLoading = false
       this.datesLoading = false
     }
+  }
+
+  private selectDistrict(d: string): void {
+    this.editField(0, d)
+    // jjdq 官方抓包口径可直接传区名
+    this.draft[1] = d
+  }
+
+  private selectRoad(r: RoadOption): void {
+    this.draft[9] = r.name
+    this.draft[10] = r.code
+  }
+
+  private destSummary(): string {
+    const d: string = this.draft.length > 0 ? this.draft[0] : ''
+    const a: string = this.draft.length > 2 ? this.draft[2] : ''
+    if (d === '' && a === '') {
+      return '请选择地区并填写详细地址'
+    }
+    return (d + ' ' + a).trim()
+  }
+
+  private roadSummary(): string {
+    if (this.inBeijing) {
+      return this.stayAddress !== '' ? '在京：' + this.stayAddress : '在京（请填写详细地址）'
+    }
+    return this.draft.length > 9 && this.draft[9] !== '' ? this.draft[9] : '请选择进京道路'
   }
 
   /** 第 N 日 + MM-DD：明天 = 第 2 日 */
@@ -485,17 +550,21 @@ struct PermitApplyPage {
     const info: BjzOuterApplicationInfo = {
       district: v[0], districtCode: v[1], address: v[2], longitude: Number(v[3]), latitude: Number(v[4]),
       mapLongitude: Number(v[5]), mapLatitude: Number(v[6]), reasonLabel: v[7], reasonCode: v[8],
-      roadName: v[9], roadCode: v[10], applyDate: this.entryDate
+      roadName: v[9], roadCode: v[10], applyDate: this.entryDate,
+      inBeijing: this.inBeijing, stayAddress: this.stayAddress.trim()
     }
     if (!validTrip(info)) {
-      this.tip = '请核实实际进京道路，补全行程、官方代码和两组坐标'
+      this.tip = '请补全目的地（地区、详细地址、坐标）和进京道路信息'
       return
     }
     const first = this.first
     const actionText = first ? '确认提交' : '确认保存'
     const typeLabel: string = this.applyType === BjzPermitType.INNER ? '六环内' : '六环外'
+    const roadText: string = info.inBeijing === true
+      ? '车辆已在京，在京地址' + (info.stayAddress ?? '')
+      : '经' + info.roadName + '进京'
     const message = car.hphm + ' · ' + typeLabel + ' · ' + (first ? info.applyDate : '固定续办行程')
-      + '。目的地为' + info.district + info.address + '，经' + info.roadName + '进京，事由为' + info.reasonLabel
+      + '。目的地为' + info.district + info.address + '，' + roadText + '，事由为' + info.reasonLabel
       + '。使用当前账号驾驶人资料，无同行人。' + (first ? '将立即向交管服务申请。' : '行程将保存在本机，自动续办开启时将按此行程申请。')
     this.getUIContext().showAlertDialog({
       title: first ? '确认首次申请' : '确认续办资料', message: message,
@@ -1152,20 +1221,141 @@ struct PermitApplyPage {
           }.width('100%').padding(12).borderRadius(SIZE_BUTTON_RADIUS).backgroundColor(COLOR_BUTTON_BACKGROUND)
         }
 
-        Text('目的地与进京道路（官方代码与坐标请核对官方资料）')
-          .fontSize(TEXT_CAPTION).fontWeight(FontWeight.Medium).fontColor(COLOR_TEXT_PRIMARY).width('100%')
-        Text('仅适用于本人驾驶、无同行人的行程。无法确认代码请在官方渠道办理。')
-          .fontSize(TEXT_CAPTION_SMALL).fontColor(COLOR_TEXT_SECONDARY).width('100%')
-        ForEach(this.fields, (name: string, index: number) => {
-          if (index !== 7 && index !== 8) {
+        // ============ 目的地：选择地区 + 详细地址（展开式） ============
+        Column() {
+          Row() {
+            Text('目的地')
+              .fontSize(TEXT_CAPTION).fontWeight(FontWeight.Medium).fontColor(COLOR_TEXT_PRIMARY)
+            Blank()
+            Text(this.destSummary())
+              .fontSize(TEXT_CAPTION_SMALL)
+              .fontColor(this.destSummary() === '请选择地区并填写详细地址' ? COLOR_TEXT_MUTED : COLOR_TEXT_PRIMARY)
+              .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+              .layoutWeight(1).textAlign(TextAlign.End)
+            SymbolGlyph($r(this.destOpen ? 'sys.symbol.chevron_up' : 'sys.symbol.chevron_down'))
+              .fontSize(12).fontColor([COLOR_TEXT_MUTED]).margin({ left: 6 })
+          }
+          .width('100%').height(40).alignItems(VerticalAlign.Center)
+          .onClick((): void => { this.destOpen = !this.destOpen })
+
+          if (this.destOpen) {
+            Text('选择地区')
+              .fontSize(TEXT_CAPTION_SMALL).fontColor(COLOR_TEXT_SECONDARY).width('100%')
+            Flex({ wrap: FlexWrap.Wrap }) {
+              ForEach(BEIJING_DISTRICTS, (d: string) => {
+                Text(d)
+                  .fontSize(TEXT_CAPTION_SMALL)
+                  .fontColor(this.draft[0] === d ? Color.White : COLOR_TEXT_PRIMARY)
+                  .padding({ left: 10, right: 10, top: 6, bottom: 6 })
+                  .backgroundColor(this.draft[0] === d ? COLOR_ACCENT : COLOR_BUTTON_BACKGROUND)
+                  .borderRadius(SIZE_BUTTON_RADIUS)
+                  .margin({ right: 6, bottom: 6 })
+                  .onClick((): void => { this.selectDistrict(d) })
+              }, (d: string) => d)
+            }.width('100%')
             Row() {
-              Text(name).width('40%').fontSize(TEXT_CAPTION_SMALL).fontColor(COLOR_TEXT_PRIMARY)
-              TextInput({ text: this.draft[index], placeholder: '请填写' })
+              Text('详细地址').width('40%').fontSize(TEXT_CAPTION_SMALL).fontColor(COLOR_TEXT_PRIMARY)
+              TextInput({ text: this.draft[2], placeholder: '请填写详细目的地' })
                 .fontSize(TEXT_CAPTION).layoutWeight(1).maxLength(100)
-                .onChange((value: string): void => { this.editField(index, value) })
+                .onChange((value: string): void => { this.editField(2, value) })
+            }
+            Row() {
+              Text('高德经度').width('40%').fontSize(TEXT_CAPTION_SMALL).fontColor(COLOR_TEXT_PRIMARY)
+              TextInput({ text: this.draft[3], placeholder: '请填写' })
+                .fontSize(TEXT_CAPTION).layoutWeight(1).maxLength(30)
+                .onChange((value: string): void => { this.editField(3, value) })
+            }
+            Row() {
+              Text('高德纬度').width('40%').fontSize(TEXT_CAPTION_SMALL).fontColor(COLOR_TEXT_PRIMARY)
+              TextInput({ text: this.draft[4], placeholder: '请填写' })
+                .fontSize(TEXT_CAPTION).layoutWeight(1).maxLength(30)
+                .onChange((value: string): void => { this.editField(4, value) })
+            }
+            Row() {
+              Text('百度经度').width('40%').fontSize(TEXT_CAPTION_SMALL).fontColor(COLOR_TEXT_PRIMARY)
+              TextInput({ text: this.draft[5], placeholder: '请填写' })
+                .fontSize(TEXT_CAPTION).layoutWeight(1).maxLength(30)
+                .onChange((value: string): void => { this.editField(5, value) })
+            }
+            Row() {
+              Text('百度纬度').width('40%').fontSize(TEXT_CAPTION_SMALL).fontColor(COLOR_TEXT_PRIMARY)
+              TextInput({ text: this.draft[6], placeholder: '请填写' })
+                .fontSize(TEXT_CAPTION).layoutWeight(1).maxLength(30)
+                .onChange((value: string): void => { this.editField(6, value) })
             }
           }
-        }, (name: string): string => name)
+        }.width('100%').alignItems(HorizontalAlign.Start)
+
+        // ============ 进京道路：车辆是否在京（是→在京详细地址 / 否→选择进京道路） ============
+        Column() {
+          Row() {
+            Text('进京道路')
+              .fontSize(TEXT_CAPTION).fontWeight(FontWeight.Medium).fontColor(COLOR_TEXT_PRIMARY)
+            Blank()
+            Text(this.roadSummary())
+              .fontSize(TEXT_CAPTION_SMALL)
+              .fontColor(this.roadSummary() === '请选择进京道路' ? COLOR_TEXT_MUTED : COLOR_TEXT_PRIMARY)
+              .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+              .layoutWeight(1).textAlign(TextAlign.End)
+            SymbolGlyph($r(this.roadOpen ? 'sys.symbol.chevron_up' : 'sys.symbol.chevron_down'))
+              .fontSize(12).fontColor([COLOR_TEXT_MUTED]).margin({ left: 6 })
+          }
+          .width('100%').height(40).alignItems(VerticalAlign.Center)
+          .onClick((): void => { this.roadOpen = !this.roadOpen })
+
+          if (this.roadOpen) {
+            Row({ space: 8 }) {
+              Text('车辆是否在京')
+                .fontSize(TEXT_CAPTION_SMALL).fontColor(COLOR_TEXT_SECONDARY)
+              Blank()
+              Text('是')
+                .fontSize(TEXT_CAPTION_SMALL)
+                .fontColor(this.inBeijing ? Color.White : COLOR_TEXT_PRIMARY)
+                .padding({ left: 16, right: 16, top: 6, bottom: 6 })
+                .backgroundColor(this.inBeijing ? COLOR_ACCENT : COLOR_BUTTON_BACKGROUND)
+                .borderRadius(SIZE_BUTTON_RADIUS)
+                .onClick((): void => { this.inBeijing = true })
+              Text('否')
+                .fontSize(TEXT_CAPTION_SMALL)
+                .fontColor(!this.inBeijing ? Color.White : COLOR_TEXT_PRIMARY)
+                .padding({ left: 16, right: 16, top: 6, bottom: 6 })
+                .backgroundColor(!this.inBeijing ? COLOR_ACCENT : COLOR_BUTTON_BACKGROUND)
+                .borderRadius(SIZE_BUTTON_RADIUS)
+                .onClick((): void => { this.inBeijing = false })
+            }.width('100%')
+
+            if (this.inBeijing) {
+              Row() {
+                Text('在京详细地址').width('40%').fontSize(TEXT_CAPTION_SMALL).fontColor(COLOR_TEXT_PRIMARY)
+                TextInput({ text: this.stayAddress, placeholder: '请填写在京详细地址' })
+                  .fontSize(TEXT_CAPTION).layoutWeight(1).maxLength(100)
+                  .onChange((value: string): void => { this.stayAddress = value })
+              }
+            } else {
+              Flex({ wrap: FlexWrap.Wrap }) {
+                ForEach(ROAD_OPTIONS, (r: RoadOption) => {
+                  Text(r.name)
+                    .fontSize(TEXT_CAPTION_SMALL)
+                    .fontColor(this.draft[9] === r.name ? Color.White : COLOR_TEXT_PRIMARY)
+                    .padding({ left: 10, right: 10, top: 6, bottom: 6 })
+                    .backgroundColor(this.draft[9] === r.name ? COLOR_ACCENT : COLOR_BUTTON_BACKGROUND)
+                    .borderRadius(SIZE_BUTTON_RADIUS)
+                    .margin({ right: 6, bottom: 6 })
+                    .onClick((): void => { this.selectRoad(r) })
+                }, (r: RoadOption) => r.name)
+              }.width('100%')
+              Row() {
+                Text('道路代码').width('40%').fontSize(TEXT_CAPTION_SMALL).fontColor(COLOR_TEXT_PRIMARY)
+                TextInput({ text: this.draft[10], placeholder: '请核对填写' })
+                  .fontSize(TEXT_CAPTION).layoutWeight(1).maxLength(20)
+                  .onChange((value: string): void => { this.draft[10] = value })
+              }
+            }
+          }
+        }.width('100%').alignItems(HorizontalAlign.Start)
+
+        Text('仅适用于本人驾驶、无同行人的行程。官方代码请核对官方资料，无法确认请在官方渠道办理。')
+          .fontSize(TEXT_CAPTION_SMALL).fontColor(COLOR_TEXT_SECONDARY).width('100%')
 
         Row({ space: 10 }) {
           Button('上一步').layoutWeight(1).backgroundColor(COLOR_BUTTON_BACKGROUND).fontColor(COLOR_TEXT_PRIMARY)
