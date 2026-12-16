@@ -18,7 +18,7 @@ function harness() {
     now: Date.parse('2026-12-14T15:59:59Z'), dates: [], qualification: { code: 200, data: true },
     receipt: { code: 200, data: { applyId: 'receipt' } } }
   const deps = {
-    makeLogger: () => ({ i() {}, w() {} }),
+    makeLogger: () => ({ i() {}, w() {}, evt() {} }),
     bjzSessionService: { hasSession: () => mock.session, ensureJjzToken: async () => {
       await mock.beforeRequest?.()
       return { ok: mock.session, token: '', needLogin: !mock.session }
@@ -49,12 +49,12 @@ function harness() {
     else if (path === deps.BJZ_PATH_JSRXX) body = { code: 200, data: { jsrxm: 'Test', jszh: 'L', dabh: 'F' } }
     else if (path === deps.BJZ_PATH_CHECK_NUM) body = mock.qualification
     else if (path === deps.BJZ_PATH_CHECK_HANDLE) {
-      assert.equal(JSON.parse(raw).jjzzl, '02')
+      assert.ok(['01', '02'].includes(JSON.parse(raw).jjzzl))
       body = { code: 200, data: { jjrqs: mock.dates } }
     } else if (path === deps.BJZ_PATH_INSERT_APPLY) {
       const payload = JSON.parse(raw)
       mock.sent.push(payload)
-      assert.equal(payload.jjzzl, '02')
+      assert.ok(['01', '02'].includes(payload.jjzzl))
       assert.ok(JSON.parse(storage.get('pendingApply')).some(p => p.plate === payload.hphm))
       if (!mock.receipt) return { ok: false, status: 0, body: '', error: 'timeout' }
       body = mock.receipt
@@ -87,7 +87,8 @@ function pageHarness() {
     .replace('struct PermitApplyPage', 'class PermitApplyPage').replace(/@(State|StorageProp|Watch)(\([^)]*\))? /g, '')
   const js = stripTypeScriptTypes(fields + '}', { mode: 'transform' })
   const page = runInNewContext(js + '\nnew PermitApplyPage()', {
-    ...h, webview: { WebviewController: class {} }, extractSsoToken: () => 'unused'
+    ...h, webview: { WebviewController: class {} }, extractSsoToken: () => 'unused',
+    Scroller: class {}
   })
   return { ...h, page, source }
 }
@@ -108,7 +109,7 @@ test('login form is inline and starts without authorization', () => {
 test('first application suggests a destination without populating the draft until selected', () => {
   const { page, car, date, suggestOuterTrip, suggestedRoad } = pageHarness()
   page.editTrip(car(1), true)
-  assert.equal(page.entryDate, date(0))
+  assert.equal(page.entryDate, '')
   assert.ok(page.draft.every(x => x === ''))
   const candidate = page.suggestion
   assert.notEqual(suggestOuterTrip(candidate.address).address, candidate.address)
@@ -125,20 +126,23 @@ test('first application suggests a destination without populating the draft unti
   assert.equal(page.entryDate, '')
 })
 
-test('first application never switches to another available day without confirmation', async () => {
-  const { ready, car, date, mock, trip } = harness()
+test('first application only accepts dates from the official available list', async () => {
+  const { ready, car, date, mock, trip, BjzRenewOutcome } = harness()
   const s = await ready(), c = car(1)
   mock.cars = [c]
-  mock.dates = [date(1), date(2)]
-  await s.submitFirstApplication(c, { ...trip, applyDate: date(1) }, true)
+  mock.dates = [date(1)]
+  // 过去日期：拒绝，不发请求
+  const past = await s.submitFirstApplication(c, { ...trip, applyDate: date(-1) }, true)
+  assert.equal(past.outcome, BjzRenewOutcome.FAILED)
   assert.equal(mock.requests.length, 0)
-  await s.submitFirstApplication(c, trip, true)
+  // 不在官方可选日期里：选不到日期，不提交
+  const notOffered = await s.submitFirstApplication(c, { ...trip, applyDate: date(2) }, true)
+  assert.notEqual(notOffered.outcome, BjzRenewOutcome.SUCCESS)
   assert.equal(mock.sent.length, 0)
-  mock.now += 1000
-  await s.submitFirstApplication(c, trip, true)
-  assert.equal(mock.sent.length, 0)
-  await s.submitFirstApplication(c, { ...trip, applyDate: date(0) }, true)
-  assert.deepEqual(mock.sent.map(p => p.jjrq), [date(0)])
+  // 官方可选的第 2 日：按用户选定日期提交，不擅自换日期
+  const ok = await s.submitFirstApplication(c, { ...trip, applyDate: date(1) }, true)
+  assert.equal(ok.outcome, BjzRenewOutcome.SUCCESS)
+  assert.deepEqual(mock.sent.map(p => p.jjrq), [date(1)])
 })
 
 test('strict calendar and Beijing midnight', () => {
@@ -390,4 +394,36 @@ test('cancellation or date rollover just before transmission prevents sending', 
     assert.equal(s.pendingDate(c), '')
     assert.equal(mock.requests.length, 4)
   }
+})
+
+test('inner permit expiry day allows applying outer or inner', async () => {
+  const { ready, car, date, applicationBlock, BjzPermitType } = harness()
+  const c = car(1)
+  const rec = (offset, status, type) => ({
+    vId: '1', hphm: 'mock-1', hpzl: '02',
+    jjzzl: type === BjzPermitType.INNER ? '01' : '02',
+    permitType: type, permitTypeName: '', applyId: '',
+    effectiveTime: date(offset - 6), expireTime: date(offset),
+    status, canRenew: true, blockReason: ''
+  })
+  const innerToday = rec(0, '生效中', BjzPermitType.INNER)
+  // 六环内证今天到期：可办六环外，也可办六环内
+  assert.equal(applicationBlock([innerToday], c, true, BjzPermitType.OUTER), '')
+  assert.equal(applicationBlock([innerToday], c, true, BjzPermitType.INNER), '')
+  // 六环内证生效中未到期（明天到期）：两个都拦
+  const innerActive = rec(1, '生效中', BjzPermitType.INNER)
+  assert.notEqual(applicationBlock([innerActive], c, true, BjzPermitType.OUTER), '')
+  assert.notEqual(applicationBlock([innerActive], c, true, BjzPermitType.INNER), '')
+})
+
+test('inner application submits jjzzl=01 with day-2 date', async () => {
+  const { ready, mock, car, trip, date, BjzPermitType, BjzRenewOutcome } = harness()
+  const s = await ready(), c = car(1)
+  mock.cars = [c]
+  mock.dates = [date(1), date(2), date(3)]
+  const res = await s.submitFirstApplication(c, { ...trip, applyDate: date(1) }, true, BjzPermitType.INNER)
+  assert.equal(res.outcome, BjzRenewOutcome.SUCCESS)
+  assert.equal(mock.sent.length, 1)
+  assert.equal(mock.sent[0].jjzzl, '01')
+  assert.equal(mock.sent[0].jjrq, date(1))
 })

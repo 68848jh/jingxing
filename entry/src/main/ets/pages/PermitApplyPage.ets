@@ -5,6 +5,7 @@ import { applicationBlock, bjzRenewService, BjzRenewOutcome, BjzRenewResult, cro
 import { bjzLoginService, BjzLoginFailure, BjzLoginResult } from '../services/BjzLoginService'
 import { BjzTripSuggestion, suggestedRoad, suggestOuterTrip } from '../models/BjzTripSuggestions'
 import {
+  BjzDriver,
   BjzPermitRecord,
   BjzPermitType,
   BjzStateResult,
@@ -17,6 +18,7 @@ import {
 } from '../models/BjzModels'
 import {
   COLOR_ACCENT,
+  COLOR_ACCENT_FILL,
   COLOR_BUTTON_BACKGROUND,
   COLOR_CARD_BACKGROUND,
   COLOR_DIVIDER,
@@ -42,6 +44,21 @@ import {
 
 /** 卡片统一宽度：撑满减左右留白（width 100% 再加左右 margin 会溢出屏幕） */
 const CARD_WIDTH: string = 'calc(100% - 32vp)'
+
+interface ReasonOption {
+  code: string
+  label: string
+}
+
+/** 官方进京目的代码（jjmd）：按官方 App 选项顺序 01-06 */
+const REASON_OPTIONS: ReasonOption[] = [
+  { code: '01', label: '自驾旅游' },
+  { code: '02', label: '看病就医' },
+  { code: '03', label: '探亲访友' },
+  { code: '04', label: '学习培训' },
+  { code: '05', label: '公务差旅' },
+  { code: '06', label: '其他' }
+]
 
 @Entry
 @Component
@@ -78,6 +95,14 @@ struct PermitApplyPage {
   @State private draft: string[] = []
   @State private suggestion: BjzTripSuggestion | undefined = undefined
   @State private entryDate: string = ''
+  /** 首次申请向导：1 选择证件 / 2 人员信息 / 3 进京信息 */
+  @State private applyType: BjzPermitType = BjzPermitType.OUTER
+  @State private applyStep: number = 1
+  @State private driverInfo: BjzDriver | undefined = undefined
+  @State private driverLoading: boolean = false
+  /** 可选进京日期（第 2~4 日，官方 checkHandle 返回后过滤） */
+  @State private dateOptions: string[] = []
+  @State private datesLoading: boolean = false
   private selected: BjzVehicle | undefined = undefined
   private fields: string[] = ['目的地区县', '进京地区代码', '详细目的地', '高德经度', '高德纬度', '百度经度', '百度纬度',
     '进京目的', '目的代码', '进京道路', '道路代码']
@@ -347,20 +372,74 @@ struct PermitApplyPage {
     this.draft = []
     this.suggestion = undefined
     this.entryDate = ''
+    this.applyStep = 1
+    this.applyType = BjzPermitType.OUTER
+    this.driverInfo = undefined
+    this.driverLoading = false
+    this.dateOptions = []
+    this.datesLoading = false
     this.tip = ''
   }
 
-  private editTrip(car: BjzVehicle, first: boolean): void {
+  private editTrip(car: BjzVehicle, first: boolean, type: BjzPermitType = BjzPermitType.OUTER): void {
     this.tip = ''
     this.selected = car
     this.first = first
-    this.entryDate = first ? formatBjzDate(todayStart()) : ''
-    this.suggestion = first ? suggestOuterTrip() : undefined
+    this.applyType = type
+    this.applyStep = 1
+    this.entryDate = ''
+    this.driverInfo = undefined
+    this.driverLoading = false
+    this.dateOptions = []
+    this.datesLoading = false
+    this.suggestion = first && type === BjzPermitType.OUTER ? suggestOuterTrip() : undefined
     const info = bjzRenewService.tripFor(car)
     this.draft = info ? [info.district, info.districtCode, info.address, String(info.longitude), String(info.latitude),
       String(info.mapLongitude), String(info.mapLatitude), info.reasonLabel, info.reasonCode, info.roadName, info.roadCode]
       : this.fields.map((): string => '')
     this.editing = true
+    if (first) {
+      this.loadApplyMeta(car, type)
+    }
+  }
+
+  /** 首次申请向导：拉取当前驾驶人资料 + 官方可选进京日期（第 2~4 日） */
+  private async loadApplyMeta(car: BjzVehicle, type: BjzPermitType): Promise<void> {
+    this.driverLoading = true
+    this.datesLoading = true
+    try {
+      const driver: BjzDriver | undefined = await bjzPermitService.fetchDriver()
+      if (this.selected !== car || !this.editing) {
+        return
+      }
+      this.driverInfo = driver
+      this.driverLoading = false
+      const dates: string[] = await bjzPermitService.checkHandle(car.vId, car.hphm, type)
+      if (this.selected !== car || !this.editing) {
+        return
+      }
+      const today: number = todayStart()
+      const options: string[] = []
+      for (const d of dates) {
+        const time: number = parseBjzTime(d)
+        if (time > today && options.length < 3 && formatBjzDate(time) === d) {
+          options.push(d)
+        }
+      }
+      this.dateOptions = options
+      this.entryDate = options.length > 0 ? options[0] : ''
+      this.datesLoading = false
+    } catch (err) {
+      this.driverLoading = false
+      this.datesLoading = false
+    }
+  }
+
+  /** 第 N 日 + MM-DD：明天 = 第 2 日 */
+  private dateLabel(date: string): string {
+    const time: number = parseBjzTime(date)
+    const day: number = Math.round((time - todayStart()) / 86400000) + 1
+    return '第' + String(day) + '日 ' + date.slice(5)
   }
 
   private chooseSuggestion(): void {
@@ -398,8 +477,7 @@ struct PermitApplyPage {
     if (!car || this.renewing) {
       return
     }
-    // 在核对时更新跨日草稿，确认框打开后不再悄悄改动用户看过的日期。
-    this.entryDate = this.first ? formatBjzDate(todayStart()) : ''
+    // 续办固定行程不带日期（提交时按到期日选次日）；首次申请的日期由向导日期选项给出
     const v = this.draft.map((x: string): string => x.trim())
     const info: BjzOuterApplicationInfo = {
       district: v[0], districtCode: v[1], address: v[2], longitude: Number(v[3]), latitude: Number(v[4]),
@@ -412,7 +490,8 @@ struct PermitApplyPage {
     }
     const first = this.first
     const actionText = first ? '确认提交' : '确认保存'
-    const message = car.hphm + ' · 六环外 · ' + (first ? info.applyDate : '固定续办行程')
+    const typeLabel: string = this.applyType === BjzPermitType.INNER ? '六环内' : '六环外'
+    const message = car.hphm + ' · ' + typeLabel + ' · ' + (first ? info.applyDate : '固定续办行程')
       + '。目的地为' + info.district + info.address + '，经' + info.roadName + '进京，事由为' + info.reasonLabel
       + '。使用当前账号驾驶人资料，无同行人。' + (first ? '将立即向交管服务申请。' : '行程将保存在本机，自动续办开启时将按此行程申请。')
     this.getUIContext().showAlertDialog({
@@ -428,7 +507,7 @@ struct PermitApplyPage {
     }
     this.renewing = true
     if (first) {
-      const res = await bjzRenewService.submitFirstApplication(car, info, true)
+      const res = await bjzRenewService.submitFirstApplication(car, info, true, this.applyType)
       if (res.outcome !== BjzRenewOutcome.FAILED || bjzRenewService.pendingDate(car) || !bjzSessionService.hasSession()) {
         this.cancelEditing()
       }
@@ -882,13 +961,165 @@ struct PermitApplyPage {
 
   @Builder
   TripForm() {
+    if (this.first) {
+      this.FirstApplyWizard()
+    } else {
+      this.RenewTripForm()
+    }
+  }
+
+  /** 步骤条：1 选择证件 → 2 人员信息 → 3 进京信息 */
+  @Builder
+  StepIndicator() {
+    Row() {
+      ForEach(['选择证件', '人员信息', '进京信息'], (label: string, index: number) => {
+        Row() {
+          Text(String(index + 1))
+            .fontSize(TEXT_CAPTION_SMALL)
+            .fontColor(this.applyStep === index + 1 ? Color.White : COLOR_TEXT_MUTED)
+            .width(18)
+            .height(18)
+            .textAlign(TextAlign.Center)
+            .backgroundColor(this.applyStep === index + 1 ? COLOR_ACCENT : COLOR_BUTTON_BACKGROUND)
+            .borderRadius(9)
+          Text(label)
+            .fontSize(TEXT_CAPTION_SMALL)
+            .fontColor(this.applyStep === index + 1 ? COLOR_ACCENT : COLOR_TEXT_MUTED)
+            .margin({ left: 4 })
+          if (index < 2) {
+            Text('›')
+              .fontSize(TEXT_CAPTION)
+              .fontColor(COLOR_TEXT_MUTED)
+              .margin({ left: 6, right: 6 })
+          }
+        }
+      }, (label: string) => label)
+    }
+    .width('100%')
+  }
+
+  @Builder
+  PermitTypeOption(type: BjzPermitType, title: string, desc: string) {
+    Column() {
+      Text(title)
+        .fontSize(TEXT_BODY)
+        .fontWeight(FontWeight.Medium)
+        .fontColor(this.applyType === type ? COLOR_ACCENT : COLOR_TEXT_PRIMARY)
+      Text(desc)
+        .fontSize(TEXT_CAPTION_SMALL)
+        .fontColor(COLOR_TEXT_SECONDARY)
+        .margin({ top: 4 })
+    }
+    .width('100%')
+    .alignItems(HorizontalAlign.Start)
+    .padding(12)
+    .borderRadius(SIZE_BUTTON_RADIUS)
+    .backgroundColor(this.applyType === type ? COLOR_ACCENT_FILL : COLOR_BUTTON_BACKGROUND)
+    .border({ width: 1, color: this.applyType === type ? COLOR_ACCENT : COLOR_DIVIDER })
+    .onClick((): void => {
+      this.applyType = type
+    })
+  }
+
+  @Builder
+  DriverRow(label: string, value: string) {
+    Row() {
+      Text(label)
+        .width(80)
+        .fontSize(TEXT_CAPTION_SMALL)
+        .fontColor(COLOR_TEXT_SECONDARY)
+      Text(value)
+        .fontSize(TEXT_CAPTION)
+        .fontColor(COLOR_TEXT_PRIMARY)
+        .layoutWeight(1)
+    }
+    .width('100%')
+  }
+
+  /** 首次申请三步向导：选择证件 → 人员信息 → 进京日期/目的/目的地/道路 */
+  @Builder
+  FirstApplyWizard() {
     Column({ space: 10 }) {
-      Text((this.selected?.hphm ?? '') + (this.first ? ' · 首次申请六环外' : ' · 固定续办行程'))
+      Text((this.selected?.hphm ?? '') + ' · 首次申请')
         .fontSize(TEXT_BODY).fontWeight(FontWeight.Medium).fontColor(COLOR_TEXT_PRIMARY)
-      if (this.first) {
-        Text('进京日期　' + this.entryDate + '（北京时间当天）')
-          .fontSize(TEXT_CAPTION).fontColor(COLOR_TEXT_PRIMARY).width('100%')
-        if (this.suggestion) {
+      this.StepIndicator()
+
+      if (this.applyStep === 1) {
+        this.PermitTypeOption(BjzPermitType.OUTER, '进京证（六环外）', '不限办理次数，每次限通行 7 天')
+        this.PermitTypeOption(BjzPermitType.INNER, '进京证（六环内）', '每年每车最多 12 次，每次限通行 7 天')
+        Button('下一步').width('100%').backgroundColor(COLOR_ACCENT)
+          .onClick((): void => {
+            this.applyStep = 2
+          })
+      } else if (this.applyStep === 2) {
+        Text('驾驶员信息')
+          .fontSize(TEXT_CAPTION).fontWeight(FontWeight.Medium).fontColor(COLOR_TEXT_PRIMARY).width('100%')
+        if (this.driverLoading) {
+          Text('正在读取驾驶人信息…').fontSize(TEXT_CAPTION_SMALL).fontColor(COLOR_TEXT_MUTED).width('100%')
+        } else if (this.driverInfo) {
+          this.DriverRow('姓名', this.driverInfo.name)
+          this.DriverRow('驾驶证号', this.driverInfo.licenseNo)
+          this.DriverRow('档案编号', this.driverInfo.fileNo)
+        } else {
+          Text('未读取到驾驶人信息，请稍后重试').fontSize(TEXT_CAPTION_SMALL)
+            .fontColor(COLOR_STATUS_WARNING).width('100%')
+        }
+        Text('每个注册用户只能以本人身份申请办理进京证，同一时间只能为一辆机动车申请进京证。')
+          .fontSize(TEXT_CAPTION_SMALL).fontColor(COLOR_TEXT_SECONDARY).width('100%')
+        Row({ space: 10 }) {
+          Button('上一步').layoutWeight(1).backgroundColor(COLOR_BUTTON_BACKGROUND).fontColor(COLOR_TEXT_PRIMARY)
+            .onClick((): void => {
+              this.applyStep = 1
+            })
+          Button('下一步').layoutWeight(1).backgroundColor(COLOR_ACCENT)
+            .enabled(this.driverInfo !== undefined)
+            .onClick((): void => {
+              this.applyStep = 3
+            })
+        }.width('100%')
+      } else {
+        Text('进京日期')
+          .fontSize(TEXT_CAPTION).fontWeight(FontWeight.Medium).fontColor(COLOR_TEXT_PRIMARY).width('100%')
+        if (this.datesLoading) {
+          Text('正在查询可选日期…').fontSize(TEXT_CAPTION_SMALL).fontColor(COLOR_TEXT_MUTED).width('100%')
+        } else if (this.dateOptions.length === 0) {
+          Text('当前没有可选的进京日期（可能有生效中或审核中的证件）')
+            .fontSize(TEXT_CAPTION_SMALL).fontColor(COLOR_STATUS_WARNING).width('100%')
+        } else {
+          Row({ space: 8 }) {
+            ForEach(this.dateOptions, (d: string) => {
+              Text(this.dateLabel(d))
+                .fontSize(TEXT_CAPTION)
+                .fontColor(this.entryDate === d ? Color.White : COLOR_TEXT_PRIMARY)
+                .padding({ left: 10, right: 10, top: 8, bottom: 8 })
+                .backgroundColor(this.entryDate === d ? COLOR_ACCENT : COLOR_BUTTON_BACKGROUND)
+                .borderRadius(SIZE_BUTTON_RADIUS)
+                .onClick((): void => {
+                  this.entryDate = d
+                })
+            }, (d: string) => d)
+          }.width('100%')
+        }
+
+        Text('进京目的')
+          .fontSize(TEXT_CAPTION).fontWeight(FontWeight.Medium).fontColor(COLOR_TEXT_PRIMARY).width('100%')
+        Flex({ wrap: FlexWrap.Wrap }) {
+          ForEach(REASON_OPTIONS, (r: ReasonOption) => {
+            Text(r.label)
+              .fontSize(TEXT_CAPTION_SMALL)
+              .fontColor(this.draft[8] === r.code ? Color.White : COLOR_TEXT_PRIMARY)
+              .padding({ left: 12, right: 12, top: 8, bottom: 8 })
+              .backgroundColor(this.draft[8] === r.code ? COLOR_ACCENT : COLOR_BUTTON_BACKGROUND)
+              .borderRadius(SIZE_BUTTON_RADIUS)
+              .margin({ right: 8, bottom: 8 })
+              .onClick((): void => {
+                this.draft[7] = r.label
+                this.draft[8] = r.code
+              })
+          }, (r: ReasonOption) => r.code)
+        }.width('100%')
+
+        if (this.applyType === BjzPermitType.OUTER && this.suggestion) {
           Column({ space: 8 }) {
             Row() {
               Text('六环外目的地参考').fontSize(TEXT_CAPTION).fontWeight(FontWeight.Medium).fontColor(COLOR_TEXT_PRIMARY)
@@ -905,7 +1136,46 @@ struct PermitApplyPage {
               .onClick((): void => { this.chooseSuggestion() })
           }.width('100%').padding(12).borderRadius(SIZE_BUTTON_RADIUS).backgroundColor(COLOR_BUTTON_BACKGROUND)
         }
+
+        Text('目的地与进京道路（官方代码与坐标请核对官方资料）')
+          .fontSize(TEXT_CAPTION).fontWeight(FontWeight.Medium).fontColor(COLOR_TEXT_PRIMARY).width('100%')
+        Text('仅适用于本人驾驶、无同行人的行程。无法确认代码请在官方渠道办理。')
+          .fontSize(TEXT_CAPTION_SMALL).fontColor(COLOR_TEXT_SECONDARY).width('100%')
+        ForEach(this.fields, (name: string, index: number) => {
+          if (index !== 7 && index !== 8) {
+            Row() {
+              Text(name).width('40%').fontSize(TEXT_CAPTION_SMALL).fontColor(COLOR_TEXT_PRIMARY)
+              TextInput({ text: this.draft[index], placeholder: '请填写' })
+                .fontSize(TEXT_CAPTION).layoutWeight(1).maxLength(100)
+                .onChange((value: string): void => { this.editField(index, value) })
+            }
+          }
+        }, (name: string): string => name)
+
+        Row({ space: 10 }) {
+          Button('上一步').layoutWeight(1).backgroundColor(COLOR_BUTTON_BACKGROUND).fontColor(COLOR_TEXT_PRIMARY)
+            .onClick((): void => {
+              this.applyStep = 2
+            })
+          Button(this.renewing ? '正在处理…' : '核对首次申请').layoutWeight(1).backgroundColor(COLOR_ACCENT)
+            .onClick((): void => { this.confirmTrip() })
+        }.width('100%')
       }
+
+      Button('取消').width('100%').backgroundColor(COLOR_BUTTON_BACKGROUND).fontColor(COLOR_TEXT_PRIMARY)
+        .onClick((): void => { this.cancelEditing() })
+    }
+    .enabled(!this.renewing)
+    .width(CARD_WIDTH).padding(SPACE_CARD_PADDING).backgroundColor(COLOR_CARD_BACKGROUND)
+    .borderRadius(SIZE_CARD_RADIUS).margin({ top: 12 })
+  }
+
+  /** 续办固定行程编辑（仅六环外自动续办使用） */
+  @Builder
+  RenewTripForm() {
+    Column({ space: 10 }) {
+      Text((this.selected?.hphm ?? '') + ' · 固定续办行程')
+        .fontSize(TEXT_BODY).fontWeight(FontWeight.Medium).fontColor(COLOR_TEXT_PRIMARY)
       Text('仅适用于本人驾驶、无同行人的行程。请按实际行程填写，代码和坐标请核对官方资料，无法确认请在官方渠道办理。')
         .fontSize(TEXT_CAPTION_SMALL).fontColor(COLOR_TEXT_SECONDARY)
       ForEach(this.fields, (name: string, index: number) => {
@@ -916,7 +1186,7 @@ struct PermitApplyPage {
             .onChange((value: string): void => { this.editField(index, value) })
         }
       }, (name: string): string => name)
-      Button(this.renewing ? '正在处理…' : (this.first ? '核对首次申请' : '核对并保存续办行程'))
+      Button(this.renewing ? '正在处理…' : '核对并保存续办行程')
         .width('100%').backgroundColor(COLOR_ACCENT).onClick((): void => { this.confirmTrip() })
       Button('取消').width('100%').backgroundColor(COLOR_BUTTON_BACKGROUND).fontColor(COLOR_TEXT_PRIMARY)
         .onClick((): void => { this.cancelEditing() })
@@ -961,7 +1231,7 @@ struct PermitApplyPage {
       .width('100%')
       .margin({ top: 10 })
 
-      // 六环内只展示，不代办理
+      // 六环内：到期日可续办六环内/六环外；可办时给申请入口（每次独立申请，无自动续办）
       Row() {
         Text('六环内')
           .fontSize(TEXT_CAPTION)
@@ -971,6 +1241,15 @@ struct PermitApplyPage {
           .fontSize(TEXT_CAPTION)
           .fontColor(COLOR_TEXT_MUTED)
           .layoutWeight(1)
+        if (applicationBlock(this.permits, vehicle, true, BjzPermitType.INNER) === '') {
+          Text('申请')
+            .fontSize(TEXT_CAPTION_SMALL)
+            .fontColor(COLOR_ACCENT)
+            .padding({ left: 10, right: 10, top: 6, bottom: 6 })
+            .onClick((): void => {
+              this.editTrip(vehicle, true, BjzPermitType.INNER)
+            })
+        }
       }
       .width('100%')
       .margin({ top: 6 })

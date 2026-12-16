@@ -50,12 +50,54 @@ function sameCar(a: BjzVehicle, b: BjzVehicle): boolean {
   return a.vId === b.vId && a.hphm === b.hphm && a.hpzl === b.hpzl
 }
 
-/** 按车辆检查所有历史记录。任何未决、冲突或不完整的记录都不能被旧证覆盖。 */
-export function applicationBlock(records: BjzPermitRecord[], vehicle: BjzVehicle, first: boolean): string {
+/**
+ * 按车辆检查所有历史记录。任何未决、冲突或不完整的记录都不能被旧证覆盖。
+ *
+ * target 为要申请的证件类型：
+ *   - 六环外：首次申请 + 固定行程续办（first 区分）；
+ *   - 六环内：每次独立申请（无固定行程续办），本车六环外证生效中可升级办理。
+ * 【到期日口径】证件到期当天（end === today）视为可续办：
+ *   六环内到期日可续办六环内或六环外；六环外到期日可续办六环外。
+ */
+export function applicationBlock(records: BjzPermitRecord[], vehicle: BjzVehicle, first: boolean,
+  target: BjzPermitType = BjzPermitType.OUTER): string {
   if (!vehicle.listsComplete || !vehicle.vId || !vehicle.hphm || !vehicle.hpzl) {
     return '车辆或证件列表不完整'
   }
   const today: number = todayStart()
+  if (target === BjzPermitType.INNER) {
+    if (vehicle.innerRemain === 0) {
+      return '本车今年六环内办理次数已用完'
+    }
+    for (const p of records) {
+      if (p.vId !== vehicle.vId) {
+        continue
+      }
+      if (p.permitType === BjzPermitType.UNKNOWN || p.hphm !== vehicle.hphm || p.hpzl !== vehicle.hpzl) {
+        return '证件类型或车辆信息需要核实'
+      }
+      if (isRejectedPermit(p)) {
+        continue
+      }
+      const end: number = parseBjzTime(p.expireTime)
+      const start: number = parseBjzTime(p.effectiveTime)
+      if (end < 0 || start < 0 || start > end) {
+        return '证件日期不完整或异常，请核实官方记录'
+      }
+      if (p.permitType !== BjzPermitType.INNER) {
+        // 六环外证生效中可升级办六环内（六环内生效时六环外作废），不拦
+        continue
+      }
+      if (end > today || start > today) {
+        return isActivePermit(p) ? '本车六环内证生效中，到期当天可续办' : '已有待生效证件'
+      }
+      const activeToday: boolean = isActivePermit(p) && end === today
+      if (!activeToday && !isExpiredPermit(p)) {
+        return '已有审核中或状态待核实的记录'
+      }
+    }
+    return crossVehicleBlock(records, vehicle)
+  }
   let latest: BjzPermitRecord | undefined = undefined
   for (const p of records) {
     if (p.vId !== vehicle.vId) {
@@ -78,7 +120,8 @@ export function applicationBlock(records: BjzPermitRecord[], vehicle: BjzVehicle
     if (p.permitType === BjzPermitType.OUTER && first) {
       return '该车已有六环外记录，请使用续办'
     }
-    if (end > today || start > today || (p.permitType === BjzPermitType.INNER && end >= today)) {
+    // 到期日（end === today）放行：六环内到期日可续办六环外，六环外到期日可续办
+    if (end > today || start > today) {
       if (isActivePermit(p) && p.permitType === BjzPermitType.INNER) {
         return '本车六环内证生效中，暂不能办理六环外'
       }
@@ -114,8 +157,8 @@ export function applicationBlock(records: BjzPermitRecord[], vehicle: BjzVehicle
  *
  * 【规则】
  *   - 任一车辆有生效中（或待生效）的六环内/六环外证 → 其他车辆都不能再办；
- *   - 本车六环内生效中 → 不能办六环外；
- *   - 本车六环外生效中 → 可以办六环内（六环内生效时六环外作废，本应用不代办理六环内）。
+ *   - 本车六环内生效中 → 不能办六环外（到期当天可续办）；
+ *   - 本车六环外生效中 → 可以办六环内（六环内生效时六环外作废）。
  *
  * 单独导出是因为 applicationBlock 在 first=true 时会先返回"已有六环外记录"，
  * 界面需要在有历史记录的车辆卡片上单独展示跨车原因。
@@ -344,17 +387,19 @@ export class BjzRenewService {
   }
 
   async submitFirstApplication(vehicle: BjzVehicle, info: BjzOuterApplicationInfo,
-    userConfirmed: boolean): Promise<BjzRenewResult> {
+    userConfirmed: boolean, type: BjzPermitType = BjzPermitType.OUTER): Promise<BjzRenewResult> {
     if (!userConfirmed || !validTrip(info)) {
       return result(BjzRenewOutcome.FAILED, '请核实并确认首次申请资料')
     }
-    if (info.applyDate !== formatBjzDate(todayStart())) {
-      return result(BjzRenewOutcome.FAILED, '首办仅申请北京时间当天，请重新核对日期')
+    const applyTime: number = parseBjzTime(info.applyDate)
+    if (applyTime < todayStart() || formatBjzDate(applyTime) !== info.applyDate) {
+      return result(BjzRenewOutcome.FAILED, '进京日期无效，请重新选择')
     }
-    return await this.run(true, vehicle, info)
+    return await this.run(true, vehicle, info, type)
   }
 
-  private async run(manual: boolean, selected?: BjzVehicle, first?: BjzOuterApplicationInfo): Promise<BjzRenewResult> {
+  private async run(manual: boolean, selected?: BjzVehicle, first?: BjzOuterApplicationInfo,
+    target: BjzPermitType = BjzPermitType.OUTER): Promise<BjzRenewResult> {
     if (this.running) {
       return result(BjzRenewOutcome.NOT_DUE, '正在检查申请，请稍后刷新')
     }
@@ -386,7 +431,7 @@ export class BjzRenewService {
         if (waiting) {
           const verified = await this.reconcile(state, car, waiting)
           if (verified.outcome !== BjzRenewOutcome.SUCCESS || first || !this.autoRenew || !this.current(revision)
-            || !this.tripFor(car) || applicationBlock(state.permits, car, false) !== '') {
+            || !this.tripFor(car) || applicationBlock(state.permits, car, false, target) !== '') {
             outcomes.push(verified)
             continue
           }
@@ -394,7 +439,7 @@ export class BjzRenewService {
         if (!first && !this.autoRenew) {
           continue
         }
-        const block = applicationBlock(state.permits, car, first !== undefined)
+        const block = applicationBlock(state.permits, car, first !== undefined, target)
         if (block) {
           outcomes.push(result(BjzRenewOutcome.NOT_DUE, block, car.hphm))
           continue
@@ -404,7 +449,7 @@ export class BjzRenewService {
           outcomes.push(result(BjzRenewOutcome.NOT_DUE, '请先确认续办行程', car.hphm))
           continue
         }
-        outcomes.push(await this.apply(car, state, info, first !== undefined, revision))
+        outcomes.push(await this.apply(car, state, info, first !== undefined, revision, target))
       }
       if (!outcomes.length) {
         return result(BjzRenewOutcome.NOT_DUE, selected ? '车辆信息已变化，请刷新' : '已刷新，没有待核实申请')
@@ -430,7 +475,7 @@ export class BjzRenewService {
   }
 
   private async apply(car: BjzVehicle, state: BjzStateResult, info: BjzOuterApplicationInfo,
-    first: boolean, revision: number): Promise<BjzRenewResult> {
+    first: boolean, revision: number, target: BjzPermitType = BjzPermitType.OUTER): Promise<BjzRenewResult> {
     const driver = await bjzPermitService.fetchDriver()
     if (!this.current(revision)) {
       return result(BjzRenewOutcome.FAILED, '授权或设置已变化，检查已停止')
@@ -445,12 +490,12 @@ export class BjzRenewService {
     if (!check.ok) {
       return result(BjzRenewOutcome.FAILED, check.reason, car.hphm)
     }
-    const dates = await bjzPermitService.checkHandle(car.vId, car.hphm, BjzPermitType.OUTER)
+    const dates = await bjzPermitService.checkHandle(car.vId, car.hphm, target)
     const date = selectDate(state.permits, car, dates, first ? info.applyDate : '')
     if (!date) {
-      return result(BjzRenewOutcome.FAILED, first ? '未查到当天可办日期，已停止申请' : '官方可选日期中没有符合条件的日期', car.hphm)
+      return result(BjzRenewOutcome.FAILED, first ? '未查到可选进京日期，已停止申请' : '官方可选日期中没有符合条件的日期', car.hphm)
     }
-    const payload = buildOuterPayload(car, driver, info, date)
+    const payload = buildOuterPayload(car, driver, info, date, target)
     if (!payload || !this.current(revision) || this.pendingDate(car)) {
       return result(BjzRenewOutcome.FAILED, '申请资料或授权异常，已停止提交', car.hphm)
     }
@@ -458,7 +503,7 @@ export class BjzRenewService {
     if (!await this.replacePending(this.pending.concat(pending))) {
       return result(BjzRenewOutcome.FAILED, '无法保存防重记录，已停止提交', car.hphm)
     }
-    const canSubmit = (): boolean => this.current(revision) && (first ? date === formatBjzDate(todayStart())
+    const canSubmit = (): boolean => this.current(revision) && (first ? date === info.applyDate
       : this.autoRenew && parseBjzTime(date) >= todayStart())
     const submitted = await bjzPermitService.insertApply(payload, canSubmit)
     if (submitted.success && submitted.applyId) {

@@ -19,6 +19,7 @@ import {
   BJZ_PATH_INSERT_APPLY,
   BJZ_PATH_JSRXX,
   BJZ_PATH_STATE_LIST,
+  BJZ_TYPE_INNER,
   BJZ_TYPE_OUTER
 } from '../config/BjzConfig'
 import {
@@ -205,7 +206,8 @@ export function validTrip(info: BjzOuterApplicationInfo): boolean {
 }
 
 export function buildOuterPayload(vehicle: BjzVehicle, driver: BjzDriver,
-  info: BjzOuterApplicationInfo, date: string): BjzApplyPayload | undefined {
+  info: BjzOuterApplicationInfo, date: string,
+  type: BjzPermitType = BjzPermitType.OUTER): BjzApplyPayload | undefined {
   const time: number = parseBjzTime(date)
   if (!validTrip(info) || time < todayStart() || formatBjzDate(time) !== date || !vehicle.listsComplete
     || !filled(vehicle.vId) || !filled(vehicle.hphm) || !filled(vehicle.hpzl)
@@ -240,7 +242,7 @@ export function buildOuterPayload(vehicle: BjzVehicle, driver: BjzDriver,
     jjlkgdjd: '',
     jjlkgdwd: '',
     jjrq: date,
-    jjzzl: BJZ_TYPE_OUTER
+    jjzzl: permitTypeCode(type)
   }
 }
 
@@ -499,7 +501,8 @@ export class BjzPermitService {
    */
   async insertApply(payload: BjzApplyPayload, canSubmit: () => boolean): Promise<BjzApplyResult> {
     const date = parseBjzTime(payload.jjrq)
-    if (payload.jjzzl !== BJZ_TYPE_OUTER || date < todayStart() || formatBjzDate(date) !== payload.jjrq || !canSubmit()) {
+    if ((payload.jjzzl !== BJZ_TYPE_OUTER && payload.jjzzl !== BJZ_TYPE_INNER)
+      || date < todayStart() || formatBjzDate(date) !== payload.jjrq || !canSubmit()) {
       return { success: false, pending: false, applyId: '', reason: '授权、证件类型或申请日期异常，已停止提交' }
     }
     const body: string = JSON.stringify(payload)
