@@ -48,8 +48,10 @@ export enum BjzLoginFailure {
   CREDENTIALS = 3,
   /** 触发限流 */
   LOCKED = 4,
+  /** 登录会话失效，需要重新建立会话 */
+  SESSION = 5,
   /** 其它 */
-  UNKNOWN = 5
+  UNKNOWN = 6
 }
 
 /** 一次登录的结果 */
@@ -114,6 +116,14 @@ export class BjzLoginService {
   /** 是否已准备好（拿到公钥） */
   isPrepared(): boolean {
     return this.pubKey !== ''
+  }
+
+  /** 登录会话失效时清空公钥和 cookie，下一次操作会重新准备。 */
+  resetSession(): void {
+    this.cookies.clear()
+    this.pubKey = ''
+    this.lastLocation = ''
+    this.lastSetCookies = []
   }
 
   /**
@@ -212,6 +222,10 @@ export class BjzLoginService {
     if (metaCode === '0') {
       return { ok: true, message: '' }
     }
+    if (metaCode === '5020' || metaMsg.indexOf('失效') >= 0
+      || metaMsg.indexOf('过期') >= 0 || metaMsg.indexOf('退出重新进入') >= 0) {
+      this.resetSession()
+    }
     return { ok: false, message: metaMsg !== '' ? metaMsg : '短信发送失败，请重试' }
   }
 
@@ -265,6 +279,17 @@ export class BjzLoginService {
     const metaCode: string = meta === undefined || meta.code === undefined ? '' : meta.code
     const metaMsg: string = meta === undefined || meta.message === undefined ? '' : meta.message
     if (metaCode !== '0') {
+      log.w('login rejected: metaCode=' + metaCode + ' message=' + metaMsg)
+      if (metaCode === '5020' || metaMsg.indexOf('失效') >= 0
+        || metaMsg.indexOf('过期') >= 0 || metaMsg.indexOf('退出重新进入') >= 0) {
+        this.resetSession()
+        return {
+          ok: false,
+          token: '',
+          failure: BjzLoginFailure.SESSION,
+          message: metaMsg !== '' ? metaMsg : '登录会话已失效，请重试'
+        }
+      }
       return {
         ok: false,
         token: '',
