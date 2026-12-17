@@ -11,6 +11,32 @@ import { makeLogger } from '../utils/AppLog'
 
 const log = makeLogger('BjzRenew')
 
+/**
+ * 把 JSON.parse 得到的行程 info 归一化成字面量对象。
+ * ArkTS 里嵌套对象点访问会返回 undefined，逐字段索引读取后重建，后续使用才安全。
+ */
+function normalizeTripInfo(rec: Record<string, Object>): BjzOuterApplicationInfo {
+  const str = (key: string): string => typeof rec[key] === 'string' ? rec[key] as string : ''
+  const num = (key: string): number => typeof rec[key] === 'number' ? rec[key] as number : NaN
+  return {
+    district: str('district'),
+    districtCode: str('districtCode'),
+    address: str('address'),
+    longitude: num('longitude'),
+    latitude: num('latitude'),
+    mapLongitude: num('mapLongitude'),
+    mapLatitude: num('mapLatitude'),
+    reasonCode: str('reasonCode'),
+    reasonLabel: str('reasonLabel'),
+    roadCode: str('roadCode'),
+    roadName: str('roadName'),
+    applyDate: str('applyDate'),
+    foreignPerson: str('foreignPerson'),
+    inBeijing: rec['inBeijing'] === true,
+    stayAddress: str('stayAddress')
+  }
+}
+
 interface SavedTrip {
   vId: string
   plate: string
@@ -226,16 +252,60 @@ export class BjzRenewService {
         throw new Error('待核实记录格式异常')
       }
       if (raw !== '') {
-        const list: PendingApply[] = JSON.parse(raw) as PendingApply[]
-        if (!Array.isArray(list) || list.some((p: PendingApply): boolean => !p || !p.vId || !p.plate
-          || parseBjzTime(p.effectiveDate) < 0 || !Number.isFinite(p.startedAt))) {
+        // 【必须索引访问】ArkTS 里 JSON.parse 的嵌套对象点访问会返回 undefined，
+        // 解析结果逐字段归一化成新字面量对象后再校验/使用（点访问才可靠）。
+        const rawList: Object = JSON.parse(raw) as Object
+        if (!Array.isArray(rawList)) {
           throw new Error('待核实记录不完整')
+        }
+        const arr: Array<Object> = rawList as Array<Object>
+        const list: Array<PendingApply> = []
+        for (let i = 0; i < arr.length; i++) {
+          const item: Object | undefined = arr[i]
+          if (item === undefined || item === null || typeof item !== 'object') {
+            throw new Error('待核实记录不完整')
+          }
+          const rec: Record<string, Object> = item as Record<string, Object>
+          const vId: Object | undefined = rec['vId']
+          const plate: Object | undefined = rec['plate']
+          const effectiveDate: Object | undefined = rec['effectiveDate']
+          const startedAt: Object | undefined = rec['startedAt']
+          if (typeof vId !== 'string' || vId === '' || typeof plate !== 'string' || plate === ''
+            || typeof effectiveDate !== 'string' || parseBjzTime(effectiveDate) < 0
+            || typeof startedAt !== 'number' || !Number.isFinite(startedAt)) {
+            throw new Error('待核实记录不完整')
+          }
+          list.push({
+            vId: vId, plate: plate, effectiveDate: effectiveDate, startedAt: startedAt as number
+          })
         }
         this.pending = list
       }
-      const trips: SavedTrip[] = JSON.parse(String(store.getSync(TRIPS_KEY, '[]'))) as SavedTrip[]
-      if (!Array.isArray(trips) || trips.some((x: SavedTrip): boolean => !x || !validTrip(x.info))) {
+      const rawTrips: Object = JSON.parse(String(store.getSync(TRIPS_KEY, '[]'))) as Object
+      if (!Array.isArray(rawTrips)) {
         throw new Error('行程资料异常')
+      }
+      const tripArr: Array<Object> = rawTrips as Array<Object>
+      const trips: Array<SavedTrip> = []
+      for (let i = 0; i < tripArr.length; i++) {
+        const item: Object | undefined = tripArr[i]
+        if (item === undefined || item === null || typeof item !== 'object') {
+          throw new Error('行程资料异常')
+        }
+        const rec: Record<string, Object> = item as Record<string, Object>
+        const vId: Object | undefined = rec['vId']
+        const plate: Object | undefined = rec['plate']
+        const hpzl: Object | undefined = rec['hpzl']
+        const infoRaw: Object | undefined = rec['info']
+        if (typeof vId !== 'string' || typeof plate !== 'string' || typeof hpzl !== 'string'
+          || infoRaw === undefined || infoRaw === null || typeof infoRaw !== 'object') {
+          throw new Error('行程资料异常')
+        }
+        const info: BjzOuterApplicationInfo = normalizeTripInfo(infoRaw as Record<string, Object>)
+        if (!validTrip(info)) {
+          throw new Error('行程资料异常')
+        }
+        trips.push({ vId: vId, plate: plate, hpzl: hpzl, info: info })
       }
       this.trips = trips
       this.consent = store.getSync(CONSENT_KEY, false) === true
@@ -371,9 +441,12 @@ export class BjzRenewService {
   private async reconcile(state: BjzStateResult, car: BjzVehicle, date: string): Promise<BjzRenewResult> {
     const pending = this.pendingFor(car)
     const start = parseBjzTime(date)
+    // 待生效记录（审核通过(待生效)）同样算"已查到对应证件"——官方审核通过后
+    // 到生效日之前状态是「审核通过(待生效)」，按关键词匹配不能只认全等「审核通过」
     const record = state.permits.find((p: BjzPermitRecord): boolean => p.vId === car.vId && p.hphm === car.hphm
       && p.hpzl === car.hpzl && p.permitType === BjzPermitType.OUTER && parseBjzTime(p.effectiveTime) === start
-      && parseBjzTime(p.expireTime) >= start && (isActivePermit(p) || isExpiredPermit(p) || p.status.trim() === '审核通过'))
+      && parseBjzTime(p.expireTime) >= start
+      && (isActivePermit(p) || isExpiredPermit(p) || p.status.indexOf('审核通过') >= 0))
     if (state.ok && state.vehicles.some((v: BjzVehicle): boolean => sameCar(v, car) && v.listsComplete)
       && pending && pending.plate === car.hphm && pending.vId === car.vId && pending.effectiveDate === date
       && record && await this.removePending(pending)) {
