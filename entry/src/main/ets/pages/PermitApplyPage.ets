@@ -684,6 +684,26 @@ struct PermitApplyPage {
   }
 
   /** 某辆车的六环外证（优先取生效中/最近一张） */
+  /** 六环外摘要展示用：本车最新六环外记录（含已驳回，展示审核状态如「失败(审核不通过)」） */
+  private outerLatestOf(vId: string): BjzPermitRecord | undefined {
+    let latest: BjzPermitRecord | undefined = undefined
+    for (let i = 0; i < this.permits.length; i++) {
+      const p: BjzPermitRecord = this.permits[i]
+      if (p.vId !== vId || p.permitType !== BjzPermitType.OUTER) {
+        continue
+      }
+      if (latest === undefined) {
+        latest = p
+        continue
+      }
+      if ((isActivePermit(p) && !isActivePermit(latest)) || (isActivePermit(p) === isActivePermit(latest)
+        && parseBjzTime(p.expireTime) > parseBjzTime(latest.expireTime))) {
+        latest = p
+      }
+    }
+    return latest
+  }
+
   private outerPermitOf(vId: string): BjzPermitRecord | undefined {
     let latest: BjzPermitRecord | undefined = undefined
     for (let i = 0; i < this.permits.length; i++) {
@@ -729,6 +749,9 @@ struct PermitApplyPage {
   private permitColor(record: BjzPermitRecord): Resource {
     if (isActivePermit(record)) {
       return COLOR_STATUS_SUCCESS
+    }
+    if (isRejectedPermit(record)) {
+      return COLOR_STATUS_WARNING
     }
     const days: number = daysUntilExpire(record)
     if (days <= 1) {
@@ -1479,13 +1502,13 @@ struct PermitApplyPage {
           .fontSize(TEXT_CAPTION)
           .fontColor(COLOR_TEXT_SECONDARY)
           .width(64)
-        Text(this.outerPermitOf(vehicle.vId) === undefined
+        Text(this.outerLatestOf(vehicle.vId) === undefined
           ? '未办理'
-          : this.permitSummary(this.outerPermitOf(vehicle.vId) as BjzPermitRecord))
+          : this.permitSummary(this.outerLatestOf(vehicle.vId) as BjzPermitRecord))
           .fontSize(TEXT_CAPTION)
-          .fontColor(this.outerPermitOf(vehicle.vId) === undefined
+          .fontColor(this.outerLatestOf(vehicle.vId) === undefined
             ? COLOR_TEXT_MUTED
-            : this.permitColor(this.outerPermitOf(vehicle.vId) as BjzPermitRecord))
+            : this.permitColor(this.outerLatestOf(vehicle.vId) as BjzPermitRecord))
           .layoutWeight(1)
       }
       .width('100%')
