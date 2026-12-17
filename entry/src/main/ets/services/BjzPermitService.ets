@@ -50,6 +50,10 @@ interface PermitRaw {
   yxqz?: string
   applyId?: string
   bnbzyy?: string
+  /** 审核不通过原因代码 */
+  shsbyy?: string
+  /** 审核不通过原因文案 */
+  shsbyyms?: string
 }
 
 interface VehicleRaw {
@@ -447,7 +451,11 @@ export class BjzPermitService {
       expireTime: typeof rec['yxqz'] === 'string' ? rec['yxqz'] as string : '',
       status: typeof rec['blztmc'] === 'string' ? rec['blztmc'] as string : '',
       canRenew: blockReason === '',
-      blockReason: blockReason
+      blockReason: blockReason,
+      // 审核不通过原因：优先官方文案 shsbyyms，其次代码 shsbyy
+      rejectReason: typeof rec['shsbyyms'] === 'string' && (rec['shsbyyms'] as string) !== ''
+        ? rec['shsbyyms'] as string
+        : (typeof rec['shsbyy'] === 'string' ? rec['shsbyy'] as string : '')
     }
   }
 

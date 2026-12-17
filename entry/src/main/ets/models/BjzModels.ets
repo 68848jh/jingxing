@@ -58,6 +58,8 @@ export interface BjzPermitRecord {
   canRenew: boolean
   /** 不能办原因 */
   blockReason: string
+  /** 审核不通过原因（官方 shsbyyms 文案 / shsbyy 代码），空串表示未提供 */
+  rejectReason?: string
 }
 
 /** 驾驶人信息 */

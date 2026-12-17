@@ -725,6 +725,11 @@ struct PermitApplyPage {
 
   /** 证件状态一句话 */
   private permitSummary(record: BjzPermitRecord): string {
+    // 驳回时把官方审核不通过原因一并展示（shsbyyms 文案优先）
+    if (isRejectedPermit(record)) {
+      const reason: string = record.rejectReason ?? ''
+      return record.status + (reason !== '' ? '：' + reason : '')
+    }
     const days: number = daysUntilExpire(record)
     if (Number.isNaN(days)) {
       return record.status || '日期待核实'
