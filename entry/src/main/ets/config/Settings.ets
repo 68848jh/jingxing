@@ -255,13 +255,24 @@ const CHECK_UPDATE_ENTRY: SettingEntry = {
   footer: ''
 }
 
+/** 打赏作者：入口只由远程配置控制，内容页展示应用内置二维码 */
+const REWARD_ENTRY: SettingEntry = {
+  key: 'reward',
+  title: '打赏作者',
+  icon: $r('sys.symbol.heart'),
+  pageTitle: '打赏作者',
+  sections: [],
+  footer: ''
+}
+
 /** 全部设置项配置 */
 export const SETTING_ENTRIES: SettingEntry[] = [
   ABOUT_ENTRY,
   AGREEMENT_ENTRY,
   PRIVACY_ENTRY,
   FEEDBACK_ENTRY,
-  CHECK_UPDATE_ENTRY
+  CHECK_UPDATE_ENTRY,
+  REWARD_ENTRY
 ]
 
 /** 按 key 查找配置 */

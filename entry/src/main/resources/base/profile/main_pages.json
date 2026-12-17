@@ -4,6 +4,7 @@
     "pages/SettingPage",
     "pages/SettingsMenuPage",
     "pages/FeedbackPage",
+    "pages/RewardPage",
     "pages/DiagnosticPage",
     "pages/PermitApplyPage"
   ]

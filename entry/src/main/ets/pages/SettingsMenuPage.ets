@@ -10,8 +10,7 @@
  * 每行还带一句描述，一屏塞不下，用户要先读七句话才知道自己在找什么。
  * 现在按"要动数据 / 想说话 / 想了解"三件事分组，每行只有标题。
  *
- * 【动作项只有一个】「检查点位数据更新」没有内容页，点击直接跑一次检查并弹结果；
- * 其余四行都是只读页面，不做任何本地写入。
+ * 进京证授权管理单独成组：退出前确认，关闭自动续办并清除本机凭证与固定行程。
  *
  * 【隐私政策也是本地正文】与用户协议共用 SettingPage，不再依赖 AGC 协议服务，
  * 也不再走 WebView——离线可看，改条款改代码即可。
@@ -30,6 +29,8 @@ import { FixedConfig } from '../config/FixedConfig'
 import { cameraDataUpdater, CameraUpdateResult, describeAddedPoints } from '../services/CameraDataUpdater'
 import { HdsNavigation, HdsNavigationTitleMode } from '@kit.UIDesignKit'
 import { SettingItem } from '../components/SettingItem'
+import { bjzSessionService, BjzSessionState } from '../services/BjzSessionService'
+import { bjzRenewService } from '../services/BjzRenewService'
 import {
   COLOR_ACCENT,
   COLOR_ACCENT_FILL,
@@ -70,7 +71,7 @@ interface ResolvedGroup {
 
 const SETTING_GROUPS: SettingGroup[] = [
   { heading: '数据', keys: ['checkupdate'] },
-  { heading: '支持', keys: ['feedback'] },
+  { heading: '支持', keys: ['feedback', 'reward'] },
   { heading: '关于', keys: ['about', 'agreement', 'privacy'] }
 ]
 
@@ -110,12 +111,52 @@ function updateMessage(result: CameraUpdateResult): string {
 @Entry
 @Component
 struct SettingsMenuPage {
-  /** 解析后的分组缓存：配置是常量，解析一次即可 */
+  /** 解析后的分组缓存，随远程配置版本变化重建 */
   private groupCache: ResolvedGroup[] = []
+  private groupCacheVersion: number = -1
   /** 手动检查进行中，防止连点重复请求 */
   private checking: boolean = false
   /** 版本号（只显示 versionName） */
   @State private versionText: string = ''
+  @StorageProp('bjzSessionState') private permitSessionState: string = BjzSessionState.NONE
+  @StorageProp('bjzServicesReady') private permitServicesReady: boolean = false
+  @State private clearingPermit: boolean = false
+  @State private permitClearFailed: boolean = false
+
+  private confirmRevokePermit(): void {
+    if (this.clearingPermit || !this.permitServicesReady) {
+      return
+    }
+    this.getUIContext().getPromptAction().showDialog({
+      title: '退出进京证授权？',
+      message: '将关闭自动续办，清除本机登录凭证与固定行程。已提交的申请和已办理的证件不受影响。申请待核实记录会保留，避免重复提交。',
+      buttons: [
+        { text: '取消', color: COLOR_TEXT_SECONDARY },
+        { text: '退出授权', color: COLOR_ACCENT }
+      ]
+    }).then((result): void => {
+      if (result.index === 1) {
+        this.revokePermitAuthorization()
+      }
+    }).catch((): void => { this.toast('暂时无法打开确认窗口，请重试') })
+  }
+
+  private async revokePermitAuthorization(): Promise<void> {
+    if (this.clearingPermit || !this.permitServicesReady) {
+      return
+    }
+    this.clearingPermit = true
+    try {
+      const cleared = await Promise.all([bjzSessionService.clear(), bjzRenewService.resetAuthorization(false)])
+      this.permitClearFailed = !cleared[0] || !cleared[1]
+      this.toast(this.permitClearFailed ? '清除未完成，请重试' : '已退出进京证授权，凭证和固定行程已清除')
+    } catch (err) {
+      this.permitClearFailed = true
+      this.toast('清除未完成，请重试')
+    } finally {
+      this.clearingPermit = false
+    }
+  }
 
   @StorageProp(REMOTE_CONFIG_VERSION_KEY)
   private remoteConfigVersion: number = 0
@@ -158,6 +199,11 @@ struct SettingsMenuPage {
     // 反馈与交流是表单 + 群入口，不是纯文字容器
     if (entry.key === 'feedback') {
       this.push('pages/FeedbackPage')
+      return
+    }
+
+    if (entry.key === 'reward') {
+      this.push('pages/RewardPage')
       return
     }
 
@@ -249,6 +295,9 @@ struct SettingsMenuPage {
   private groupEntries(group: SettingGroup): SettingEntry[] {
     const result: SettingEntry[] = []
     for (let i = 0; i < group.keys.length; i++) {
+      if (group.keys[i] === 'reward' && !remoteConfigService.isRewardEnabled()) {
+        continue
+      }
       const entry: SettingEntry | undefined = this.entryOf(group.keys[i])
       if (entry !== undefined) {
         result.push(entry)
@@ -263,7 +312,7 @@ struct SettingsMenuPage {
    * 不在 build 里反复 find 建临时数组。
    */
   private resolvedGroups(): ResolvedGroup[] {
-    if (this.groupCache.length > 0) {
+    if (this.groupCacheVersion === this.remoteConfigVersion) {
       return this.groupCache
     }
     const result: ResolvedGroup[] = []
@@ -275,6 +324,7 @@ struct SettingsMenuPage {
       }
     }
     this.groupCache = result
+    this.groupCacheVersion = this.remoteConfigVersion
     return result
   }
 
@@ -371,6 +421,21 @@ struct SettingsMenuPage {
               .borderRadius(SIZE_CARD_RADIUS)
               .margin({ bottom: SPACE_SECTION })
             }, (group: ResolvedGroup) => group.heading)
+
+            if (this.permitSessionState !== BjzSessionState.NONE || this.permitClearFailed || this.clearingPermit) {
+              Text('进京证授权')
+                .fontSize(TEXT_CAPTION_SMALL).fontColor(COLOR_TEXT_MUTED)
+                .width('100%').padding({ left: 4 }).margin({ bottom: 8 })
+              Column() {
+                SettingItem({
+                  title: this.clearingPermit ? '正在清除…' : (this.permitClearFailed ? '重试清除进京证授权' : '退出进京证授权'),
+                  description: '关闭自动续办，清除本机凭证和固定行程',
+                  icon: $r('sys.symbol.car'),
+                  onItemClick: (): void => { this.confirmRevokePermit() }
+                })
+              }.width('100%').backgroundColor(COLOR_CARD_BACKGROUND).borderRadius(SIZE_CARD_RADIUS)
+              .enabled(this.permitServicesReady && !this.clearingPermit).margin({ bottom: SPACE_SECTION })
+            }
 
             // 页脚：备案号（未取得时不渲染）+ 版权
             Column() {
