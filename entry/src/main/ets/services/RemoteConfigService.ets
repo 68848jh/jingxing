@@ -65,6 +65,7 @@ import {
 } from '../config/AppInfoConfig'
 import { COMMUNITY_NOTES, QQ_GROUP_NUMBER } from '../config/CommunityConfig'
 import { FixedConfig } from '../config/FixedConfig'
+import { makeLogger } from '../utils/AppLog'
 import {
   FEEDBACK_DESC_MAX,
   FEEDBACK_EMAIL,
@@ -122,6 +123,8 @@ function logi(msg: string): void {
 function logw(msg: string): void {
   hilog.warn(DOMAIN, TAG, '%{public}s', msg)
 }
+
+const evtLog = makeLogger('RemoteConfig')
 
 export interface RemoteAppConfig {
   icpLicense: string
@@ -649,6 +652,8 @@ export class RemoteConfigService {
     } catch (err) {
       logw('read cached remote config failed: ' + String(err))
     }
+    evtLog.evt('remote_config_loaded', 'appVer=' + String(this.appVersionCode)
+      + ' permit=' + String(this.isPermitEnabled()))
     this.bumpRevision()
   }
 
@@ -678,6 +683,8 @@ export class RemoteConfigService {
       }
     }
     this.bumpRevision()
+    evtLog.evt('remote_config_updated', 'appVer=' + String(this.appVersionCode)
+      + ' cfgVer=' + String(parsed.configVersion) + ' permit=' + String(this.isPermitEnabled()))
     logi('remote config updated: v' + parsed.configVersion
       + ' shot=' + String(this.isShotEnabled())
       + ' permit=' + String(this.isPermitEnabled())
@@ -713,7 +720,9 @@ export class RemoteConfigService {
     try {
       const info: bundleManager.BundleInfo = await bundleManager.getBundleInfoForSelf(
         bundleManager.BundleFlag.GET_BUNDLE_INFO_DEFAULT)
-      return typeof info.versionCode === 'number' ? info.versionCode : 0
+      const code: number = typeof info.versionCode === 'number' ? info.versionCode : 0
+      evtLog.evt('remote_version_code', 'code=' + String(code) + ' name=' + String(info.versionName))
+      return code
     } catch (err) {
       logw('read versionCode failed: ' + String(err))
       return 0
@@ -841,8 +850,8 @@ export class RemoteConfigService {
     const root: Record<string, Object> = rawObj as Record<string, Object>
     const def: RemoteConfigData = buildDefaultConfig()
 
-    const configVersion: number = clampInt(root.configVersion, def.configVersion, 0, 999999999)
-    const ttlSeconds: number = clampInt(root.ttlSeconds, def.ttlSeconds, 30, 86400)
+    const configVersion: number = clampInt(root['configVersion'], def.configVersion, 0, 999999999)
+    const ttlSeconds: number = clampInt(root['ttlSeconds'], def.ttlSeconds, 30, 86400)
 
     // 区块级版本闸门（见文件头）：区间外 = 该功能对本版本关闭，实现灰度放量 / 下线隐藏。
     // 纯参数区块（app / community / feedback）没有入口可藏，区间外只能回退编译期默认。
@@ -850,17 +859,17 @@ export class RemoteConfigService {
     const off: Array<string> = []
     const ignored: Array<string> = []
     const communitySec: Record<string, Object> | null =
-      this.sectionOf(root.community, 'community', ignored)
+      this.sectionOf(root['community'], 'community', ignored)
     const feedbackSec: Record<string, Object> | null =
-      this.sectionOf(root.feedback, 'feedback', ignored)
+      this.sectionOf(root['feedback'], 'feedback', ignored)
     const updateSec: Record<string, Object> | null =
-      this.sectionOf(root.update, 'update', off, offBlock('baseUrl', ''))
+      this.sectionOf(root['update'], 'update', off, offBlock('baseUrl', ''))
     const shotSec: Record<string, Object> | null =
-      this.sectionOf(root.shot, 'shot', off, offBlock('enabled', false))
+      this.sectionOf(root['shot'], 'shot', off, offBlock('enabled', false))
     const permitSec: Record<string, Object> | null =
-      this.sectionOf(root.permit, 'permit', off, offBlock('enabled', false))
+      this.sectionOf(root['permit'], 'permit', off, offBlock('enabled', false))
     const noticeSec: Record<string, Object> | null =
-      this.sectionOf(root.notice, 'notice', off, offBlock('enabled', false))
+      this.sectionOf(root['notice'], 'notice', off, offBlock('enabled', false))
     if (off.length > 0) {
       logi('sections off for version ' + this.appVersionCode + ': ' + off.join(','))
     }
@@ -892,6 +901,8 @@ export class RemoteConfigService {
       endTime: noticeSec !== null ? readString(noticeSec.endTime, '', 40) : ''
     }
     // 【必须用索引访问】Record 的点访问在 ArkTS 里对该键曾实测返回 undefined
+    // （root.permit === undefined 导致整个 permit 区块被当成缺失、版本闸门从未生效；
+    //  root.configVersion 也读到 0。所有配置区块与顶层字段统一走索引访问）
     // （root.notices === undefined，而 root['notices'] 能拿到数组），数组字段统一走索引。
     let notices: Array<RemoteNoticeConfig> = readNotices(root['notices'], def.notices)
     // 【旧协议降级】notices 缺失或解析为空时退回单条 notice：
