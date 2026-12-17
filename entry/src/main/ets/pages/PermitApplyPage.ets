@@ -57,7 +57,7 @@ const REASON_OPTIONS: ReasonOption[] = [
   { code: '03', label: '探亲访友' },
   { code: '04', label: '学习培训' },
   { code: '05', label: '公务差旅' },
-  { code: '06', label: '其他' }
+  { code: '06', label: '其它' }
 ]
 
 interface RoadOption {
@@ -95,7 +95,7 @@ const BEIJING_DISTRICTS: DistrictOption[] = [
   { name: '延庆区', longitude: 115.9748, latitude: 40.4567, mapLongitude: 115.981431, mapLatitude: 40.46237 }
 ]
 
-/** 常见进京道路：仅京藏高速(00401)/其他道路(00606)有公开代码，其余道路代码由用户核对填写 */
+/** 常见进京道路；道路代码由载荷构造逻辑按需补充，不作为人工必填项 */
 const ROAD_OPTIONS: RoadOption[] = [
   { name: '京藏高速', code: '00401' },
   { name: '京承高速', code: '' },
@@ -149,6 +149,8 @@ struct PermitApplyPage {
   @State private applyStep: number = 1
   @State private driverInfo: BjzDriver | undefined = undefined
   @State private driverLoading: boolean = false
+  /** 港澳台及外籍人士：未勾选即否 */
+  @State private foreignPerson: string = 'no'
   /** 可选进京日期（第 2~4 日，官方 checkHandle 返回后过滤） */
   @State private dateOptions: string[] = []
   @State private datesLoading: boolean = false
@@ -345,7 +347,9 @@ struct PermitApplyPage {
       this.renewing = false
       this.loginError = result.message
       // 验证码用一次即失效；密码错误也会连带刷新，避免用户反复撞同一张图
-      if (result.failure === BjzLoginFailure.CAPTCHA || result.failure === BjzLoginFailure.CREDENTIALS) {
+      if (result.failure === BjzLoginFailure.CAPTCHA
+        || result.failure === BjzLoginFailure.CREDENTIALS
+        || result.failure === BjzLoginFailure.SESSION) {
         this.refreshCaptcha()
       }
       return
@@ -434,6 +438,7 @@ struct PermitApplyPage {
     this.roadOpen = false
     this.driverInfo = undefined
     this.driverLoading = false
+    this.foreignPerson = 'no'
     this.dateOptions = []
     this.datesLoading = false
     this.tip = ''
@@ -448,6 +453,7 @@ struct PermitApplyPage {
     this.entryDate = ''
     this.driverInfo = undefined
     this.driverLoading = false
+    this.foreignPerson = 'no'
     this.dateOptions = []
     this.datesLoading = false
     this.suggestion = first && type === BjzPermitType.OUTER ? suggestOuterTrip() : undefined
@@ -482,9 +488,16 @@ struct PermitApplyPage {
       }
       const today: number = todayStart()
       const options: string[] = []
+      const hasActivePermit: boolean = this.permits.some((permit: BjzPermitRecord): boolean =>
+        permit.hphm === car.hphm && isActivePermit(permit))
+      if (!hasActivePermit) {
+        options.push(formatBjzDate(today))
+      }
       for (const d of dates) {
         const time: number = parseBjzTime(d)
-        if (time > today && options.length < 3 && formatBjzDate(time) === d) {
+        if (time >= today && options.length < 4 && formatBjzDate(time) === d
+          && options.indexOf(d) < 0
+          && (!hasActivePermit || d !== formatBjzDate(today))) {
           options.push(d)
         }
       }
@@ -529,11 +542,18 @@ struct PermitApplyPage {
     return this.draft.length > 9 && this.draft[9] !== '' ? this.draft[9] : '请选择进京道路'
   }
 
-  /** 第 N 日 + MM-DD：明天 = 第 2 日 */
+  /** 日期（MM 月 DD 日）+ 星期 */
   private dateLabel(date: string): string {
     const time: number = parseBjzTime(date)
-    const day: number = Math.round((time - todayStart()) / 86400000) + 1
-    return '第' + String(day) + '日 ' + date.slice(5)
+    if (time < 0) {
+      return date
+    }
+    const weekdays: string[] = ['星期日', '星期一', '星期二', '星期三', '星期四', '星期五', '星期六']
+    const weekday: number = new Date(time + 8 * 3600000).getUTCDay()
+    const md: string[] = date.split('-')
+    return md.length === 3
+      ? md[1] + '月' + md[2] + '日 ' + weekdays[weekday]
+      : date + ' ' + weekdays[weekday]
   }
 
   private chooseSuggestion(): void {
@@ -577,13 +597,15 @@ struct PermitApplyPage {
     // 续办固定行程不带日期（提交时按到期日选次日）；首次申请的日期由向导日期选项给出
     const v = this.draft.map((x: string): string => x.trim())
     const info: BjzOuterApplicationInfo = {
-      district: v[0], districtCode: v[1], address: v[2], longitude: Number(v[3]), latitude: Number(v[4]),
-      mapLongitude: Number(v[5]), mapLatitude: Number(v[6]), reasonLabel: v[7], reasonCode: v[8],
+      district: v[0], districtCode: v[1] !== '' ? v[1] : v[0], address: v[2],
+      longitude: Number(v[3]), latitude: Number(v[4]),
+      mapLongitude: Number(v[5]), mapLatitude: Number(v[6]),
+      reasonLabel: v[7] !== '' ? v[7] : '自驾旅游', reasonCode: v[8] !== '' ? v[8] : '01',
       roadName: v[9], roadCode: v[10], applyDate: this.entryDate,
       inBeijing: this.inBeijing, stayAddress: this.stayAddress.trim()
     }
     if (!validTrip(info)) {
-      this.tip = '请补全目的地（地区、详细地址、坐标）和进京道路信息'
+      this.tip = '请补全目的地（地区、详细地址）和进京道路'
       return
     }
     const first = this.first
@@ -592,9 +614,12 @@ struct PermitApplyPage {
     const roadText: string = info.inBeijing === true
       ? '车辆已在京，在京地址' + (info.stayAddress ?? '')
       : '经' + info.roadName + '进京'
+    const foreignText: string = this.foreignPerson === 'yes' ? '是港澳台及外籍人士'
+      : '不是港澳台及外籍人士（未选择即否）'
     const message = car.hphm + ' · ' + typeLabel + ' · ' + (first ? info.applyDate : '固定续办行程')
       + '。目的地为' + info.district + info.address + '，' + roadText + '，事由为' + info.reasonLabel
-      + '。使用当前账号驾驶人资料，无同行人。' + (first ? '将立即向交管服务申请。' : '行程将保存在本机，自动续办开启时将按此行程申请。')
+      + '。人员身份：' + foreignText + '。使用当前账号驾驶人资料，无同行人。'
+      + (first ? '将立即向交管服务申请。' : '行程将保存在本机，自动续办开启时将按此行程申请。')
     this.getUIContext().showAlertDialog({
       title: first ? '确认首次申请' : '确认续办资料', message: message,
       primaryButton: { value: '取消', action: (): void => {} },
@@ -1190,6 +1215,22 @@ struct PermitApplyPage {
           Text('未读取到驾驶人信息，请稍后重试').fontSize(TEXT_CAPTION_SMALL)
             .fontColor(COLOR_STATUS_WARNING).width('100%')
         }
+        Text('是否港澳台及外籍人士')
+          .fontSize(TEXT_CAPTION).fontWeight(FontWeight.Medium).fontColor(COLOR_TEXT_PRIMARY).width('100%')
+        Row({ space: 8 }) {
+          Text('是')
+            .fontSize(TEXT_CAPTION_SMALL)
+            .fontColor(this.foreignPerson === 'yes' ? Color.White : COLOR_TEXT_PRIMARY)
+            .padding({ left: 16, right: 16, top: 8, bottom: 8 })
+            .backgroundColor(this.foreignPerson === 'yes' ? COLOR_ACCENT : COLOR_BUTTON_BACKGROUND)
+            .borderRadius(SIZE_BUTTON_RADIUS)
+            .onClick((): void => {
+              this.foreignPerson = this.foreignPerson === 'yes' ? 'no' : 'yes'
+              if (this.driverInfo) {
+                this.driverInfo.foreignPerson = this.foreignPerson
+              }
+            })
+        }.width('100%')
         Text('每个注册用户只能以本人身份申请办理进京证，同一时间只能为一辆机动车申请进京证。')
           .fontSize(TEXT_CAPTION_SMALL).fontColor(COLOR_TEXT_SECONDARY).width('100%')
         Row({ space: 10 }) {
@@ -1212,12 +1253,13 @@ struct PermitApplyPage {
           Text('当前没有可选的进京日期（可能有生效中或审核中的证件）')
             .fontSize(TEXT_CAPTION_SMALL).fontColor(COLOR_STATUS_WARNING).width('100%')
         } else {
-          Row({ space: 8 }) {
+          Flex({ wrap: FlexWrap.Wrap }) {
             ForEach(this.dateOptions, (d: string) => {
               Text(this.dateLabel(d))
                 .fontSize(TEXT_CAPTION)
                 .fontColor(this.entryDate === d ? Color.White : COLOR_TEXT_PRIMARY)
                 .padding({ left: 10, right: 10, top: 8, bottom: 8 })
+                .margin({ right: 8, bottom: 8 })
                 .backgroundColor(this.entryDate === d ? COLOR_ACCENT : COLOR_BUTTON_BACKGROUND)
                 .borderRadius(SIZE_BUTTON_RADIUS)
                 .onClick((): void => {
@@ -1362,12 +1404,6 @@ struct PermitApplyPage {
                     .onClick((): void => { this.selectRoad(r) })
                 }, (r: RoadOption) => r.name)
               }.width('100%')
-              Row() {
-                Text('道路代码').width('40%').fontSize(TEXT_CAPTION_SMALL).fontColor(COLOR_TEXT_PRIMARY)
-                TextInput({ text: this.draft[10], placeholder: '请核对填写' })
-                  .fontSize(TEXT_CAPTION).layoutWeight(1).maxLength(20)
-                  .onChange((value: string): void => { this.draft[10] = value })
-              }
             }
           }
         }.width('100%').alignItems(HorizontalAlign.Start)
@@ -1399,7 +1435,7 @@ struct PermitApplyPage {
     Column({ space: 10 }) {
       Text((this.selected?.hphm ?? '') + ' · 固定续办行程')
         .fontSize(TEXT_BODY).fontWeight(FontWeight.Medium).fontColor(COLOR_TEXT_PRIMARY)
-      Text('仅适用于本人驾驶、无同行人的行程。请按实际行程填写，代码和坐标请核对官方资料，无法确认请在官方渠道办理。')
+      Text('仅适用于本人驾驶、无同行人的行程。请按实际行程填写目的地和进京道路。')
         .fontSize(TEXT_CAPTION_SMALL).fontColor(COLOR_TEXT_SECONDARY)
       ForEach(this.fields, (name: string, index: number) => {
         Row() {

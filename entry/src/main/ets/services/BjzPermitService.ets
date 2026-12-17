@@ -102,7 +102,8 @@ interface CheckHandleBody {
 }
 
 interface CheckNumBody {
-  data?: boolean
+  /** 官方实测返回字符串 "校验通过!"（历史版本返回 true），两种都算通过 */
+  data?: boolean | string
   code?: number
   msg?: string
 }
@@ -202,19 +203,14 @@ function filled(value: string): boolean {
 }
 
 export function validTrip(info: BjzOuterApplicationInfo): boolean {
-  if (!info || !filled(info.district) || !filled(info.address) || !filled(info.districtCode)
-    || !filled(info.reasonCode) || !filled(info.reasonLabel)
-    || !Number.isFinite(info.longitude) || !Number.isFinite(info.latitude)
-    || !Number.isFinite(info.mapLongitude) || !Number.isFinite(info.mapLatitude)
-    || info.longitude < 115 || info.longitude > 118 || info.latitude < 39 || info.latitude > 42
-    || info.mapLongitude < 115 || info.mapLongitude > 118 || info.mapLatitude < 39 || info.mapLatitude > 42) {
+  if (!info || !filled(info.district) || !filled(info.address)) {
     return false
   }
-  // 车辆已在京：填在京详细地址，不选进京道路；不在京：必须选进京道路（名称 + 代码）
+  // 车辆已在京：填在京详细地址，不选进京道路；不在京：必须选进京道路名称
   if (info.inBeijing === true) {
     return filled(info.stayAddress ?? '')
   }
-  return filled(info.roadName) && filled(info.roadCode)
+  return filled(info.roadName)
 }
 
 export function buildOuterPayload(vehicle: BjzVehicle, driver: BjzDriver,
@@ -227,11 +223,16 @@ export function buildOuterPayload(vehicle: BjzVehicle, driver: BjzDriver,
     // 档案编号（dabh）官方 getJsrxx 不返回、可为空，不作为提交前置条件
     return undefined
   }
+  const districtCode: string = filled(info.districtCode) ? info.districtCode.trim() : info.district.trim()
+  const reasonCode: string = filled(info.reasonCode) ? info.reasonCode.trim() : '01'
+  const reasonLabel: string = filled(info.reasonLabel) ? info.reasonLabel.trim() : '自驾旅游'
+  const coord = (value: number, low: number, high: number): string =>
+    Number.isFinite(value) && value >= low && value <= high ? String(value) : ''
   return {
-    sqdzgdjd: String(info.longitude),
-    sqdzgdwd: String(info.latitude),
-    sqdzbdjd: String(info.mapLongitude),
-    sqdzbdwd: String(info.mapLatitude),
+    sqdzgdjd: coord(info.longitude, 115, 118),
+    sqdzgdwd: coord(info.latitude, 39, 42),
+    sqdzbdjd: coord(info.mapLongitude, 115, 118),
+    sqdzbdwd: coord(info.mapLatitude, 39, 42),
     xxdz: info.address.trim(),
     sfzj: '1',
     zjxxdz: info.inBeijing === true ? (info.stayAddress ?? '').trim() : info.address.trim(),
@@ -241,9 +242,9 @@ export function buildOuterPayload(vehicle: BjzVehicle, driver: BjzDriver,
     jszh: driver.licenseNo,
     hphm: vehicle.hphm,
     txrxx: [],
-    jjdq: info.districtCode.trim(),
-    jjmd: info.reasonCode.trim(),
-    jjmdmc: info.reasonLabel.trim(),
+    jjdq: districtCode,
+    jjmd: reasonCode,
+    jjmdmc: reasonLabel,
     jjlk: info.roadCode.trim(),
     jjlkmc: info.roadName.trim(),
     area: info.district.trim(),
@@ -471,9 +472,13 @@ export class BjzPermitService {
       return { ok: false, reason: '无法确认驾驶人资格' }
     }
     if (body.code !== BJZ_CODE_OK) {
+      // 官方拒绝原因落盘（如「是否港澳台不能为空」），便于定位缺字段/口径问题
+      log.evt('check_num_rejected', 'code=' + String(body.code) + ' msg=' + String(body.msg ?? ''))
       return { ok: false, reason: body.msg !== undefined && body.msg !== '' ? body.msg : '驾驶人资格校验未通过' }
     }
-    if (body.data !== true) {
+    // 官方 2026-12 抓包：data 是字符串 "校验通过!"（不是 boolean true），
+    // 两种口径都算通过，否则资格校验永远误判失败
+    if (body.data !== true && body.data !== '校验通过!') {
       return { ok: false, reason: '无法确认驾驶人资格，已停止申请' }
     }
     return { ok: true, reason: '' }
@@ -552,6 +557,8 @@ export class BjzPermitService {
     }
     // 未识别的业务码不能等同于明确拒绝，保留防重记录，交给状态查询核实。
     if (!parsed || parsed.code !== BJZ_CODE_OK) {
+      log.evt('insert_apply_rejected', 'code=' + String(parsed && parsed.code !== undefined ? parsed.code : -1)
+        + ' msg=' + String(parsed && parsed.msg !== undefined ? parsed.msg : ''))
       return { success: false, applyId: '', pending: true, reason: '提交结果待核实' }
     }
     const msg: string = parsed.msg === undefined ? '' : parsed.msg
