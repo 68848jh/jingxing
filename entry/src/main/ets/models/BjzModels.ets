@@ -68,6 +68,8 @@ export interface BjzDriver {
   licenseNo: string
   /** 档案编号 */
   fileNo: string
+  /** 用户选择是否为港澳台及外籍人士；未选择按否提交 */
+  foreignPerson?: string
 }
 
 /**

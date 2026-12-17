@@ -126,6 +126,8 @@ interface CheckNumRequest {
   jsrxm: string
   jszh: string
   dabh: string
+  /** 是否港澳台及外籍人士：'0' 否 / '1' 是（官方 App 抓包口径，缺省报「是否港澳台不能为空」） */
+  rylx: string
   txrxx: Array<string>
   txrkg: string
   wtxr: string
@@ -154,6 +156,9 @@ export interface BjzApplyPayload {
   vId: string
   jsrxm: string
   jszh: string
+  /** 是否港澳台及外籍人士：'0' 否 / '1' 是 */
+  rylx: string
+  dabh: string
   hphm: string
   txrxx: Array<string>
   jjdq: string
@@ -187,6 +192,8 @@ export interface BjzOuterApplicationInfo {
   roadCode: string
   roadName: string
   applyDate: string
+  /** 是否港澳台及外籍人士：'yes' / 'no'（默认否） */
+  foreignPerson?: string
   /** 车辆是否已在京：是则填在京详细地址（不再选进京道路） */
   inBeijing?: boolean
   /** 在京详细地址（inBeijing 时必填） */
@@ -240,6 +247,9 @@ export function buildOuterPayload(vehicle: BjzVehicle, driver: BjzDriver,
     vId: vehicle.vId,
     jsrxm: driver.name,
     jszh: driver.licenseNo,
+    // 官方 App 抓包：rylx 必填（'0' 否 / '1' 是）；dabh 可为空串
+    rylx: info.foreignPerson === 'yes' ? '1' : '0',
+    dabh: driver.fileNo,
     hphm: vehicle.hphm,
     txrxx: [],
     jjdq: districtCode,
@@ -450,8 +460,8 @@ export class BjzPermitService {
     const request: CheckNumRequest = {
       jsrxm: driver.name,
       jszh: driver.licenseNo,
-      // 档案编号官方未返回时按抓包口径传字符串 "null"
-      dabh: driver.fileNo !== '' ? driver.fileNo : 'null',
+      dabh: driver.fileNo !== '' ? driver.fileNo : '',
+      rylx: driver.foreignPerson === 'yes' ? '1' : '0',
       txrxx: [],
       txrkg: '0',
       wtxr: ''

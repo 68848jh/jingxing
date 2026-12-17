@@ -602,6 +602,7 @@ struct PermitApplyPage {
       mapLongitude: Number(v[5]), mapLatitude: Number(v[6]),
       reasonLabel: v[7] !== '' ? v[7] : '自驾旅游', reasonCode: v[8] !== '' ? v[8] : '01',
       roadName: v[9], roadCode: v[10], applyDate: this.entryDate,
+      foreignPerson: this.foreignPerson,
       inBeijing: this.inBeijing, stayAddress: this.stayAddress.trim()
     }
     if (!validTrip(info)) {

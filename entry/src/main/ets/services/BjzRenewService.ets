@@ -483,6 +483,8 @@ export class BjzRenewService {
     if (!driver) {
       return result(BjzRenewOutcome.FAILED, '驾驶人资料不完整', car.hphm)
     }
+    // 是否港澳台及外籍人士随行程保存（info），传给资格校验与提交载荷的 rylx
+    driver.foreignPerson = info.foreignPerson === 'yes' ? 'yes' : 'no'
     const check = await bjzPermitService.checkNum(driver)
     if (!this.current(revision)) {
       return result(BjzRenewOutcome.FAILED, '授权或设置已变化，检查已停止')

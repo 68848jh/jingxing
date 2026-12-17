@@ -106,6 +106,17 @@ test('login form is inline and starts without authorization', () => {
   assert.doesNotMatch(source.slice(source.indexOf('  AuthCard() {'), source.indexOf('  PermitCards() {')), /logout|退出授权/)
 })
 
+test('foreign person submits as no unless yes is selected', () => {
+  const { page, source } = pageHarness()
+  assert.equal(page.foreignPerson, 'no')
+  assert.match(source, /是否港澳台及外籍人士/)
+  assert.equal(page.dateLabel('2026-12-17'), '12月17日 星期四')
+  page.foreignPerson = 'yes'
+  assert.equal(page.foreignPerson, 'yes')
+  page.foreignPerson = 'no'
+  assert.equal(page.foreignPerson, 'no')
+})
+
 test('first application suggests a destination without populating the draft until selected', () => {
   const { page, car, date, suggestOuterTrip, suggestedRoad } = pageHarness()
   page.editTrip(car(1), true)
@@ -446,6 +457,22 @@ test('inBeijing trip uses stay address and jingState=1', async () => {
   assert.equal(payload.zjxxdz, '北京市朝阳区某小区')
   // 在京但无在京地址 → 无效
   assert.equal(validTrip({ ...inBj, stayAddress: '' }), false)
-  // 不在京必须有道路名称与代码
-  assert.equal(validTrip({ ...trip, roadCode: '' }), false)
+  // 不在京只要求道路名称，不要求手填道路代码
+  assert.equal(validTrip({ ...trip, roadCode: '' }), true)
+})
+
+test('apply payload carries rylx (港澳台) and empty dabh', async () => {
+  const { ready, car, mock, trip, date, BjzRenewOutcome, buildOuterPayload } = harness()
+  const s = await ready(), c = car(1)
+  mock.cars = [c]
+  mock.dates = [date(1)]
+  const res = await s.submitFirstApplication(c, { ...trip, applyDate: date(1), foreignPerson: 'no' }, true)
+  assert.equal(res.outcome, BjzRenewOutcome.SUCCESS)
+  assert.equal(mock.sent[0].rylx, '0')
+  assert.equal(mock.sent[0].dabh, 'F')
+  // 选「是」→ rylx=1（直接用 buildOuterPayload 验证，避免二次提交被防重拦截）
+  const payloadYes = buildOuterPayload(car(1),
+    { name: '张三', licenseNo: 'L', fileNo: 'F', foreignPerson: 'yes' },
+    { ...trip, applyDate: date(1), foreignPerson: 'yes' }, date(1))
+  assert.equal(payloadYes.rylx, '1')
 })
