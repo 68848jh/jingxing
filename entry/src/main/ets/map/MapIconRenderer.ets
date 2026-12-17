@@ -32,6 +32,37 @@ export const BASE_DPI: number = 160
 export const MIN_ICON_PX: number = 24
 export const MAX_ICON_PX: number = 192
 
+export function glyphShortKey(glyph: IconGlyph): string {
+  if (glyph === IconGlyph.CAMERA) {
+    return 'cam'
+  }
+  if (glyph === IconGlyph.PIN) {
+    return 'pin'
+  }
+  return 'dot'
+}
+
+/** 点位图标样式桶唯一键（颜色#图形），用于图标缓存与 MassPointOverlay 分层复用 */
+export function markerStyleKey(color: string, glyph: IconGlyph): string {
+  return color + '#' + glyphShortKey(glyph)
+}
+
+export function markerStyleKeyOf(data: MapMarkerData): string {
+  return markerStyleKey(markerIconColor(data), markerIconGlyph(data))
+}
+
+/**
+ * 常驻海量点图层的创建顺序（从底到顶）：
+ * 灰（停拍/待确认）在最底层，红（六环内进京证）在最顶层，确保中低缩放密集处重点执法点不被灰点盖住。
+ */
+export const ORDERED_STYLE_KEYS: Array<string> = [
+  COLOR_CAMERA_STOPPED + '#cam',
+  COLOR_CAMERA_OUTER_PERMIT + '#pin',
+  COLOR_CAMERA_OUTER_PERMIT + '#cam',
+  COLOR_CAMERA_PEAK_HOURS + '#cam',
+  COLOR_CAMERA_INNER_PERMIT + '#cam'
+]
+
 export function markerIconColor(data: MapMarkerData): string {
   if (data.kind === MarkerKind.CUSTOM) {
     return CANVAS_ACCENT_LIGHT

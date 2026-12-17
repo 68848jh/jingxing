@@ -75,17 +75,18 @@ import {
 import { VerifyStatus } from '../models/RoadModel'
 import { AvoidFailedCluster } from '../services/RouteService'
 // 抽稀算法与地图引擎无关，抽到独立文件供点位管线共用
-import { thinByGrid as thinGridShared } from './MarkerThinning'
+import { buildNestedLodIndexTiers, resolveLodTier } from './MarkerThinning'
 import {
   BASE_DPI,
   buildIconPixels,
-  buildStackIconPixels,
   DEFAULT_DENSITY,
   IconGlyph,
   MAX_ICON_PX,
   markerIconColor,
   markerIconGlyph,
+  markerStyleKey,
   MIN_ICON_PX,
+  ORDERED_STYLE_KEYS,
   parseHexColor,
   RgbColor
 } from './MapIconRenderer'
@@ -136,32 +137,12 @@ export const BEIJING_ZOOM: number = 10.5
 const INITIAL_RENDER_FALLBACK_MS: number = 3000
 
 /**
- * 单次交给 SDK 的点位上限：超过则按网格抽稀（每格保留一个真实点位）。
- * 实测 SDK 出首点的延迟随点数增长（337→0.08s / 5185→4.9s / 6343→5-7s），
- * 中低缩放级别视口框内动辄数千点，不设上限则每次重建都要等数秒。
- * 街道级（z14+）视口内点数天然低于该值，抽稀不生效、仍是全量拆分显示。
- */
-const MAX_RENDER_ITEMS: number = 1500
-
-/**
- * 缩放裁剪阈值（按跨度倍数）：已加载范围虽然仍覆盖视口，但跨度超过视口
- * 这个倍数时按紧视口重建。取点范围 = 视口外扩一倍（跨度 3 倍），刚加载完
- * 比值恰为 3，留 0.5 余量避免浮点误差触发无谓重建；向下放大一级跨度减半、
- * 比值翻倍到 6 即触发收紧。平移不改变比值，不受影响。
- */
-const TRIM_SPAN_FACTOR: number = 3.5
-
-/**
- * cameraIdle 后重建图层的延迟（毫秒）。
+ * cameraIdle 后切换 LOD 档位的延迟（毫秒）。
  *
- * 【为什么不能立刻重建】重建一次聚合图层要经历"建 1500 个 ClusterItem →
- * addClusterOverlay → SDK 逐簇回取图标（实测一次重建 ≈1000 次跨进程 PixelMap
- * 传输，耗时 250ms）→ 再撤旧层"。而 cameraIdle 是相机**刚停下**的时刻，
- * 地图表面还在合成最后一帧——在这 250ms 里换掉整层图元，画面会撕裂/花屏
- * （持续放大缩小时最容易撞上，因为每次缩放都要重建一次）。
- * 所以先让画面落定，再换层；这期间又有 idle 就重新计时，把连续的缩放合并成一次重建。
+ * 海量点图层切档只是 setItems 原地换点集（同进程、无图标回传），成本很低；
+ * 保留一小段延迟是为了让相机落定后再换点，并把连续缩放合并成一次切换。
  */
-const CAMERA_IDLE_RENDER_DELAY_MS: number = 200
+const CAMERA_IDLE_RENDER_DELAY_MS: number = 80
 
 /**
  * 标记图标尺寸（vp，像素单位与 vp 一致）。
@@ -261,34 +242,6 @@ const AVOID_FAIL_BADGE_Z: number = 119
 /** "我的位置"标记优先级，高于全部业务点位 */
 const MY_LOCATION_PRIORITY: number = 0
 
-/**
- * 聚合半径（vp）：数据源点位屏幕距离小于该值时才合并渲染（ClusterOverlay 参数）。
- * 拆分显示策略：取最小可见距离，点位全部独立成点、不画数量气泡
- * （小尺寸下数字不可读，实测效果差），只有近乎完全重叠的点位才合并成"双层圆点"提示。
- */
-const CLUSTER_DISTANCE_VP: number = 1
-/** 点击聚合气泡后按边界缩放的屏幕留白（vp） */
-const CLUSTER_BOUNDS_PADDING_VP: number = 80
-/** 重叠提示图标（双层圆点）后圆颜色：中性蓝灰，不与 A/B/C/D 分类色混淆 */
-const STACK_BACK_COLOR: string = '#78909C'
-
-
-/**
- * 聚合图层条目：携带完整点位数据，点击点位/重叠提示时据此识别地点。
- * 数据源点位（数千条）全部走这个容器交给 ClusterOverlay 渲染——
- * 拆分显示：每个点位独立成点，不再逐条 addMarker
- * （逐条 await 6327 次需要数秒到数十秒，不可接受）。
- */
-class DataClusterItem extends mapCommon.ClusterItem {
-  /** 点击时回查的点位完整数据 */
-  data: MapMarkerData
-
-  constructor(position: mapCommon.LatLng, data: MapMarkerData) {
-    super()
-    this.position = position
-    this.data = data
-  }
-}
 /** 看门狗：超过该时长仍未就绪就判定失败，给出可操作的提示 */
 const WATCHDOG_MS: number = 20000
 
@@ -480,14 +433,22 @@ export class MapEngine {
   private rectifyCache: Map<string, mapCommon.LatLng> = new Map<string, mapCommon.LatLng>()
   /** 对齐缓存容量上限：数据集点位量级为几千，上限留足余量又封住增长 */
   private static readonly RECTIFY_CACHE_MAX: number = 4000
-  /** 数据源点位的聚合图层（ClusterOverlay，拆分显示：距离阈值 1vp，仅近完全重叠点合并成双层圆点提示） */
-  private clusterOverlay: map.ClusterOverlay | null = null
   /**
-   * 坐标串 → 点位数据。点击回调里**只能靠坐标回查**，不能靠 `instanceof DataClusterItem`：
-   * 聚合图层跑在独立的 mapservice 进程里，回传的 ClusterItem 是重新构造的普通对象，
-   * 子类身份和自定义字段（data）都已经丢了——靠 instanceof 判定的点击处理会静默什么都不做。
+   * 数据源点位的常驻海量点图层（按「颜色+图形」分桶，至多 5 个）。
+   * 图标只在创建图层时传一次；缩放/平移不产生任何跨进程图标回调。
    */
-  private clusterItemData: Map<string, MapMarkerData> = new Map<string, MapMarkerData>()
+  private massOverlays: Map<string, map.MassPointOverlay> = new Map<string, map.MassPointOverlay>()
+  /** 点位 id → 点位数据。点击回调里按 itemId 直接回查 */
+  private massItemData: Map<string, MapMarkerData> = new Map<string, MapMarkerData>()
+  private massOverlaySeq: number = 0
+  /** 当前已落地的 LOD 档位（-1 = 尚未落地）与对应数据源/筛选，用于判定是否需要重绘 */
+  private currentLodTier: number = -1
+  private lodAppliedSrc: MapMarkerData[] | null = null
+  private lodAppliedFilter: CameraFilterKind = CameraFilterKind.ALL
+  /** 三档嵌套 LOD 点集缓存（数据源数组 + 筛选未变时复用） */
+  private lodCacheSrc: MapMarkerData[] | null = null
+  private lodCacheFilter: CameraFilterKind = CameraFilterKind.ALL
+  private lodCacheTiers: Array<Array<MapMarkerData>> | null = null
   /** 聚合图层内的数据源点位数 */
   private clusterItemCount: number = 0
   /** 聚合同步序号：防止多次 syncMarkers 并发交错导致旧结果覆盖新结果 */
@@ -506,16 +467,6 @@ export class MapEngine {
    * 失效时立即移除刚创建的句柄并返回。
    */
   private routeDrawSeq: number = 0
-  /** getCustomIcon 回调累计次数（性能打点：观察 SDK 图标请求的总量与节奏） */
-  private clusterIconCallCount: number = 0
-  /** getCustomIcon 首次回调时间戳（配合次数算速率） */
-  private clusterIconCallFirstTs: number = 0
-  /**
-   * 当前聚合图层已加载点位的地理范围（GCJ02，含外扩余量）。
-   * 视口增量加载的判据：视口仍在该范围内且范围没有比视口大太多时不重建；
-   * 移出范围、或向下放大后范围明显大于视口（缩放裁剪）时按新视口重新取点。
-   */
-  private loadedBounds: GeoBounds | null = null
   /** 首次渲染挂起中：等 cameraIdle（定位把相机带到目标位置）触发首刷，避免先按默认城市视野慢加载 */
   private initialRenderPending: boolean = false
   /** 首次渲染兜底定时器 id */
@@ -696,7 +647,7 @@ export class MapEngine {
     // 对齐缓存与聚合点击数据表随页面销毁一起释放：
     // 只进不出的 Map 属慢速内存爬升，违背"页面销毁即释放"的清理纪律
     this.rectifyCache.clear()
-    this.clusterItemData.clear()
+    this.massItemData.clear()
     this.clusterItemCount = 0
     const ctrl = this.ctrl
     if (ctrl !== undefined) {
@@ -887,7 +838,7 @@ export class MapEngine {
     // 【就绪即画，不等定位】原实现挂起首刷、等定位把相机带走后由 cameraIdle 加载，
     // 等不到就走 3 秒兜底——用户看到的就是"地图出来了、点位半天不来"。
     // 现在地图就绪时视口已经可用，直接按当前视口画一遍（实测 40~50ms，
-    // 城市视野 6000 多点经网格抽稀后约 470 个，addClusterOverlay 4ms）。
+    // 全城点位走三档 LOD 海量点图层，首刷只建 5 个常驻图层）。
     this.scheduleInitialRender()
   }
 
@@ -956,6 +907,23 @@ export class MapEngine {
     })
 
     logi('bindEvents: markerClick registered')
+
+    // 数据源点位点击：海量点图层直接回传 itemId，O(1) 回查，不再靠坐标串反查
+    events.on('massPointOverlayClick', (overlay: map.MassPointOverlay, item: mapCommon.MassPointItem) => {
+      if (this.ctrl !== ctrl) {
+        return
+      }
+      try {
+        const data: MapMarkerData | undefined = this.massItemData.get(item.itemId)
+        if (data !== undefined) {
+          this.onMarkerClick(data)
+        } else {
+          logw('mass point click: item not resolvable, id=' + sv(item.itemId))
+        }
+      } catch (err) {
+        loge('massPointOverlayClick handler threw: ' + sv(err))
+      }
+    })
 
     /*
      * 点击底图上的建筑物/POI。
@@ -2340,52 +2308,32 @@ export class MapEngine {
   }
 
   /**
-   * cameraIdle：视口增量加载的触发点。
-   * - 首刷挂起中：立刻按当前视口加载，不等定位（见下面的说明）。
-   * - 已有加载范围：视口仍在范围内且范围未显著大于视口时不重建（省一次重建）；
-   *   移出范围按新视口重取；仍在范围内但范围比视口大太多（向下放大后）也重取——
-   *   缩放裁剪，让 SDK 拿到的点数随放大迅速下降（配合网格抽稀见 MAX_RENDER_ITEMS）。
-   * - 尚无加载范围且不在首刷流程：说明一次同步正在进行中（范围在完成后回填），
-   *   不抢跑，避免级联重建。
+   * cameraIdle：只在 LOD 档位变化时才重绘。
+   * - 首刷挂起中：立刻按当前视口加载，不等定位。
+   * - 其余情况：平移、同档位内缩放都不碰点位（海量点图层由原生 GPU 缩放，0 次 ArkTS 调用）；
+   *   只有 zoom 越过档位阈值（含滞回）时才 setItems 原地换点集，合并连续缩放。
    */
   private onCameraIdle(ctrl: map.MapComponentController): void {
     if (this.ready !== MapReadyState.READY || !this.markersEnabled || this.provider === null) {
       return
     }
     if (this.initialRenderPending) {
-      // 【不再等定位】原来这里要等相机被定位带走才画（isAtInitialCamera 判据），
-      // 可定位本身可能耗上几秒，用户先盯着一片空地图——这就是"点位刷新很慢"的第一印象。
-      // 现在按当前视口立刻画一遍（实测一次渲染 20~30ms），定位把相机带走后
-      // cameraIdle 会再刷一次，两次渲染的成本远低于干等。
       logi('cameraIdle: initial render (immediate)')
       this.renderMarkers().catch((err: Object) => {
         loge('renderMarkers threw: ' + sv(err))
       })
       return
     }
-    if (this.loadedBounds === null) {
-      return
-    }
-    const visible: GeoBounds | null = this.readBounds(ctrl)
-    if (visible === null) {
-      return
-    }
-    if (MapEngine.boundsContains(this.loadedBounds, visible)) {
-      // 视口仍在已加载范围内。但若范围比视口大太多（向下放大后），按紧视口重建，
-      // 让 SDK 拿到的点数随放大迅速下降，避免每次缩放都对大点集重新聚类。
-      const latRatio: number = (this.loadedBounds.northeast.latitude - this.loadedBounds.southwest.latitude) /
-        Math.max(visible.northeast.latitude - visible.southwest.latitude, 1e-9)
-      const lngRatio: number = (this.loadedBounds.northeast.longitude - this.loadedBounds.southwest.longitude) /
-        Math.max(visible.northeast.longitude - visible.southwest.longitude, 1e-9)
-      if (latRatio <= TRIM_SPAN_FACTOR && lngRatio <= TRIM_SPAN_FACTOR) {
-        return
-      }
-      logi('cameraIdle: loaded bounds much larger than viewport, trim re-render (latRatio=' +
-        Math.round(latRatio * 10) / 10 + ')')
+    if (this.currentLodTier < 0) {
+      // 还没有成功落地过任何一档：补一次（数据晚到、上次渲染失败都会走到这里）
       this.scheduleIdleRender()
       return
     }
-    logi('cameraIdle: viewport out of loaded bounds, re-render')
+    const target: number = resolveLodTier(this.readZoom(ctrl), this.currentLodTier)
+    if (target === this.currentLodTier) {
+      return
+    }
+    logi('cameraIdle: lod tier ' + this.currentLodTier + ' -> ' + target)
     this.scheduleIdleRender()
   }
 
@@ -2414,51 +2362,47 @@ export class MapEngine {
     }, CAMERA_IDLE_RENDER_DELAY_MS)
   }
 
-  /**
-   * 取点范围 = 当前可视范围（GCJ02）向四周外扩一倍：
-   * 平移不超过半个视野时视口仍在已加载范围内，不触发重建；
-   * 缩放/平移超出后按新范围重取。坐标系差值（WGS84 数据集 ≈ 数百米）
-   * 被外扩余量覆盖，不做二次换算。
-   */
-  private paddedBounds(ctrl: map.MapComponentController): GeoBounds | null {
-    const visible: GeoBounds | null = this.readBounds(ctrl)
-    if (visible === null) {
-      return null
+  private readZoom(ctrl: map.MapComponentController): number {
+    try {
+      return ctrl.getCameraPosition().zoom
+    } catch (err) {
+      logw('read zoom failed: ' + sv(err))
+      return BEIJING_ZOOM
     }
-    const latSpan: number = visible.northeast.latitude - visible.southwest.latitude
-    const lngSpan: number = visible.northeast.longitude - visible.southwest.longitude
-    return {
-      southwest: {
-        latitude: visible.southwest.latitude - latSpan,
-        longitude: visible.southwest.longitude - lngSpan,
-        coord: CoordSystem.GCJ02
-      },
-      northeast: {
-        latitude: visible.northeast.latitude + latSpan,
-        longitude: visible.northeast.longitude + lngSpan,
-        coord: CoordSystem.GCJ02
+  }
+
+  /**
+   * 按「数据源数组 + 摄像头类别筛选」缓存三档嵌套 LOD 点集。
+   * 数据源数组（合并缓存）在数据换版前不变，筛选切换才重算；重算是纯本地分桶，约几毫秒。
+   */
+  private lodTiersFor(src: MapMarkerData[]): Array<Array<MapMarkerData>> {
+    const cached: Array<Array<MapMarkerData>> | null = this.lodCacheTiers
+    if (cached !== null && this.lodCacheSrc === src && this.lodCacheFilter === this.cameraFilter) {
+      return cached
+    }
+    const t0: number = Date.now()
+    const filtered: MapMarkerData[] = []
+    for (let i = 0; i < src.length; i++) {
+      if (matchesCameraFilter(src[i], this.cameraFilter)) {
+        filtered.push(src[i])
       }
     }
-  }
-
-  /** inner 是否完整落在 outer 内（经纬度均为普通数值比较，不处理跨经度换日线的回绕） */
-  private static boundsContains(outer: GeoBounds, inner: GeoBounds): boolean {
-    return inner.southwest.latitude >= outer.southwest.latitude &&
-      inner.northeast.latitude <= outer.northeast.latitude &&
-      inner.southwest.longitude >= outer.southwest.longitude &&
-      inner.northeast.longitude <= outer.northeast.longitude
-  }
-
-  /**
-   * 网格抽稀：把 bounds 划成约 limit 个网格，每个格子只保留第一个落进来的点位。
-   * 保留的是原始数据点（不是合成点），id/分类/点击行为全部不变，放大后视口点数
-   * 降回阈值以下即恢复全量。格子按经纬度等分，中低缩放级别下足够均匀；
-   * 点位与范围的坐标系差值（WGS84 vs GCJ02 ≈ 数百米）远小于格子尺寸（公里级），
-   * 不影响"每格一点"的语义。
-   */
-  private static thinByGrid(src: MapMarkerData[], bounds: GeoBounds, limit: number): MapMarkerData[] {
-    // 实现在 MarkerThinning：抽稀口径单独一份，便于两处底图共用与单测
-    return thinGridShared(src, bounds, limit)
+    const idxTiers: Array<Array<number>> = buildNestedLodIndexTiers(filtered)
+    const tiers: Array<Array<MapMarkerData>> = []
+    for (let t = 0; t < idxTiers.length; t++) {
+      const list: MapMarkerData[] = []
+      const idx: Array<number> = idxTiers[t]
+      for (let i = 0; i < idx.length; i++) {
+        list.push(filtered[idx[i]])
+      }
+      tiers.push(list)
+    }
+    this.lodCacheSrc = src
+    this.lodCacheFilter = this.cameraFilter
+    this.lodCacheTiers = tiers
+    logi('[perf] lod tiers built: ' + tiers[0].length + '/' + tiers[1].length + '/' + tiers[2].length
+      + ' in ' + (Date.now() - t0) + 'ms')
+    return tiers
   }
 
   private async renderMarkers(): Promise<void> {
@@ -2466,16 +2410,13 @@ export class MapEngine {
     if (ctrl === undefined) {
       return
     }
-    // 正在渲染就把排队中的 idle 重建取消：本次渲染已经覆盖了它要画的东西，
-    // 否则筛选切换/主动刷新之后还会多建一次层（多一次 1500 图元的增删）。
+    // 正在渲染就把排队中的 idle 重建取消：本次渲染已经覆盖了它要画的东西
     if (this.idleRenderTimer !== -1) {
       clearTimeout(this.idleRenderTimer)
       this.idleRenderTimer = -1
       this.idleRenderCoalesced = 0
     }
-    // 本次渲染即首刷的落地：清掉挂起态（早退分支也必须清，否则之后每次 cameraIdle 空转重试）。
-    // 兜底定时器**不在这里取消**——它只在地图就绪时武装一次，回调里看地图上有没有点位，
-    // 有就什么都不做，没有才补画。这样"就绪即画"失败时仍有最后一次兜底。
+    // 本次渲染即首刷的落地：清掉挂起态；兜底定时器不在这里取消（回调里看地图上有没有点位）
     this.initialRenderPending = false
     const provider = this.provider
     if (!this.markersEnabled || provider === null) {
@@ -2483,19 +2424,17 @@ export class MapEngine {
       this.emitMarkerCount()
       return
     }
-    // 请求序号在 fetch 之前分配：慢旧视口的请求若晚完成，序号必定小于
-    // 后发出的快新视口请求——用序号判定"谁最新"才可靠；此前序号在
-    // fetch 完成后才分配，慢旧请求反而拿到更大序号，被误认成最新请求，
-    // 把新视口的点位清除并覆盖（快速拖动/筛选时明显）。
+    // 请求序号在 fetch 之前分配：慢旧请求晚完成时序号必定小于后发请求，不会覆盖新结果
     const reqSeq: number = ++this.markerRequestSeq
     const isStale = (): boolean => {
       return reqSeq !== this.markerRequestSeq
     }
-    const bounds: GeoBounds | null = this.paddedBounds(ctrl)
     const t0: number = Date.now()
+    const zoom: number = this.readZoom(ctrl)
     let result: MarkerFetchResult
     try {
-      result = await provider.fetchMarkers(bounds, ctrl.getCameraPosition().zoom)
+      // 不再按视口取点：全城只有约 6400 点，整份交给海量点图层，平移/缩小永远没有空白边
+      result = await provider.fetchMarkers(null, zoom)
     } catch (err) {
       loge('fetchMarkers failed: ' + sv(err))
       if (!isStale()) {
@@ -2517,47 +2456,34 @@ export class MapEngine {
       return
     }
 
-    // 摄像头类别筛选：按当前类别过滤后再上图。
-    // 点位被筛掉是筛选结果，不是"数据没有了"，筛选本身不改变数据源。
-    let visible: MapMarkerData[] = result.markers.filter((item: MapMarkerData): boolean => {
-      return matchesCameraFilter(item, this.cameraFilter)
-    })
-    // 网格抽稀：点数超过单次渲染上限时每格保留一个真实点位，控制交给 SDK 的规模。
-    // 抽稀只发生在中低缩放级别；放大到街道级后视口点数低于阈值，自动恢复全量。
-    let thinnedCount: number = 0
-    if (bounds !== null && visible.length > MAX_RENDER_ITEMS) {
-      thinnedCount = visible.length
-      visible = MapEngine.thinByGrid(visible, bounds, MAX_RENDER_ITEMS)
-      logi('[perf] grid thin: ' + thinnedCount + ' -> ' + visible.length)
+    const tiers: Array<Array<MapMarkerData>> = this.lodTiersFor(result.markers)
+    const tier: number = resolveLodTier(zoom, this.currentLodTier)
+    if (tier === this.currentLodTier && this.lodAppliedSrc === result.markers
+      && this.lodAppliedFilter === this.cameraFilter) {
+      this.emitMarkerCount()
+      return
     }
-    const tFilter: number = Date.now()
-
-    // 只有本次同步真正落地（没被更新的同步淘汰）才回填加载范围，
-    // 否则旧同步会把新同步的范围判据写错，导致该重建时不重建。
-    const applied: boolean = await this.syncMarkers(ctrl, { markers: visible, available: true }, reqSeq)
+    const applied: boolean = await this.syncMarkers(ctrl, tiers[tier], reqSeq)
     if (isStale()) {
       return
     }
     if (applied) {
-      this.loadedBounds = bounds
+      this.currentLodTier = tier
+      this.lodAppliedSrc = result.markers
+      this.lodAppliedFilter = this.cameraFilter
     }
-    logi('[perf] renderMarkers: fetch=' + (tFetch - t0) + 'ms filter=' + (tFilter - tFetch)
-      + 'ms total=' + (Date.now() - t0) + 'ms visible=' + visible.length + '/' + result.markers.length
-      + (thinnedCount > 0 ? ' thinned=' + thinnedCount : ''))
+    logi('[perf] renderMarkers: fetch=' + (tFetch - t0) + 'ms total=' + (Date.now() - t0)
+      + 'ms tier=' + tier + ' zoom=' + Math.round(zoom * 100) / 100 + ' shown=' + tiers[tier].length
+      + '/' + result.markers.length)
     this.emitMarkerCount()
   }
 
   private applyEmpty(): void {
-    this.clusterItemData.clear()
-    const overlay: map.ClusterOverlay | null = this.clusterOverlay
-    if (overlay !== null) {
-      this.clusterOverlay = null
-      overlay.remove().catch((err: BusinessError) => {
-        logw('cluster overlay remove failed: ' + sv(err.code))
-      })
-    }
+    this.massItemData.clear()
+    this.removeAllMassOverlays()
     this.clusterItemCount = 0
-    this.loadedBounds = null
+    this.currentLodTier = -1
+    this.lodAppliedSrc = null
   }
 
   private emitMarkerCount(): void {
@@ -2565,23 +2491,16 @@ export class MapEngine {
   }
 
   /**
-   * 把数据源返回的点位同步到地图上。
+   * 把某一 LOD 档位的点位集合同步到常驻 MassPointOverlay。
    *
-   * 坐标处理：数据可能带 WGS84 或 GCJ02 坐标系标注——
-   * WGS84 点位先经 rectifyCoordinate 批量对齐到底图（一次网络调用，
-   * 避免逐点请求），对齐失败的点如实跳过，绝不把未对齐的坐标画上去。
+   * 【为什么用 MassPointOverlay】原 ClusterOverlay（1vp）每次重建要 ~1000 次 getCustomIcon
+   * 跨进程回调 + 捏合帧内持续重算聚类。这里按「颜色+图形」分成至多 5 个常驻图层，
+   * 每层只在创建时传一次图标；平移与同档位缩放完全不碰 ArkTS，跨档只 setItems 原地换点。
    *
-   * 渲染方式（拆分显示）：数据源点位全部交给 ClusterOverlay 独立成点——
-   * 每个点位显示与普通标记同款的分类色圆点，不画数量气泡；
-   * 只有近完全重叠的点位合并成"双层圆点"提示。
-   * 点击单点回调 onMarkerClick；点击重叠提示，边界可分则缩放展开，
-   * 完全重叠则打开首个点位的信息卡。
-   * 用户添加的点位（加标记/短信解析）仍走普通 Marker，在同步后补画。
-   * 并发防护：clusterSyncSeq 保证只有最新一次同步的结果会留在地图上。
-   * 返回本次同步是否真正落地（被更新的同步淘汰、overlay 创建失败返回 false，
-   * 调用方据此决定是否回填视口加载范围）。
+   * 坐标：数据集为 GCJ02 直接使用；内置少量 WGS84 点走本地换算（纯同步、零网络）。
+   * 返回本次同步是否真正落地（被更新请求淘汰、图层创建失败返回 false）。
    */
-  private async syncMarkers(ctrl: map.MapComponentController, result: MarkerFetchResult,
+  private async syncMarkers(ctrl: map.MapComponentController, markers: MapMarkerData[],
     reqSeq: number): Promise<boolean> {
     const t0: number = Date.now()
     const isStale = (): boolean => {
@@ -2590,160 +2509,138 @@ export class MapEngine {
     if (isStale()) {
       return false
     }
-    // 【先建新层、再删旧层】原实现在这里就 applyEmpty()，于是每次平移/缩放
-    // 都先让整片点位消失，再等新层画上去——中间那段空白看起来就是"点位刷新很慢"。
-    // 现在旧层留在图上，新层就位后一次性替换，视觉上点位是连续刷新的。
-    const prevOverlay: map.ClusterOverlay | null = this.clusterOverlay
-    const prevLoaded: GeoBounds | null = this.loadedBounds
-    this.loadedBounds = null
-    const runSeq: number = ++this.clusterSyncSeq
-    this.clusterIconCallCount = 0
-    this.clusterIconCallFirstTs = 0
-
-    // 批量对齐 WGS84 点位：命中缓存的不再进请求（点位坐标不变，对齐结果一次算定）
-    const wgsItems: MapMarkerData[] = []
-    const wgsKeys: Array<string> = []
-    const alignedByKey: Map<string, mapCommon.LatLng> = new Map<string, mapCommon.LatLng>()
-    for (let i = 0; i < result.markers.length; i++) {
-      const pos: GeoPoint = result.markers[i].position
-      if (pos.coord !== CoordSystem.WGS84) {
-        continue
-      }
-      const key: string = MapEngine.coordKey(pos.latitude, pos.longitude)
-      const hit: mapCommon.LatLng | undefined = this.rectifyCache.get(key)
-      if (hit !== undefined) {
-        alignedByKey.set(key, hit)
-      } else {
-        wgsItems.push(result.markers[i])
-        wgsKeys.push(key)
-      }
-    }
-    if (wgsItems.length > 0 && this.context !== undefined) {
-      try {
-        const ask: Array<mapCommon.CoordinateLatLng> = wgsItems.map((item: MapMarkerData): mapCommon.CoordinateLatLng => {
-          return {
-            coordinateType: mapCommon.CoordinateType.WGS84,
-            location: { latitude: item.position.latitude, longitude: item.position.longitude }
-          }
-        })
-        const out: Array<mapCommon.CoordinateLatLng> = await map.rectifyCoordinate(this.context, ask)
-        if (isStale()) {
-          return false
-        }
-        if (out !== undefined) {
-          // 接口按请求顺序返回；数量不一致时放弃批量结果，逐点走 toMapCoord 兜底
-          if (out.length === wgsItems.length) {
-            for (let i = 0; i < wgsItems.length; i++) {
-              if (out[i].location !== undefined) {
-                const aligned: mapCommon.LatLng = {
-                  latitude: out[i].location.latitude, longitude: out[i].location.longitude
-                }
-                alignedByKey.set(wgsKeys[i], aligned)
-                this.cacheRectify(wgsKeys[i], aligned)
-              }
-            }
-            logi('batch rectify ok: ' + wgsItems.length + ' points')
-          } else {
-            logw('batch rectify size mismatch: ' + wgsItems.length + ' -> ' + out.length)
-          }
-        }
-      } catch (err) {
-        logw('batch rectify failed: ' + sv(err))
-      }
-    }
-
-    // 构建聚合条目：WGS84 用批量对齐结果（缺失时逐点兜底），GCJ02 原样直接用
-    const tRectify: number = Date.now()
-    const items: Array<mapCommon.ClusterItem> = new Array<mapCommon.ClusterItem>()
-    // 先建局部表，新层真正装上了再替换——否则建表期间旧层还在图上，点击会查不到数据
-    const nextItemData: Map<string, MapMarkerData> = new Map<string, MapMarkerData>()
+    const buckets: Map<string, Array<mapCommon.MassPointItem>> = new Map<string, Array<mapCommon.MassPointItem>>()
+    const styleColor: Map<string, string> = new Map<string, string>()
+    const styleGlyph: Map<string, IconGlyph> = new Map<string, IconGlyph>()
+    const nextData: Map<string, MapMarkerData> = new Map<string, MapMarkerData>()
     let alignFailed: number = 0
-    for (let i = 0; i < result.markers.length; i++) {
-      const item: MapMarkerData = result.markers[i]
-      let position: mapCommon.LatLng | null = null
+    let total: number = 0
+    for (let i = 0; i < markers.length; i++) {
+      const item: MapMarkerData = markers[i]
+      let lat: number = item.position.latitude
+      let lng: number = item.position.longitude
       if (item.position.coord === CoordSystem.WGS84) {
-        const aligned: mapCommon.LatLng | undefined =
-          alignedByKey.get(MapEngine.coordKey(item.position.latitude, item.position.longitude))
-        // 批量未命中的项用本地换算兜底（纯同步、零网络）：
-        // 旧实现逐点 await toMapCoord，批量 rectify 失败时最坏退化为
-        // 1500 次串行网络请求，主线程被长时间占用、功耗尖峰。
-        position = aligned !== undefined
-          ? { latitude: aligned.latitude, longitude: aligned.longitude }
-          : this.localWgs84ToMap(item.position)
-        if (position === null) {
+        const aligned: mapCommon.LatLng | null = this.localWgs84ToMap(item.position)
+        if (aligned === null) {
           alignFailed += 1
           continue
         }
-      } else {
-        position = { latitude: item.position.latitude, longitude: item.position.longitude }
+        lat = aligned.latitude
+        lng = aligned.longitude
       }
-      items.push(new DataClusterItem(position, item))
-      // 同位置多点只留第一个：点击命中时坐标反查得到的就是它
-      const posKey: string = MapEngine.coordKey(position.latitude, position.longitude)
-      if (!nextItemData.has(posKey)) {
-        nextItemData.set(posKey, item)
+      const color: string = markerIconColor(item)
+      const glyph: IconGlyph = markerIconGlyph(item)
+      const key: string = markerStyleKey(color, glyph)
+      let bucket: Array<mapCommon.MassPointItem> | undefined = buckets.get(key)
+      if (bucket === undefined) {
+        bucket = []
+        buckets.set(key, bucket)
+        styleColor.set(key, color)
+        styleGlyph.set(key, glyph)
       }
-    }
-    const tBuild: number = Date.now()
-    if (isStale()) {
-      return false
+      const mpi: mapCommon.MassPointItem = { itemId: item.id, position: { latitude: lat, longitude: lng } }
+      bucket.push(mpi)
+      nextData.set(item.id, item)
+      total += 1
     }
     if (alignFailed > 0) {
       loge('syncMarkers: ' + alignFailed + ' points skipped, 坐标无法对齐到底图')
     }
+    const tBuild: number = Date.now()
 
-    if (items.length > 0) {
-      try {
-        const tOverlayStart: number = Date.now()
-        const overlay: map.ClusterOverlay = await ctrl.addClusterOverlay({
-          clusterItems: items,
-          distance: CLUSTER_DISTANCE_VP,
-          getCustomIcon: (clusterItems: Array<mapCommon.ClusterItem>): Promise<image.PixelMap> => {
-            return this.clusterIconFor(clusterItems)
+    // 点击回查表先于图层更新发布：旧层存活期间点击仍能命中（同 id 数据不变）
+    this.massItemData = nextData
+    const runSeq: number = ++this.clusterSyncSeq
+
+    // 绘制次序（底→顶）：灰 < 蓝钉 < 蓝相机 < 橙 < 红。新建的图层落在已有图层之上，
+    // 所以出现「新样式排名低于已有最高排名」时整体撤掉重建，保证重点执法点不被灰点盖住。
+    const orderedKeys: Array<string> = []
+    for (let i = 0; i < ORDERED_STYLE_KEYS.length; i++) {
+      orderedKeys.push(ORDERED_STYLE_KEYS[i])
+    }
+    buckets.forEach((_v: Array<mapCommon.MassPointItem>, key: string) => {
+      if (orderedKeys.indexOf(key) < 0) {
+        orderedKeys.push(key)
+      }
+    })
+    let maxExistingRank: number = -1
+    let minCreateRank: number = orderedKeys.length
+    for (let r = 0; r < orderedKeys.length; r++) {
+      const k: string = orderedKeys[r]
+      const has: boolean = (buckets.get(k)?.length ?? 0) > 0
+      if (this.massOverlays.has(k)) {
+        maxExistingRank = r
+      } else if (has && r < minCreateRank) {
+        minCreateRank = r
+      }
+    }
+    if (minCreateRank < maxExistingRank) {
+      this.removeAllMassOverlays()
+    }
+
+    try {
+      for (let r = 0; r < orderedKeys.length; r++) {
+        const key: string = orderedKeys[r]
+        const items: Array<mapCommon.MassPointItem> | undefined = buckets.get(key)
+        const existing: map.MassPointOverlay | undefined = this.massOverlays.get(key)
+        if (items === undefined || items.length === 0) {
+          if (existing !== undefined) {
+            this.removeMassOverlayQuietly(existing)
+            this.massOverlays.delete(key)
           }
+          continue
+        }
+        if (existing !== undefined) {
+          existing.setItems(items)
+          continue
+        }
+        const color: string | undefined = styleColor.get(key)
+        const glyph: IconGlyph | undefined = styleGlyph.get(key)
+        if (color === undefined || glyph === undefined) {
+          continue
+        }
+        const icon: image.PixelMap | undefined = this.getMarkerIcon(color, glyph)
+        if (icon === undefined) {
+          logw('mass overlay skipped: icon build failed for ' + key)
+          continue
+        }
+        const overlay: map.MassPointOverlay = await ctrl.addMassPointOverlay({
+          id: 'jx-mass-' + this.uid + '-' + (++this.massOverlaySeq),
+          items: items,
+          icon: icon,
+          anchorU: 0.5,
+          anchorV: 0.5
         })
-        logi('[perf] addClusterOverlay await=' + (Date.now() - tOverlayStart) + 'ms items=' + items.length)
         if (runSeq !== this.clusterSyncSeq || isStale()) {
-          // 等待期间已有更新的请求或控制器接管，本次结果作废
-          overlay.remove().catch((err: BusinessError) => {
-            logw('stale cluster overlay remove failed: ' + sv(err.code))
-          })
+          this.removeMassOverlayQuietly(overlay)
           return false
         }
-        this.clusterOverlay = overlay
-        this.clusterItemCount = items.length
-        this.clusterItemData = nextItemData
-        this.bindClusterEvents(overlay)
-        // 新层已就位，这时才撤旧层（同一个对象就不重复删）
-        if (prevOverlay !== null && prevOverlay !== overlay) {
-          prevOverlay.remove().catch((err: BusinessError) => {
-            logw('prev cluster overlay remove failed: ' + sv(err.code))
-          })
-        }
-      } catch (err) {
-        const e = err as BusinessError
-        loge('addClusterOverlay failed: ' + sv(e.code) + ' ' + sv(e.message))
-        // 旧层还在图上，把加载范围还原回去，否则 cameraIdle 会因为范围为空而
-        // 永远早退——地图从此不再刷新点位（原实现的空白地图死锁就来自这里）
-        this.loadedBounds = prevLoaded
-        return false
+        this.massOverlays.set(key, overlay)
       }
-    } else {
-      // 视口内没有数据点也是一次有效加载：旧层要撤掉，范围由调用方回填
-      this.clusterItemCount = 0
-      if (prevOverlay !== null) {
-        prevOverlay.remove().catch((err: BusinessError) => {
-          logw('empty cluster overlay remove failed: ' + sv(err.code))
-        })
-      }
-      this.clusterOverlay = null
-      this.clusterItemData.clear()
+    } catch (err) {
+      const e = err as BusinessError
+      loge('mass point overlay sync failed: ' + sv(e.code) + ' ' + sv(e.message))
+      return false
     }
-    logi('syncMarkers done: want=' + result.markers.length + ' clustered=' + this.clusterItemCount)
-    logi('[perf] syncMarkers: rectify=' + (tRectify - t0) + 'ms buildItems=' + (tBuild - tRectify)
-      + 'ms total=' + (Date.now() - t0) + 'ms')
-
+    this.clusterItemCount = total
+    logi('[perf] syncMarkers(mass): build=' + (tBuild - t0) + 'ms total=' + (Date.now() - t0)
+      + 'ms points=' + total + ' layers=' + this.massOverlays.size)
     return !isStale()
+  }
+
+  private removeMassOverlayQuietly(overlay: map.MassPointOverlay): void {
+    try {
+      overlay.remove()
+    } catch (err) {
+      logw('mass overlay remove failed: ' + sv(err))
+    }
+  }
+
+  private removeAllMassOverlays(): void {
+    this.massOverlays.forEach((overlay: map.MassPointOverlay) => {
+      this.removeMassOverlayQuietly(overlay)
+    })
+    this.massOverlays.clear()
   }
 
   // ==============================
@@ -2807,172 +2704,6 @@ export class MapEngine {
     this.dotIconCache.clear()
   }
 
-  // ==============================
-  // 聚合图层交互
-  // ==============================
-
-  /**
-   * 把点击回调里回传的 ClusterItem 还原成点位数据。
-   *
-   * 【为什么不能只靠 instanceof】聚合图层在独立 mapservice 进程里，回传的
-   * ClusterItem 是重新构造的普通对象，`DataClusterItem` 的子类身份和 `data` 字段
-   * 都已经丢了——只写 `instanceof` 判定的话，点击回调什么都不做，表现就是
-   * "点位能看见但点不开"。所以同进程时走 instanceof（快），否则按坐标回查。
-   */
-  private resolveClusterItem(item: mapCommon.ClusterItem): MapMarkerData | null {
-    if (item instanceof DataClusterItem) {
-      return item.data
-    }
-    const p: mapCommon.LatLng = item.position
-    if (p === undefined || p === null) {
-      return null
-    }
-    const hit: MapMarkerData | undefined =
-      this.clusterItemData.get(MapEngine.coordKey(p.latitude, p.longitude))
-    return hit !== undefined ? hit : null
-  }
-
-  /**
-   * 绑定聚合图层事件：
-   *   - click（单个点位的点击）：回调 onMarkerClick 打开信息卡，与普通标记一致；
-   *   - clusterClick（重叠点位提示的点击）：边界可分则缩放展开，
-   *     完全重叠（缩放拆不开）则打开首个点位的信息卡。
-   */
-  private bindClusterEvents(overlay: map.ClusterOverlay): void {
-    overlay.on('click', (items: Array<mapCommon.ClusterItem>) => {
-      if (items.length !== 1) {
-        return
-      }
-      const data: MapMarkerData | null = this.resolveClusterItem(items[0])
-      if (data !== null) {
-        this.onMarkerClick(data)
-      } else {
-        logw('cluster click: item not resolvable, pos=' + sv(items[0].position))
-      }
-    })
-    overlay.on('clusterClick', (items: Array<mapCommon.ClusterItem>) => {
-      this.zoomToClusterItems(items)
-    })
-  }
-
-  /**
-   * 展开重叠点位：计算外接矩形并移动相机。
-   * 全部点位近完全重叠（外接矩形退化、缩放拆不开）时，
-   * 直接打开首个点位的信息卡，不做无效缩放。
-   */
-  private zoomToClusterItems(items: Array<mapCommon.ClusterItem>): void {
-    if (items.length === 0) {
-      return
-    }
-    let minLat: number = 90
-    let maxLat: number = -90
-    let minLng: number = 180
-    let maxLng: number = -180
-    for (let i = 0; i < items.length; i++) {
-      const p: mapCommon.LatLng = items[i].position
-      if (p.latitude < minLat) {
-        minLat = p.latitude
-      }
-      if (p.latitude > maxLat) {
-        maxLat = p.latitude
-      }
-      if (p.longitude < minLng) {
-        minLng = p.longitude
-      }
-      if (p.longitude > maxLng) {
-        maxLng = p.longitude
-      }
-    }
-    if (maxLat === minLat && maxLng === minLng) {
-      // 全部点位坐标相同：缩放永远拆不开，打开首个点位的信息卡
-      const first: MapMarkerData | null = this.resolveClusterItem(items[0])
-      if (first !== null) {
-        this.onMarkerClick(first)
-      }
-      return
-    }
-    const ctrl = this.ctrl
-    if (ctrl === undefined) {
-      return
-    }
-    try {
-      const bounds: mapCommon.LatLngBounds = {
-        northeast: { latitude: maxLat, longitude: maxLng },
-        southwest: { latitude: minLat, longitude: minLng }
-      }
-      ctrl.animateCamera(map.newLatLngBounds(bounds, CLUSTER_BOUNDS_PADDING_VP), 300)
-    } catch (err) {
-      logw('zoomToClusterItems failed: ' + sv(err))
-    }
-  }
-
-  /**
-   * 聚合图层的 getCustomIcon 回调（拆分显示策略）：
-   *   - 单个点位（绝大多数）：与普通标记同款的分类色圆点（复用 getMarkerIcon 缓存）；
-   *   - 多个近完全重叠的点位：不画数量气泡（小尺寸下数字不可读，实测效果差），
-   *     用"后圆中性灰 + 前圆首点分类色"的双层圆点提示重叠。
-   * 图标构建失败时 reject，由 SDK 回退默认样式，不让单个图标失败拖垮整层。
-   */
-  private clusterIconFor(clusterItems: Array<mapCommon.ClusterItem>): Promise<image.PixelMap> {
-    this.clusterIconCallCount += 1
-    if (this.clusterIconCallFirstTs === 0) {
-      this.clusterIconCallFirstTs = Date.now()
-    } else if (this.clusterIconCallCount % 1000 === 0) {
-      logi('[perf] clusterIconFor calls=' + this.clusterIconCallCount
-        + ' elapsed=' + (Date.now() - this.clusterIconCallFirstTs) + 'ms')
-    }
-    if (clusterItems.length === 1) {
-      const only: mapCommon.ClusterItem = clusterItems[0]
-      if (only instanceof DataClusterItem) {
-        const icon: image.PixelMap | undefined =
-          this.getMarkerIcon(markerIconColor(only.data), markerIconGlyph(only.data))
-        if (icon !== undefined) {
-          return Promise.resolve(icon)
-        }
-      }
-    }
-    let frontColor: string = CANVAS_ACCENT_LIGHT
-    const first: mapCommon.ClusterItem = clusterItems[0]
-    if (first instanceof DataClusterItem) {
-      frontColor = markerIconColor(first.data)
-    }
-    const stack: image.PixelMap | undefined = this.getStackIcon(frontColor)
-    if (stack !== undefined) {
-      return Promise.resolve(stack)
-    }
-    return Promise.reject(new Error('cluster icon build failed'))
-  }
-
-  /**
-   * 生成（并缓存）"双层圆点"重叠提示图标：
-   * 前圆用首个点位的分类色，后圆用中性蓝灰；缓存挂在 dotIconCache（随 releaseDotIcons 释放）。
-   */
-  private getStackIcon(frontColor: string): image.PixelMap | undefined {
-    const cacheKey: string = 'stack#' + frontColor
-    const cached: image.PixelMap | undefined = this.dotIconCache.get(cacheKey)
-    if (cached !== undefined) {
-      return cached
-    }
-    try {
-      const density: number = this.displayDensity > 0 ? this.displayDensity : DEFAULT_DENSITY
-      const sizePx: number = Math.min(MAX_ICON_PX, Math.max(MIN_ICON_PX, Math.round(MARKER_DOT_SIZE * density)))
-      const buf: ArrayBuffer =
-        buildStackIconPixels(sizePx, parseHexColor(STACK_BACK_COLOR), parseHexColor(frontColor))
-      // srcPixelFormat 必须显式声明 RGBA_8888（SDK 默认 BGRA_8888 会红蓝互换，见 getMarkerIcon 注释）
-      const pm: image.PixelMap = image.createPixelMapFromPixelsSync(buf, {
-        size: { width: sizePx, height: sizePx },
-        srcPixelFormat: image.PixelMapFormat.RGBA_8888,
-        pixelFormat: image.PixelMapFormat.RGBA_8888,
-        alphaType: image.AlphaType.PREMUL,
-        editable: false
-      })
-      this.dotIconCache.set(cacheKey, pm)
-      return pm
-    } catch (err) {
-      logw('create stack icon failed: ' + sv(err))
-      return undefined
-    }
-  }
 
   // ==============================
   // 标记刷新与清除
