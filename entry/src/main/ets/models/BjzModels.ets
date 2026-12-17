@@ -140,6 +140,11 @@ export function isActivePermit(record: BjzPermitRecord): boolean {
   return matchesStatus(record, '生效中')
 }
 
+/** 审核通过但尚未到生效日（官方文案「审核通过(待生效)」） */
+export function isPendingEffectPermit(record: BjzPermitRecord): boolean {
+  return matchesStatus(record, '待生效') || record.status.trim().indexOf('待生效') >= 0
+}
+
 /** 状态里是否已失效/过期 */
 export function isExpiredPermit(record: BjzPermitRecord): boolean {
   return matchesStatus(record, '已失效') || matchesStatus(record, '已过期') || matchesStatus(record, '过期')

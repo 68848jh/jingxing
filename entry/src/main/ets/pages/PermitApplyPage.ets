@@ -14,6 +14,7 @@ import {
   isActivePermit,
   isExpiredPermit,
   isRejectedPermit,
+  isPendingEffectPermit,
   parseBjzTime, todayStart, formatBjzDate
 } from '../models/BjzModels'
 import {
@@ -25,6 +26,7 @@ import {
   COLOR_PAGE_BACKGROUND,
   COLOR_STATUS_SUCCESS,
   COLOR_STATUS_WARNING,
+  COLOR_TEXT_ON_COLOR,
   COLOR_TEXT_MUTED,
   COLOR_TEXT_PRIMARY,
   COLOR_TEXT_SECONDARY,
@@ -139,6 +141,8 @@ struct PermitApplyPage {
   @StorageProp('bjzInitFailed') initFailed: boolean = false
   @StorageProp('bjzCheckTime') @Watch('refreshAfterCheck') checkTime: number = 0
   @State private consent: boolean = false
+  /** 本次登录前，由用户主动确认授权说明与免责声明。 */
+  @State private authorizationAccepted: boolean = false
   @State private editing: boolean = false
   @State private first: boolean = false
   @State private draft: string[] = []
@@ -251,6 +255,10 @@ struct PermitApplyPage {
     if (this.smsSending || this.smsCountdown > 0 || this.renewing) {
       return
     }
+    if (!this.authorizationAccepted) {
+      this.loginError = '请先阅读并同意授权说明与免责声明'
+      return
+    }
     const mobile: string = this.loginMobile.trim()
     if (!/^1\d{10}$/.test(mobile)) {
       this.loginError = '请输入 11 位手机号'
@@ -314,6 +322,10 @@ struct PermitApplyPage {
   /** 提交登录：校验格式 → 官方加密登录 → 拿到 SSO token 后走既有授权流程 */
   private async doLogin(): Promise<void> {
     if (this.renewing || this.captchaLoading) {
+      return
+    }
+    if (!this.authorizationAccepted) {
+      this.loginError = '请先阅读并同意授权说明与免责声明'
       return
     }
     const mobile: string = this.loginMobile.trim()
@@ -383,18 +395,6 @@ struct PermitApplyPage {
     } finally {
       this.renewing = false
     }
-  }
-
-  private async logout(): Promise<void> {
-    this.consent = false
-    this.autoRenew = false
-    this.renewing = true
-    this.vehicles = []
-    this.permits = []
-    this.cancelEditing()
-    const cleared = await Promise.all([bjzSessionService.clear(), bjzRenewService.resetAuthorization(false)])
-    this.tip = cleared[0] && cleared[1] ? '' : '清除本机设置失败，请重试'
-    this.renewing = false
   }
 
   private async toggleRenew(enabled: boolean): Promise<void> {
@@ -683,7 +683,6 @@ struct PermitApplyPage {
     })
   }
 
-  /** 某辆车的六环外证（优先取生效中/最近一张） */
   /** 六环外摘要展示用：本车最新六环外记录（含已驳回，展示审核状态如「失败(审核不通过)」） */
   private outerLatestOf(vId: string): BjzPermitRecord | undefined {
     let latest: BjzPermitRecord | undefined = undefined
@@ -725,10 +724,9 @@ struct PermitApplyPage {
 
   /** 证件状态一句话 */
   private permitSummary(record: BjzPermitRecord): string {
-    // 驳回时把官方审核不通过原因一并展示（shsbyyms 文案优先）
+    // 状态行保持简短，官方审核原因由 PermitStatus 单独展示
     if (isRejectedPermit(record)) {
-      const reason: string = record.rejectReason ?? ''
-      return record.status + (reason !== '' ? '：' + reason : '')
+      return record.status || '审核未通过'
     }
     const days: number = daysUntilExpire(record)
     if (Number.isNaN(days)) {
@@ -755,6 +753,10 @@ struct PermitApplyPage {
     if (isActivePermit(record)) {
       return COLOR_STATUS_SUCCESS
     }
+    if (isPendingEffectPermit(record)) {
+      // 待生效：审核通过、尚未到生效日——用主题蓝区分生效中（绿）与驳回（橙）
+      return COLOR_ACCENT
+    }
     if (isRejectedPermit(record)) {
       return COLOR_STATUS_WARNING
     }
@@ -763,6 +765,11 @@ struct PermitApplyPage {
       return COLOR_STATUS_WARNING
     }
     return COLOR_TEXT_SECONDARY
+  }
+
+  private innerLatestOf(vId: string): BjzPermitRecord | undefined {
+    return this.permits.find((permit: BjzPermitRecord): boolean =>
+      permit.vId === vId && permit.permitType === BjzPermitType.INNER)
   }
 
   private pageScroller: Scroller = new Scroller()
@@ -814,12 +821,12 @@ struct PermitApplyPage {
       Row() {
         Text('账号密码登录')
           .fontSize(TEXT_CAPTION)
-          .fontColor(this.loginMode === 'password' ? COLOR_TEXT_PRIMARY : COLOR_TEXT_SECONDARY)
+          .fontColor(this.loginMode === 'password' ? COLOR_ACCENT : COLOR_TEXT_SECONDARY)
           .fontWeight(this.loginMode === 'password' ? FontWeight.Medium : FontWeight.Normal)
           .textAlign(TextAlign.Center)
           .layoutWeight(1)
-          .height(34)
-          .borderRadius(15)
+          .height(40)
+          .borderRadius(SIZE_BUTTON_RADIUS)
           .backgroundColor(this.loginMode === 'password' ? COLOR_CARD_BACKGROUND : Color.Transparent)
           .onClick((): void => {
             if (this.loginMode !== 'password') {
@@ -832,12 +839,12 @@ struct PermitApplyPage {
           })
         Text('验证码登录')
           .fontSize(TEXT_CAPTION)
-          .fontColor(this.loginMode === 'sms' ? COLOR_TEXT_PRIMARY : COLOR_TEXT_SECONDARY)
+          .fontColor(this.loginMode === 'sms' ? COLOR_ACCENT : COLOR_TEXT_SECONDARY)
           .fontWeight(this.loginMode === 'sms' ? FontWeight.Medium : FontWeight.Normal)
           .textAlign(TextAlign.Center)
           .layoutWeight(1)
-          .height(34)
-          .borderRadius(15)
+          .height(40)
+          .borderRadius(SIZE_BUTTON_RADIUS)
           .backgroundColor(this.loginMode === 'sms' ? COLOR_CARD_BACKGROUND : Color.Transparent)
           .onClick((): void => {
             if (this.loginMode !== 'sms') {
@@ -850,24 +857,32 @@ struct PermitApplyPage {
       }
       .width('100%')
       .padding(3)
-      .borderRadius(18)
+      .borderRadius(SIZE_CARD_RADIUS)
       .backgroundColor(COLOR_BUTTON_BACKGROUND)
 
-        TextInput({ text: this.loginMobile, placeholder: '手机号' })
+        TextInput({ text: this.loginMobile, placeholder: '北京通账号手机号' })
           .type(InputType.PhoneNumber)
           .maxLength(11)
-          .height(46)
+          .height(48)
           .fontSize(TEXT_BODY)
+          .fontColor(COLOR_TEXT_PRIMARY)
+          .placeholderColor(COLOR_TEXT_MUTED)
+          .backgroundColor(COLOR_BUTTON_BACKGROUND)
+          .borderRadius(SIZE_BUTTON_RADIUS)
           .onChange((value: string): void => {
             this.loginMobile = value
           })
 
         if (this.loginMode === 'password') {
-          TextInput({ text: this.loginPassword, placeholder: '密码' })
+          TextInput({ text: this.loginPassword, placeholder: '北京通账号密码' })
             .type(InputType.Password)
             .maxLength(20)
-            .height(46)
+            .height(48)
             .fontSize(TEXT_BODY)
+            .fontColor(COLOR_TEXT_PRIMARY)
+            .placeholderColor(COLOR_TEXT_MUTED)
+            .backgroundColor(COLOR_BUTTON_BACKGROUND)
+            .borderRadius(SIZE_BUTTON_RADIUS)
             .onChange((value: string): void => {
               this.loginPassword = value
             })
@@ -876,8 +891,12 @@ struct PermitApplyPage {
         Row({ space: 10 }) {
           TextInput({ text: this.loginCaptcha, placeholder: '图形验证码' })
             .maxLength(4)
-            .height(46)
+            .height(48)
             .fontSize(TEXT_BODY)
+            .fontColor(COLOR_TEXT_PRIMARY)
+            .placeholderColor(COLOR_TEXT_MUTED)
+            .backgroundColor(COLOR_BUTTON_BACKGROUND)
+            .borderRadius(SIZE_BUTTON_RADIUS)
             .layoutWeight(1)
             .onChange((value: string): void => {
               this.loginCaptcha = value
@@ -885,20 +904,20 @@ struct PermitApplyPage {
           if (this.captchaUri !== '') {
             Image(this.captchaUri)
               .width(108)
-              .height(46)
+              .height(48)
               .objectFit(ImageFit.Fill)
-              .borderRadius(6)
+              .borderRadius(SIZE_BUTTON_RADIUS)
               .onClick((): void => {
                 this.refreshCaptcha()
               })
           } else {
             Text(this.captchaLoading ? '加载中…' : '点击获取')
               .width(108)
-              .height(46)
+              .height(48)
               .fontSize(TEXT_CAPTION)
               .fontColor(COLOR_TEXT_SECONDARY)
               .textAlign(TextAlign.Center)
-              .borderRadius(6)
+              .borderRadius(SIZE_BUTTON_RADIUS)
               .backgroundColor(COLOR_BUTTON_BACKGROUND)
               .onClick((): void => {
                 this.refreshCaptcha()
@@ -912,8 +931,12 @@ struct PermitApplyPage {
             TextInput({ text: this.smsCode, placeholder: '短信验证码' })
               .type(InputType.Number)
               .maxLength(6)
-              .height(46)
+              .height(48)
               .fontSize(TEXT_BODY)
+              .fontColor(COLOR_TEXT_PRIMARY)
+              .placeholderColor(COLOR_TEXT_MUTED)
+              .backgroundColor(COLOR_BUTTON_BACKGROUND)
+              .borderRadius(SIZE_BUTTON_RADIUS)
               .layoutWeight(1)
               .onChange((value: string): void => {
                 this.smsCode = value
@@ -922,10 +945,10 @@ struct PermitApplyPage {
               .fontSize(TEXT_CAPTION_SMALL)
               .fontColor(this.smsCountdown > 0 ? COLOR_TEXT_MUTED : COLOR_ACCENT)
               .backgroundColor(COLOR_BUTTON_BACKGROUND)
-              .height(46)
+              .height(48)
               .width(108)
-              .borderRadius(6)
-              .enabled(this.smsCountdown === 0 && !this.smsSending && !this.renewing)
+              .borderRadius(SIZE_BUTTON_RADIUS)
+              .enabled(this.authorizationAccepted && this.smsCountdown === 0 && !this.smsSending && !this.renewing)
               .onClick((): void => {
                 this.doSendSms()
               })
@@ -940,28 +963,67 @@ struct PermitApplyPage {
             .width('100%')
         }
 
-        Button(this.renewing ? '正在登录…' : '登录')
-          .enabled(!this.renewing)
+        this.AuthorizationNotice()
+
+        Row({ space: 8 }) {
+          Checkbox({ name: 'permitAuthorization' })
+            .select(this.authorizationAccepted)
+            .selectedColor(COLOR_ACCENT)
+            .width(20).height(20).margin(0)
+            .enabled(!this.renewing)
+            .accessibilityText('同意授权说明与免责声明')
+            .onChange((accepted: boolean): void => {
+              this.authorizationAccepted = accepted
+              this.loginError = ''
+            })
+          Text('我已阅读并同意以上授权说明与免责声明')
+            .fontSize(TEXT_CAPTION_SMALL).fontColor(COLOR_TEXT_SECONDARY).lineHeight(18)
+            .layoutWeight(1)
+            .onClick((): void => {
+              if (!this.renewing) {
+                this.authorizationAccepted = !this.authorizationAccepted
+                this.loginError = ''
+              }
+            })
+        }.width('100%').constraintSize({ minHeight: 44 })
+
+        Button(this.renewing ? '正在登录…' : '登录并查看进京证')
+          .enabled(this.authorizationAccepted && !this.renewing && !this.captchaLoading)
           .fontSize(TEXT_BODY)
-          .fontColor(Color.White)
+          .fontColor(COLOR_TEXT_ON_COLOR)
           .backgroundColor(COLOR_ACCENT)
-          .height(46)
+          .height(48)
           .width('100%')
           .borderRadius(SIZE_BUTTON_RADIUS)
           .onClick((): void => {
             this.doLogin()
           })
 
-        Text(this.loginMode === 'password'
-          ? '账号密码只用于本次登录，应用不保存；登录后仅保留凭证，用于查询车辆证件和自动续办。'
-          : '短信验证码由北京通发送，应用只提交验证码换取登录凭证，不保存密码。')
-          .fontSize(TEXT_CAPTION_SMALL)
-          .fontColor(COLOR_TEXT_MUTED)
-          .lineHeight(17)
-          .width('100%')
     }
     .width('100%')
     .alignItems(HorizontalAlign.Start)
+  }
+
+
+  @Builder
+  AuthorizationNotice() {
+    Column({ space: 8 }) {
+      Text('授权说明').fontSize(TEXT_CAPTION).fontWeight(FontWeight.Medium).fontColor(COLOR_TEXT_PRIMARY)
+      Text('你授权京行使用北京通登录凭证查询车辆与证件，并在你确认后提交姓名、驾驶证号、档案编号和行程用于办理。密码和验证码不保存，登录凭证及确认的固定行程保存在本机。自动续办默认关闭，需另行开启；可在「我的 → 设置」中退出授权。')
+        .fontSize(TEXT_CAPTION_SMALL).fontColor(COLOR_TEXT_SECONDARY).lineHeight(18).width('100%')
+      Text('免责声明').fontSize(TEXT_CAPTION).fontWeight(FontWeight.Medium).fontColor(COLOR_TEXT_PRIMARY)
+      Text('京行为第三方辅助工具，非官方办理平台。申请资格、审核结果及证件有效期以官方记录为准，不保证办理成功。请核实本人资料与真实行程，按官方限行要求出行；遇到异常请通过官方渠道核实。')
+        .fontSize(TEXT_CAPTION_SMALL).fontColor(COLOR_TEXT_SECONDARY).lineHeight(18).width('100%')
+    }.width('100%').alignItems(HorizontalAlign.Start).padding(12)
+    .backgroundColor(COLOR_BUTTON_BACKGROUND).borderRadius(SIZE_BUTTON_RADIUS)
+  }
+
+  @Builder
+  VehicleBadge(size: number, glyphSize: number) {
+    Row() {
+      SymbolGlyph($r('sys.symbol.car')).fontSize(glyphSize).fontColor([COLOR_ACCENT])
+    }.width(size).height(size).justifyContent(FlexAlign.Center).alignItems(VerticalAlign.Center)
+    .backgroundColor(COLOR_ACCENT_FILL).borderRadius(SIZE_BUTTON_RADIUS)
   }
 
   @Builder
@@ -995,6 +1057,7 @@ struct PermitApplyPage {
     }
     .width('100%')
     .layoutWeight(1)
+    .align(Alignment.Top)
     .scrollBar(BarState.Off)
     .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true })
     .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.BOTTOM])
@@ -1003,128 +1066,99 @@ struct PermitApplyPage {
   /** 未授权态 */
   @Builder
   AuthCard() {
-    Column() {
-      // 头部：纯文字居中（分层图标资源在部分渠道不渲染，不再依赖它做锚点）
-      Column() {
-        Text('京行 · 六环外进京证')
-          .fontSize(TEXT_CARD_TITLE)
-          .fontWeight(FontWeight.Bold)
-          .fontColor(COLOR_TEXT_PRIMARY)
-        Text(this.sessionState === BjzSessionState.EXPIRED
-          ? '授权已过期，请重新验证身份'
-          : '连接北京通，查看车辆与证件')
-          .fontSize(TEXT_CAPTION_SMALL)
-          .fontColor(COLOR_TEXT_SECONDARY)
-          .margin({ top: 4 })
-      }
-      .width('100%')
-      .alignItems(HorizontalAlign.Center)
-      .margin({ top: 6 })
+    Column({ space: 20 }) {
+      Row({ space: 12 }) {
+        this.VehicleBadge(48, TEXT_CARD_TITLE + 7)
+        Column({ space: 4 }) {
+          Text('连接北京通')
+            .fontSize(TEXT_CARD_TITLE).fontWeight(FontWeight.Bold).fontColor(COLOR_TEXT_PRIMARY)
+          Text(this.sessionState === BjzSessionState.EXPIRED
+            ? '授权已过期，请重新登录' : '登录后查看车辆、申请与管理进京证')
+            .fontSize(TEXT_CAPTION_SMALL).fontColor(COLOR_TEXT_SECONDARY)
+        }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+      }.width('100%')
 
-      Divider().color(COLOR_DIVIDER).margin({ top: 16 })
+      this.LoginForm()
 
-      // 登录是这一页唯一的动作，紧跟头部，不再排在说明之后
-      Column() {
-        this.LoginForm()
-      }
-      .width('100%')
-      .margin({ top: 16 })
-
-      Text('首次申请需逐车确认真实行程')
-        .fontSize(TEXT_CAPTION_SMALL)
-        .fontColor(COLOR_TEXT_MUTED)
-        .width('100%')
-        .textAlign(TextAlign.Center)
-        .margin({ top: 4 })
+      Text('首次申请需逐车确认真实行程；六环外支持自动续办。')
+        .fontSize(TEXT_CAPTION_SMALL).fontColor(COLOR_TEXT_SECONDARY)
+        .lineHeight(18).width('100%')
+        .padding(12).backgroundColor(COLOR_BUTTON_BACKGROUND).borderRadius(SIZE_BUTTON_RADIUS)
     }
     .width(CARD_WIDTH)
     .padding(SPACE_CARD_PADDING)
     .backgroundColor(COLOR_CARD_BACKGROUND)
     .borderRadius(SIZE_CARD_RADIUS)
-    .margin({ top: 10 })
+    .margin({ top: 12 })
   }
 
-  /** 已授权态：车辆 + 证件 + 操作 */
   @Builder
   PermitCards() {
     Column() {
-      if (this.loading) {
-        Text('正在读取证件…')
-          .fontSize(TEXT_CAPTION)
-          .fontColor(COLOR_TEXT_SECONDARY)
-          .width('100%')
-          .textAlign(TextAlign.Start)
-          .padding(SPACE_CARD_PADDING)
+      Row() {
+        Text('我的车辆').fontSize(TEXT_CARD_TITLE).fontWeight(FontWeight.Bold).fontColor(COLOR_TEXT_PRIMARY)
+        Text(String(this.vehicles.length) + ' 辆')
+          .fontSize(TEXT_CAPTION_SMALL).fontColor(COLOR_TEXT_SECONDARY).margin({ left: 8 })
+        Blank()
+        Button(this.loading ? '刷新中…' : '刷新')
+          .fontSize(TEXT_CAPTION).fontColor(COLOR_ACCENT).backgroundColor(Color.Transparent)
+          .height(40).padding({ left: 12, right: 0 })
+          .enabled(!this.loading && !this.renewing)
+          .onClick((): void => { this.loadData() })
+      }.width(CARD_WIDTH).margin({ top: 4 })
+
+      if (this.loading && this.vehicles.length === 0) {
+        this.VehicleEmptyState('正在读取车辆与证件', '请稍候，正在同步证件状态', true)
       } else if (this.vehicles.length === 0) {
-        Text('暂无车辆信息，请刷新或在官方渠道绑定车辆')
-          .fontSize(TEXT_CAPTION)
-          .fontColor(COLOR_TEXT_SECONDARY)
-          .width('100%')
-          .textAlign(TextAlign.Start)
-          .padding(SPACE_CARD_PADDING)
+        this.VehicleEmptyState('暂无车辆', '请先在官方渠道绑定车辆，再点击上方刷新', false)
       } else {
         ForEach(this.vehicles, (vehicle: BjzVehicle) => {
           this.VehicleCard(vehicle)
         }, (vehicle: BjzVehicle): string => 'v-' + vehicle.vId)
       }
 
-      // 自动续办开关
-      Row() {
-        Column() {
-          Text('自动续办六环外')
-            .fontSize(TEXT_BODY)
-            .fontColor(COLOR_TEXT_PRIMARY)
-            .width('100%')
-          Text('开启后立即检查。启动或回前台时，按已确认的固定行程和官方可选的最早衔接日期续办。应用关闭期间不会定时办理。')
-            .fontSize(TEXT_CAPTION_SMALL)
-            .fontColor(COLOR_TEXT_SECONDARY)
-            .width('100%')
-            .margin({ top: 2 })
-        }
-        .layoutWeight(1)
-        .alignItems(HorizontalAlign.Start)
-
-        Toggle({ type: ToggleType.Switch, isOn: this.autoRenew })
+      Column({ space: 12 }) {
+        Row({ space: 12 }) {
+          Column({ space: 4 }) {
+            Text('六环外自动续办')
+              .fontSize(TEXT_BODY).fontWeight(FontWeight.Medium).fontColor(COLOR_TEXT_PRIMARY)
+            Text(this.autoRenew ? '已开启 · 使用已确认的固定行程' : '未开启 · 按需手动申请')
+              .fontSize(TEXT_CAPTION_SMALL).fontColor(this.autoRenew ? COLOR_ACCENT : COLOR_TEXT_SECONDARY)
+          }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+          Toggle({ type: ToggleType.Switch, isOn: this.autoRenew })
+            .enabled(!this.renewing && !this.loading)
+            .selectedColor(COLOR_ACCENT)
+            .accessibilityText('六环外自动续办')
+            .onChange((isOn: boolean): void => { this.toggleRenew(isOn) })
+        }.width('100%')
+        Divider().color(COLOR_DIVIDER)
+        Text('开启后立即检查，并在启动或回到前台时，按固定行程与官方可选的最早衔接日期续办。应用关闭期间不会定时办理。')
+          .fontSize(TEXT_CAPTION_SMALL).fontColor(COLOR_TEXT_SECONDARY).lineHeight(18).width('100%')
+        Button(this.renewing ? '正在检查…' : (this.autoRenew ? '立即检查并续办' : '刷新并核实申请'))
+          .fontSize(TEXT_CAPTION).fontWeight(FontWeight.Medium).fontColor(COLOR_ACCENT)
+          .backgroundColor(COLOR_ACCENT_FILL).height(44).width('100%').borderRadius(SIZE_BUTTON_RADIUS)
           .enabled(!this.renewing && !this.loading)
-          .selectedColor(COLOR_ACCENT)
-          .onChange((isOn: boolean): void => {
-            this.toggleRenew(isOn)
-          })
+          .onClick((): void => { this.runRenew() })
       }
-      .width(CARD_WIDTH)
-      .padding(SPACE_CARD_PADDING)
-      .backgroundColor(COLOR_CARD_BACKGROUND)
-      .borderRadius(SIZE_CARD_RADIUS)
-      .margin({ top: 12 })
+      .width(CARD_WIDTH).padding(SPACE_CARD_PADDING)
+      .backgroundColor(COLOR_CARD_BACKGROUND).borderRadius(SIZE_CARD_RADIUS).margin({ top: SPACE_SECTION })
 
-      // 立即检查
-      Button(this.renewing ? '正在检查…' : (this.autoRenew ? '立即检查并续办' : '刷新并核实申请'))
-        .fontSize(TEXT_CAPTION)
-        .fontColor(COLOR_TEXT_PRIMARY)
-        .backgroundColor(COLOR_BUTTON_BACKGROUND)
-        .height(40)
-        .width(CARD_WIDTH)
-        .borderRadius(SIZE_BUTTON_RADIUS)
-        .enabled(!this.renewing && !this.loading)
-        .margin({ top: 12 })
-        .onClick((): void => {
-          this.runRenew()
-        })
-
-      // 退出授权
-      Text('退出授权并清除凭证和行程')
-        .enabled(!this.renewing)
-        .fontSize(TEXT_CAPTION_SMALL)
-        .fontColor(COLOR_TEXT_MUTED)
-        .width('100%')
-        .textAlign(TextAlign.Center)
-        .padding({ top: 14, bottom: 6 })
-        .onClick((): void => {
-          this.logout()
-        })
     }
-    .width('100%')
-    .alignItems(HorizontalAlign.Center)
+    .width('100%').alignItems(HorizontalAlign.Center)
+  }
+
+  @Builder
+  VehicleEmptyState(title: string, description: string, busy: boolean) {
+    Column({ space: 12 }) {
+      if (busy) {
+        LoadingProgress().width(32).height(32).color(COLOR_ACCENT)
+      } else {
+        SymbolGlyph($r('sys.symbol.car')).fontSize(TEXT_CARD_TITLE + 15).fontColor([COLOR_TEXT_MUTED])
+      }
+      Text(title).fontSize(TEXT_BODY).fontWeight(FontWeight.Medium).fontColor(COLOR_TEXT_PRIMARY)
+      Text(description).fontSize(TEXT_CAPTION_SMALL).fontColor(COLOR_TEXT_SECONDARY)
+        .textAlign(TextAlign.Center).lineHeight(18)
+    }.width(CARD_WIDTH).padding(24).backgroundColor(COLOR_CARD_BACKGROUND).borderRadius(SIZE_CARD_RADIUS)
   }
 
   @Builder
@@ -1139,31 +1173,21 @@ struct PermitApplyPage {
   /** 步骤条：1 选择证件 → 2 人员信息 → 3 进京信息 */
   @Builder
   StepIndicator() {
-    Row() {
+    Row({ space: 8 }) {
       ForEach(['选择证件', '人员信息', '进京信息'], (label: string, index: number) => {
-        Row() {
-          Text(String(index + 1))
-            .fontSize(TEXT_CAPTION_SMALL)
-            .fontColor(this.applyStep === index + 1 ? Color.White : COLOR_TEXT_MUTED)
-            .width(18)
-            .height(18)
-            .textAlign(TextAlign.Center)
-            .backgroundColor(this.applyStep === index + 1 ? COLOR_ACCENT : COLOR_BUTTON_BACKGROUND)
-            .borderRadius(9)
-          Text(label)
-            .fontSize(TEXT_CAPTION_SMALL)
-            .fontColor(this.applyStep === index + 1 ? COLOR_ACCENT : COLOR_TEXT_MUTED)
-            .margin({ left: 4 })
-          if (index < 2) {
-            Text('›')
-              .fontSize(TEXT_CAPTION)
-              .fontColor(COLOR_TEXT_MUTED)
-              .margin({ left: 6, right: 6 })
-          }
-        }
+        Column({ space: 8 }) {
+          Text(this.applyStep > index + 1 ? '✓' : String(index + 1))
+            .fontSize(TEXT_CAPTION).fontWeight(FontWeight.Medium)
+            .fontColor(this.applyStep >= index + 1 ? COLOR_TEXT_ON_COLOR : COLOR_TEXT_MUTED)
+            .width(28).height(28).textAlign(TextAlign.Center)
+            .backgroundColor(this.applyStep >= index + 1 ? COLOR_ACCENT : COLOR_BUTTON_BACKGROUND)
+            .borderRadius(14)
+          Text(label).fontSize(TEXT_CAPTION_SMALL)
+            .fontWeight(this.applyStep === index + 1 ? FontWeight.Medium : FontWeight.Normal)
+            .fontColor(this.applyStep === index + 1 ? COLOR_ACCENT : COLOR_TEXT_SECONDARY)
+        }.layoutWeight(1)
       }, (label: string) => label)
-    }
-    .width('100%')
+    }.width('100%').padding({ top: 8, bottom: 12 })
   }
 
   @Builder
@@ -1216,7 +1240,7 @@ struct PermitApplyPage {
   /** 首次申请三步向导：选择证件 → 人员信息 → 进京日期/目的/目的地/道路 */
   @Builder
   FirstApplyWizard() {
-    Column({ space: 10 }) {
+    Column({ space: 16 }) {
       Text((this.selected?.hphm ?? '') + ' · 首次申请')
         .fontSize(TEXT_BODY).fontWeight(FontWeight.Medium).fontColor(COLOR_TEXT_PRIMARY)
       this.StepIndicator()
@@ -1224,7 +1248,8 @@ struct PermitApplyPage {
       if (this.applyStep === 1) {
         this.PermitTypeOption(BjzPermitType.OUTER, '进京证（六环外）', '不限办理次数，每次限通行 7 天')
         this.PermitTypeOption(BjzPermitType.INNER, '进京证（六环内）', '每年每车最多 12 次，每次限通行 7 天')
-        Button('下一步').width('100%').backgroundColor(COLOR_ACCENT)
+        Button('下一步').width('100%').height(48).borderRadius(SIZE_BUTTON_RADIUS)
+          .fontColor(COLOR_TEXT_ON_COLOR).backgroundColor(COLOR_ACCENT)
           .enabled(this.typeBlockReason(this.applyType) === '')
           .onClick((): void => {
             this.applyStep = 2
@@ -1348,7 +1373,7 @@ struct PermitApplyPage {
             SymbolGlyph($r(this.destOpen ? 'sys.symbol.chevron_up' : 'sys.symbol.chevron_down'))
               .fontSize(12).fontColor([COLOR_TEXT_MUTED]).margin({ left: 6 })
           }
-          .width('100%').height(40).alignItems(VerticalAlign.Center)
+          .width('100%').constraintSize({ minHeight: 48 }).alignItems(VerticalAlign.Center)
           .onClick((): void => { this.destOpen = !this.destOpen })
 
           if (this.destOpen) {
@@ -1389,7 +1414,7 @@ struct PermitApplyPage {
             SymbolGlyph($r(this.roadOpen ? 'sys.symbol.chevron_up' : 'sys.symbol.chevron_down'))
               .fontSize(12).fontColor([COLOR_TEXT_MUTED]).margin({ left: 6 })
           }
-          .width('100%').height(40).alignItems(VerticalAlign.Center)
+          .width('100%').constraintSize({ minHeight: 48 }).alignItems(VerticalAlign.Center)
           .onClick((): void => { this.roadOpen = !this.roadOpen })
 
           if (this.roadOpen) {
@@ -1450,7 +1475,8 @@ struct PermitApplyPage {
         }.width('100%')
       }
 
-      Button('取消').width('100%').backgroundColor(COLOR_BUTTON_BACKGROUND).fontColor(COLOR_TEXT_PRIMARY)
+      Button('取消').width('100%').height(44).borderRadius(SIZE_BUTTON_RADIUS)
+        .backgroundColor(Color.Transparent).fontColor(COLOR_TEXT_SECONDARY)
         .onClick((): void => { this.cancelEditing() })
     }
     .enabled(!this.renewing)
@@ -1461,7 +1487,7 @@ struct PermitApplyPage {
   /** 续办固定行程编辑（仅六环外自动续办使用） */
   @Builder
   RenewTripForm() {
-    Column({ space: 10 }) {
+    Column({ space: 16 }) {
       Text((this.selected?.hphm ?? '') + ' · 固定续办行程')
         .fontSize(TEXT_BODY).fontWeight(FontWeight.Medium).fontColor(COLOR_TEXT_PRIMARY)
       Text('仅适用于本人驾驶、无同行人的行程。请按实际行程填写目的地和进京道路。')
@@ -1476,7 +1502,8 @@ struct PermitApplyPage {
       }, (name: string): string => name)
       Button(this.renewing ? '正在处理…' : '核对并保存续办行程')
         .width('100%').backgroundColor(COLOR_ACCENT).onClick((): void => { this.confirmTrip() })
-      Button('取消').width('100%').backgroundColor(COLOR_BUTTON_BACKGROUND).fontColor(COLOR_TEXT_PRIMARY)
+      Button('取消').width('100%').height(44).borderRadius(SIZE_BUTTON_RADIUS)
+        .backgroundColor(Color.Transparent).fontColor(COLOR_TEXT_SECONDARY)
         .onClick((): void => { this.cancelEditing() })
     }
     .enabled(!this.renewing)
@@ -1485,88 +1512,75 @@ struct PermitApplyPage {
   }
 
   @Builder
+  PermitStatus(label: string, record: BjzPermitRecord | undefined) {
+    Column({ space: 8 }) {
+      Row({ space: 12 }) {
+        Text(label).fontSize(TEXT_CAPTION).fontColor(COLOR_TEXT_SECONDARY).width(52)
+        Text(record ? this.permitSummary(record) : '未办理')
+          .fontSize(TEXT_CAPTION).fontWeight(FontWeight.Medium)
+          .fontColor(record ? this.permitColor(record) : COLOR_TEXT_MUTED)
+          .layoutWeight(1).textAlign(TextAlign.End)
+      }.width('100%').alignItems(VerticalAlign.Top)
+      if (record && isRejectedPermit(record) && record.rejectReason) {
+        Text(record.rejectReason)
+          .fontSize(TEXT_CAPTION_SMALL).fontColor(COLOR_STATUS_WARNING).lineHeight(18)
+          .width('100%').padding(12).backgroundColor(COLOR_BUTTON_BACKGROUND).borderRadius(SIZE_BUTTON_RADIUS)
+      }
+    }.width('100%').alignItems(HorizontalAlign.Start)
+  }
+
+  @Builder
   VehicleCard(vehicle: BjzVehicle) {
-    Column() {
-      Row() {
+    Column({ space: 14 }) {
+      Row({ space: 10 }) {
+        this.VehicleBadge(36, TEXT_CARD_TITLE + 3)
         Text(vehicle.hphm)
-          .fontSize(TEXT_BODY)
-          .fontWeight(FontWeight.Medium)
-          .fontColor(COLOR_TEXT_PRIMARY)
-        Blank()
+          .fontSize(TEXT_CARD_TITLE).fontWeight(FontWeight.Bold).fontColor(COLOR_TEXT_PRIMARY)
+          .layoutWeight(1)
         if (vehicle.innerRemain >= 0) {
-          Text('六环内剩 ' + String(vehicle.innerRemain) + ' 次')
-            .fontSize(TEXT_CAPTION_SMALL)
-            .fontColor(COLOR_TEXT_MUTED)
+          Text('六环内余 ' + String(vehicle.innerRemain) + ' 次')
+            .fontSize(TEXT_CAPTION_SMALL).fontColor(COLOR_TEXT_SECONDARY)
         }
-      }
-      .width('100%')
+      }.width('100%')
+      Divider().color(COLOR_DIVIDER)
+      this.PermitStatus('六环外', this.outerLatestOf(vehicle.vId))
+      this.PermitStatus('六环内', this.innerLatestOf(vehicle.vId))
 
-      // 六环外（本页主对象）
-      Row() {
-        Text('六环外')
-          .fontSize(TEXT_CAPTION)
-          .fontColor(COLOR_TEXT_SECONDARY)
-          .width(64)
-        Text(this.outerLatestOf(vehicle.vId) === undefined
-          ? '未办理'
-          : this.permitSummary(this.outerLatestOf(vehicle.vId) as BjzPermitRecord))
-          .fontSize(TEXT_CAPTION)
-          .fontColor(this.outerLatestOf(vehicle.vId) === undefined
-            ? COLOR_TEXT_MUTED
-            : this.permitColor(this.outerLatestOf(vehicle.vId) as BjzPermitRecord))
-          .layoutWeight(1)
-      }
-      .width('100%')
-      .margin({ top: 10 })
-
-      // 六环内：到期日可续办六环内/六环外；可办时给申请入口（每次独立申请，无自动续办）
-      Row() {
-        Text('六环内')
-          .fontSize(TEXT_CAPTION)
-          .fontColor(COLOR_TEXT_SECONDARY)
-          .width(64)
-        Text(this.innerSummary(vehicle.vId))
-          .fontSize(TEXT_CAPTION)
-          .fontColor(COLOR_TEXT_MUTED)
-          .layoutWeight(1)
-      }
-      .width('100%')
-      .margin({ top: 6 })
       if (bjzRenewService.pendingDate(vehicle) !== '') {
         Text(bjzRenewService.pendingDate(vehicle) + ' 申请待核实，已暂停重提')
-          .fontColor(COLOR_STATUS_WARNING).fontSize(TEXT_CAPTION_SMALL).margin({ top: 12 })
-        Button('已在官方渠道核实结果').onClick((): void => { this.review(vehicle) })
-          .enabled(!this.renewing).fontSize(TEXT_CAPTION).margin({ top: 8 })
+          .fontColor(COLOR_STATUS_WARNING).fontSize(TEXT_CAPTION_SMALL).lineHeight(18).width('100%')
+        Button('已在官方渠道核实结果')
+          .width('100%').height(44).borderRadius(SIZE_BUTTON_RADIUS)
+          .fontColor(COLOR_ACCENT).backgroundColor(COLOR_ACCENT_FILL)
+          .enabled(!this.renewing && !this.loading).fontSize(TEXT_CAPTION)
+          .onClick((): void => { this.review(vehicle) })
       } else if (this.canFirstApply(vehicle)) {
-        // 六环外首办可办，或六环内可办且无六环外历史（如六环内到期日续办）：
-        // 统一一个入口，证件类型在向导第 1 步选，不再并排两个按钮
-        Button('申请进京证').onClick((): void => {
-          const type: BjzPermitType = applicationBlock(this.permits, vehicle, true) === ''
-            ? BjzPermitType.OUTER : BjzPermitType.INNER
-          this.editTrip(vehicle, true, type)
-        })
-          .enabled(!this.renewing).fontSize(TEXT_CAPTION).margin({ top: 12 })
+        Button('申请进京证')
+          .width('100%').height(44).borderRadius(SIZE_BUTTON_RADIUS)
+          .fontColor(COLOR_TEXT_ON_COLOR).backgroundColor(COLOR_ACCENT)
+          .enabled(!this.renewing && !this.loading).fontSize(TEXT_BODY).fontWeight(FontWeight.Medium)
+          .onClick((): void => {
+            const type: BjzPermitType = applicationBlock(this.permits, vehicle, true) === ''
+              ? BjzPermitType.OUTER : BjzPermitType.INNER
+            this.editTrip(vehicle, true, type)
+          })
       } else if (vehicle.listsComplete && this.outerPermitOf(vehicle.vId) !== undefined) {
-        // 有历史六环外记录时，首次申请的判定会先返回"请使用续办"，
-        // 跨车限制要单独提示，否则用户不知道为什么不能办
         if (crossVehicleBlock(this.permits, vehicle) !== '') {
           Text(crossVehicleBlock(this.permits, vehicle)).fontColor(COLOR_STATUS_WARNING)
-            .fontSize(TEXT_CAPTION_SMALL).margin({ top: 12 })
+            .fontSize(TEXT_CAPTION_SMALL).lineHeight(18).width('100%')
         }
         Button(bjzRenewService.tripFor(vehicle) ? '修改续办行程' : '设置续办行程')
+          .width('100%').height(44).borderRadius(SIZE_BUTTON_RADIUS)
+          .fontColor(COLOR_ACCENT).backgroundColor(COLOR_ACCENT_FILL)
+          .enabled(!this.renewing && !this.loading).fontSize(TEXT_CAPTION)
           .onClick((): void => { this.editTrip(vehicle, false) })
-          .enabled(!this.renewing).fontSize(TEXT_CAPTION).margin({ top: 8 })
       } else {
         Text(applicationBlock(this.permits, vehicle, true)).fontColor(COLOR_STATUS_WARNING)
-          .fontSize(TEXT_CAPTION_SMALL).margin({ top: 12 })
+          .fontSize(TEXT_CAPTION_SMALL).lineHeight(18).width('100%')
       }
     }
-    .width(CARD_WIDTH)
-    .alignItems(HorizontalAlign.Start)
-    .padding(SPACE_CARD_PADDING)
-    .backgroundColor(COLOR_CARD_BACKGROUND)
-    .borderRadius(SIZE_CARD_RADIUS)
-    .margin({ top: 12 })
+    .width(CARD_WIDTH).alignItems(HorizontalAlign.Start).padding(SPACE_CARD_PADDING)
+    .backgroundColor(COLOR_CARD_BACKGROUND).borderRadius(SIZE_CARD_RADIUS).margin({ top: 12 })
   }
 
   /** 是否可以进入首次申请向导：六环外首办可办，或六环内可办且本车无六环外历史 */
@@ -1587,16 +1601,6 @@ struct PermitApplyPage {
     return applicationBlock(this.permits, car, true, type)
   }
 
-  private innerSummary(vId: string): string {
-    for (let i = 0; i < this.permits.length; i++) {
-      const p: BjzPermitRecord = this.permits[i]
-      if (p.vId === vId && p.permitType === BjzPermitType.INNER) {
-        return this.permitSummary(p)
-      }
-    }
-    return '未办理（本应用不代办理）'
-  }
-
   /** 底部说明：政策口径 + 隐私 */
   @Builder
   FootNote() {
@@ -1608,7 +1612,7 @@ struct PermitApplyPage {
         .width('100%')
 
       if (this.consent && this.sessionState === BjzSessionState.ACTIVE) {
-        Text('退出授权会清除本机凭证与固定行程。防重记录保留到核实完成，避免重新登录后重复申请。')
+        Text('可在「我的 → 设置 → 进京证授权」中退出授权并清除本机凭证和固定行程。')
           .fontSize(TEXT_CAPTION_SMALL)
           .fontColor(COLOR_TEXT_MUTED)
           .lineHeight(17)
