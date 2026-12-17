@@ -354,51 +354,87 @@ export class BjzPermitService {
       const msg: string = body.msg === undefined ? '' : body.msg
       return { ok: false, vehicles: [], permits: [], needLogin: false, reason: msg !== '' ? msg : '获取证件信息失败' }
     }
-    const data: StateListData | undefined = body.data
-    if (!data || !Array.isArray(data.bzclxx)) {
+    // 【必须索引访问】ArkTS 里 JSON.parse 得到的嵌套 Record 点访问动态属性会返回
+    // undefined（实测 data.bzclxx 点访问 undefined、data['bzclxx'] 正常），
+    // 车辆列表整段统一走索引访问 + typeof 校验。
+    const dataRec: Object | undefined = (body as Record<string, Object>)['data']
+    const bzclxxRaw: Object | undefined = dataRec !== undefined && dataRec !== null && typeof dataRec === 'object'
+      ? (dataRec as Record<string, Object>)['bzclxx'] : undefined
+    if (!Array.isArray(bzclxxRaw)) {
+      log.evt('state_list_abnormal', 'code=' + String(code)
+        + ' msg=' + String(body.msg ?? '')
+        + ' bodyKeys=' + Object.keys(body).join(',')
+        + ' data=' + (dataRec === undefined ? 'undefined' : (dataRec === null ? 'null' : 'obj'))
+        + ' dataKeys=' + (dataRec !== undefined && dataRec !== null
+          ? Object.keys(dataRec as Record<string, Object>).join(',') : '-')
+        + ' bzclxx=' + (bzclxxRaw === undefined ? 'undefined' : typeof bzclxxRaw))
       return { ok: false, vehicles: [], permits: [], needLogin: false, reason: '车辆列表异常' }
     }
-    const rawVehicles: Array<VehicleRaw> = data.bzclxx
+    const rawVehicles: Array<VehicleRaw> = bzclxxRaw as Array<VehicleRaw>
     const seen: Set<string> = new Set<string>()
     const vehicles: Array<BjzVehicle> = []
     const permits: Array<BjzPermitRecord> = []
     for (let i = 0; i < rawVehicles.length; i++) {
-      const raw: VehicleRaw = rawVehicles[i]
-      if (!raw || !raw.vId || !raw.hphm || !raw.hpzl || !filled(raw.vId) || !filled(raw.hphm)
-        || !filled(raw.hpzl) || seen.has(raw.vId) || seen.has(raw.hphm)) {
+      const rawRec: Record<string, Object> = rawVehicles[i] as Record<string, Object>
+      const vId: string = typeof rawRec['vId'] === 'string' ? rawRec['vId'] as string : ''
+      const hphm: string = typeof rawRec['hphm'] === 'string' ? rawRec['hphm'] as string : ''
+      const hpzl: string = typeof rawRec['hpzl'] === 'string' ? rawRec['hpzl'] as string : ''
+      if (!filled(vId) || !filled(hphm) || !filled(hpzl) || seen.has(vId) || seen.has(hphm)) {
         return { ok: false, vehicles: [], permits: [], needLogin: false, reason: '车辆资料缺失或重复' }
       }
-      seen.add(raw.vId)
-      seen.add(raw.hphm)
+      seen.add(vId)
+      seen.add(hphm)
+      const bzxxRaw: Object | undefined = rawRec['bzxx']
+      const ecbzxxRaw: Object | undefined = rawRec['ecbzxx']
       const vehicle: BjzVehicle = {
-        vId: raw.vId, hphm: raw.hphm, hpzl: raw.hpzl,
-        innerRemain: raw.ylzqyms === undefined ? -1 : raw.ylzqyms,
-        outerRemain: raw.elzqyms === undefined ? -1 : raw.elzqyms,
-        listsComplete: Array.isArray(raw.bzxx) && Array.isArray(raw.ecbzxx)
+        vId: vId, hphm: hphm, hpzl: hpzl,
+        innerRemain: typeof rawRec['ylzqyms'] === 'number' ? rawRec['ylzqyms'] as number : -1,
+        outerRemain: typeof rawRec['elzqyms'] === 'number' ? rawRec['elzqyms'] as number : -1,
+        listsComplete: Array.isArray(bzxxRaw) && Array.isArray(ecbzxxRaw)
       }
       vehicles.push(vehicle)
       // 官方把六环内、六环外拆成两个数组，必须合并读
-      const innerList: Array<PermitRaw> = Array.isArray(raw.bzxx) ? raw.bzxx : []
-      const outerList: Array<PermitRaw> = Array.isArray(raw.ecbzxx) ? raw.ecbzxx : []
-      for (let j = 0; j < innerList.length; j++) {
-        permits.push(this.toPermit(vehicle, innerList[j], BjzPermitType.INNER))
+      // 【官方列表语义】bzxx 与 ecbzxx 都可能包含六环内/六环外两类证
+      // （实测六环外证出现在 bzxx：bzxx[0].jjzzl="02"），类型以记录里的 jjzzl
+      // 字段为准，不能按列表归属推断——否则六环外证会被判成 UNKNOWN，
+      // 卡片误报「证件类型或车辆信息需要核实」。
+      const bothLists: Array<PermitRaw> = []
+      if (Array.isArray(bzxxRaw)) {
+        const a: Array<PermitRaw> = bzxxRaw as Array<PermitRaw>
+        for (let j = 0; j < a.length; j++) {
+          bothLists.push(a[j])
+        }
       }
-      for (let k = 0; k < outerList.length; k++) {
-        permits.push(this.toPermit(vehicle, outerList[k], BjzPermitType.OUTER))
+      if (Array.isArray(ecbzxxRaw)) {
+        const b: Array<PermitRaw> = ecbzxxRaw as Array<PermitRaw>
+        for (let j = 0; j < b.length; j++) {
+          bothLists.push(b[j])
+        }
+      }
+      for (let j = 0; j < bothLists.length; j++) {
+        permits.push(this.toPermit(vehicle, bothLists[j]))
       }
     }
+    log.evt('state_list_parsed', 'vehicles=' + String(vehicles.length) + ' permits=' + String(permits.length)
+      + ' first=' + (permits.length > 0
+        ? permits[0].vId.slice(-4) + '/' + permits[0].jjzzl + '/' + permits[0].status + '/complete='
+          + String(vehicles.length > 0 ? vehicles[0].listsComplete : false) : '-'))
     return { ok: true, vehicles: vehicles, permits: permits, needLogin: false, reason: '' }
   }
 
-  private toPermit(vehicle: BjzVehicle, raw: PermitRaw, listType: BjzPermitType): BjzPermitRecord {
-    if (!raw) {
-      raw = {}
-    }
-    const jjzzl: string = typeof raw.jjzzl === 'string' ? raw.jjzzl : ''
-    const typeName = typeof raw.jjzzlmc === 'string' ? raw.jjzzlmc : ''
-    const conflict = typeName.includes(listType === BjzPermitType.OUTER ? '六环内' : '六环外')
-    const type = !conflict && permitTypeOf(jjzzl) === listType ? listType : BjzPermitType.UNKNOWN
-    const blockReason: string = raw.bnbzyy === undefined ? '' : raw.bnbzyy
+  private toPermit(vehicle: BjzVehicle, raw: PermitRaw): BjzPermitRecord {
+    // JSON.parse 元素同样走索引访问（点访问实测会丢字段）
+    const rec: Record<string, Object> = (raw ?? {}) as Record<string, Object>
+    const jjzzl: string = typeof rec['jjzzl'] === 'string' ? rec['jjzzl'] as string : ''
+    const typeName: string = typeof rec['jjzzlmc'] === 'string' ? rec['jjzzlmc'] as string : ''
+    // 类型以 jjzzl 为准；仅当类型名（jjzzlmc）非空且与代码相互矛盾时按 UNKNOWN 保守处理
+    // （jjzzlmc 缺失是常态，不能因为名称空就丢记录）
+    const type0: BjzPermitType = permitTypeOf(jjzzl)
+    const expected: string = type0 === BjzPermitType.OUTER ? '六环外'
+      : (type0 === BjzPermitType.INNER ? '六环内' : '')
+    const type: BjzPermitType = typeName !== '' && expected !== '' && !typeName.includes(expected)
+      ? BjzPermitType.UNKNOWN : type0
+    const blockReason: string = typeof rec['bnbzyy'] === 'string' ? rec['bnbzyy'] as string : ''
     return {
       vId: vehicle.vId,
       hphm: vehicle.hphm,
@@ -406,10 +442,10 @@ export class BjzPermitService {
       jjzzl: jjzzl,
       permitType: type,
       permitTypeName: typeName || ('进京证(' + permitTypeLabel(type) + ')'),
-      applyId: typeof raw.applyId === 'string' ? raw.applyId : '',
-      effectiveTime: typeof raw.yxqs === 'string' ? raw.yxqs : '',
-      expireTime: typeof raw.yxqz === 'string' ? raw.yxqz : '',
-      status: typeof raw.blztmc === 'string' ? raw.blztmc : '',
+      applyId: typeof rec['applyId'] === 'string' ? rec['applyId'] as string : '',
+      effectiveTime: typeof rec['yxqs'] === 'string' ? rec['yxqs'] as string : '',
+      expireTime: typeof rec['yxqz'] === 'string' ? rec['yxqz'] as string : '',
+      status: typeof rec['blztmc'] === 'string' ? rec['blztmc'] as string : '',
       canRenew: blockReason === '',
       blockReason: blockReason
     }

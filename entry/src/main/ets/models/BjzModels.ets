@@ -144,8 +144,10 @@ export function isExpiredPermit(record: BjzPermitRecord): boolean {
 }
 
 export function isRejectedPermit(record: BjzPermitRecord): boolean {
+  // 官方状态文案带前后缀（实测「失败(审核不通过)」），按关键词包含匹配
   const status = record.status.trim()
-  return status === '已驳回' || status === '审核不通过' || status === '审核未通过'
+  return status.indexOf('驳回') >= 0 || status.indexOf('审核不通过') >= 0
+    || status.indexOf('审核未通过') >= 0
 }
 
 /**
