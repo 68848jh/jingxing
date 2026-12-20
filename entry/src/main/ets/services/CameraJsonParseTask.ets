@@ -38,6 +38,7 @@ interface CameraPointRaw {
   edittime: string
   /** 首次抓到该点位的日期（YYYY-MM-DD，抓取脚本写入；老数据没有） */
   firstSeenAt?: string
+  firstSeenSource?: string
   /** 后台订正后的执法状态（ACTIVE/INACTIVE/UNCERTAIN）；内置基线没有这个字段 */
   status?: string
 }
@@ -94,6 +95,7 @@ function parseCameraPoints(text: string): CameraPoint[] | null {
         time: typeof p.time === 'string' ? p.time : '',
         edittime: typeof p.edittime === 'string' ? p.edittime : '',
         firstSeenAt: typeof p.firstSeenAt === 'string' ? p.firstSeenAt : '',
+        firstSeenSource: typeof p.firstSeenSource === 'string' ? p.firstSeenSource : '',
         status: typeof p.status === 'string' ? p.status : ''
       })
     }

@@ -1,3 +1,4 @@
+import { CameraAddedPoint } from '../services/CameraDataUpdater'
 /**
  * 京行 - 启动提示卡
  *
@@ -42,6 +43,8 @@ export struct StartupNoticeCard {
   @Prop removedCount: number = 0
   /** 新增点位路名全量（上游封顶 200 条），折叠时只显示前几条 */
   @Prop addedNames: string[] = []
+  @Prop addedPoints: CameraAddedPoint[] = []
+  onPointSelect: (point: CameraAddedPoint) => void = () => {}
   /** 是否展示首用提示区块（OnboardingTipService 决定） */
   @Prop showOnboarding: boolean = true
 
@@ -56,14 +59,34 @@ export struct StartupNoticeCard {
       : this.addedNames
   }
 
+  private pointFor(index: number): CameraAddedPoint | undefined {
+    const point: CameraAddedPoint | undefined = this.addedPoints[index]
+    return point !== undefined && point.name === this.addedNames[index] ? point : undefined
+  }
+
+  private selectPoint(index: number): void {
+    const point: CameraAddedPoint | undefined = this.pointFor(index)
+    if (point !== undefined) { this.onPointSelect(point) }
+  }
+
   @Builder
-  NameRow(name: string) {
-    Text('· ' + name)
-      .fontSize(TEXT_CAPTION_SMALL)
-      .fontColor(COLOR_TEXT_SECONDARY)
-      .maxLines(1)
-      .textOverflow({ overflow: TextOverflow.Ellipsis })
-      .width('100%')
+  NameRow(name: string, index: number) {
+    Row({ space: 8 }) {
+      Text(name)
+        .fontSize(TEXT_CAPTION_SMALL)
+        .fontColor(COLOR_TEXT_SECONDARY)
+        .maxLines(2)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
+        .layoutWeight(1)
+      if (this.pointFor(index) !== undefined) {
+        Text('定位 ›')
+          .fontSize(TEXT_CAPTION_SMALL)
+          .fontColor(COLOR_ACCENT)
+      }
+    }
+    .width('100%')
+    .constraintSize({ minHeight: 40 })
+    .onClick((): void => { this.selectPoint(index) })
   }
 
   @Builder
@@ -87,7 +110,7 @@ export struct StartupNoticeCard {
       List({ space: 4 }) {
         ForEach(this.addedNames, (name: string, index: number) => {
           ListItem() {
-            this.NameRow(name)
+            this.NameRow(name, index)
           }
         }, (name: string, index: number) => name + index)
       }
@@ -106,8 +129,8 @@ export struct StartupNoticeCard {
         })
     } else {
       Column({ space: 4 }) {
-        ForEach(this.collapsedNames(), (name: string) => {
-          this.NameRow(name)
+        ForEach(this.collapsedNames(), (name: string, index: number) => {
+          this.NameRow(name, index)
         }, (name: string, index: number) => name + index)
       }
       .width('100%')

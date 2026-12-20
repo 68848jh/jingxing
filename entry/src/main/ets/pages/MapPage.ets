@@ -51,7 +51,8 @@ import { FixedConfig } from '../config/FixedConfig'
 import { ToastTip } from '../components/ToastTip'
 import { StartupNoticeCard } from '../components/StartupNoticeCard'
 import { onboardingTipService } from '../services/OnboardingTipService'
-import { CameraUpdateNotice, NOTICE_KEY, NOTICE_PENDING_KEY } from '../services/CameraDataUpdater'
+import { BEIJING_DAY_MS, beijingDay } from '../models/CameraRecency'
+import { CameraAddedPoint, CameraUpdateNotice, NOTICE_KEY, NOTICE_PENDING_KEY } from '../services/CameraDataUpdater'
 import { MarkerInfoCard } from '../components/MarkerInfoCard'
 import { RoutePanel } from '../components/RoutePanel'
 import { NavPanel } from '../components/NavPanel'
@@ -69,6 +70,7 @@ import {
   CoordSystem,
   GeoPoint,
   MapMarkerData,
+  MarkerFetchResult,
   MapMarkerProvider,
   MarkerKind,
   PermitStatus
@@ -496,7 +498,7 @@ const MAP_TYPE_OPTIONS: MapTypeOption[] = [
  * 面板本体（底图类型 + 路况开关）约 180 + 顶部让位 208 ≈ 390，
  * 基础 180 不够用，展开时按它扩容，保证面板整块落在命中测试区域内。
  */
-const LAYER_PANEL_EXTRA_HEIGHT: number = 400
+const LAYER_PANEL_EXTRA_HEIGHT: number = 520
 @Component
 
 export struct MapPage {
@@ -614,6 +616,9 @@ export struct MapPage {
 
   // 地图图层（Map Kit 自带底图类型切换）
   /** 图层面板是否展开 */
+  @State recentOnly: boolean = false
+  @State recencyNow: number = Date.now()
+  private recencyTimer: number = -1
   @State layerPanelVisible: boolean = false
   /**
    * 底部图例是否收起（收成右下角一个小胶囊）。
@@ -891,6 +896,7 @@ export struct MapPage {
   @State noticeRemovedCount: number = 0
   /** 新增点位路名，卡片里最多列 5 条 */
   @State noticeAddedNames: string[] = []
+  @State noticeAddedPoints: CameraAddedPoint[] = []
   /** 是否展示首用提示区块 */
   @State noticeShowOnboarding: boolean = true
   /** 正在等更新检查结果，避免重复起轮询 */
@@ -1122,6 +1128,7 @@ export struct MapPage {
 
   aboutToAppear(): void {
     this.pageDisposed = false
+    this.scheduleRecencyRefresh()
     this.bindEngineCallbacks()
     // 引擎的隐私门禁与本页保持同一初值：已同意过的用户不能因为这一层没同步
     // 而丢了蓝点（引擎字段默认 false，只认显式写入）。
@@ -1317,6 +1324,10 @@ export struct MapPage {
   }
 
   aboutToDisappear(): void {
+    if (this.recencyTimer !== -1) {
+      clearTimeout(this.recencyTimer)
+      this.recencyTimer = -1
+    }
     if (this.toastTimer !== -1) {
       clearTimeout(this.toastTimer)
       this.toastTimer = -1
@@ -1463,6 +1474,7 @@ export struct MapPage {
       this.noticeAddedCount = notice.added
       this.noticeRemovedCount = notice.removed
       this.noticeAddedNames = notice.names
+      this.noticeAddedPoints = notice.points === undefined ? [] : notice.points
     }
     this.noticeShowOnboarding = onboarding
     this.startupNoticeVisible = true
@@ -1610,7 +1622,31 @@ export struct MapPage {
     }
   }
 
-  /** 读 Index 写进 AppStorage 的更新内容；空串或解析失败返回 null */
+  /** 按稳定坐标键定位当前版本的真实点位，名单路名仅用于展示。 */
+  private async locateAddedPoint(point: CameraAddedPoint): Promise<void> {
+    const result: MarkerFetchResult = await this.markerProvider.fetchMarkers(null, 14)
+    if (this.pageDisposed) { return }
+    const marker: MapMarkerData | undefined = result.markers.find((item: MapMarkerData): boolean => {
+      return item.kind === MarkerKind.CAMERA && item.pointKey === point.pointKey
+    })
+    if (marker === undefined) {
+      this.showToast('该点位已变更，请更新数据后重试', true)
+      return
+    }
+    const moved: boolean = await this.engine.moveCameraTo(marker.position, 14)
+    if (!moved) {
+      this.showToast('地图尚未就绪，请稍后重试', true)
+      return
+    }
+    if (this.pageDisposed) { return }
+    this.dismissStartupNotice()
+    this.layerPanelVisible = false
+    // 高亮独立于筛选，名单中的精确坐标始终可见，同时保持筛选选择。
+    this.selectMarker(marker, false)
+    await this.engine.showSearchHighlight(marker.position)
+  }
+
+  /** 读 Index 写进 AppStorage 的更新内容；空串或解析失败返回 null。 */
   private readUpdateNotice(): CameraUpdateNotice | null {
     const raw: string | undefined = AppStorage.get<string>(NOTICE_KEY)
     const text: string = raw === undefined ? '' : raw
@@ -1829,8 +1865,36 @@ export struct MapPage {
     }
   }
 
+  /** 前台期间在北京零点刷新标签和过滤缓存；后台暂停，恢复时立即补检查。 */
+  private scheduleRecencyRefresh(): void {
+    if (this.recencyTimer !== -1) {
+      clearTimeout(this.recencyTimer)
+      this.recencyTimer = -1
+    }
+    this.recencyNow = Date.now()
+    if (!this.appForeground || this.pageDisposed) {
+      return
+    }
+    this.engine.refreshRecentDay().catch((err: Object): void => { loge(String(err)) })
+    const nextDay: number = (beijingDay(this.recencyNow) + 1) * BEIJING_DAY_MS - 8 * 3600000
+    this.recencyTimer = setTimeout((): void => {
+      this.scheduleRecencyRefresh()
+    }, Math.max(100, nextDay - this.recencyNow + 50))
+  }
+
+  private onToggleRecent(): void {
+    this.recentOnly = !this.recentOnly
+    const enabled: boolean = this.recentOnly
+    this.engine.setRecentOnly(enabled).then((count: number): void => {
+      if (enabled && this.recentOnly && count === 0) {
+        this.showToast('当前筛选下暂无近7天收录点位', true)
+      }
+    }).catch((err: Object): void => { loge(String(err)) })
+  }
+
   /** 退后台同时停止导航定位，回前台不擅自恢复已中断的导航。 */
   private onAppForegroundChanged(): void {
+    this.scheduleRecencyRefresh()
     this.engine.setForeground(this.appForeground)
     if (!this.appForeground && (this.navActive || this.navTimer !== -1)) {
       stopNavTracking(this, false)
@@ -3516,6 +3580,10 @@ export struct MapPage {
             addedCount: this.noticeAddedCount,
             removedCount: this.noticeRemovedCount,
             addedNames: this.noticeAddedNames,
+            addedPoints: this.noticeAddedPoints,
+            onPointSelect: (point: CameraAddedPoint): void => {
+              this.locateAddedPoint(point).catch((err: Object): void => { loge(String(err)) })
+            },
             showOnboarding: this.noticeShowOnboarding,
             onDismiss: (): void => {
               this.dismissStartupNotice()
@@ -4208,9 +4276,10 @@ export struct MapPage {
               })
 
             // 图层按钮：打开"地图图层"面板切换 Map Kit 自带底图类型
-            Text('图层')
+            Text(this.recentOnly ? '新增' : '图层')
               .fontSize(TEXT_CAPTION_SMALL)
-              .fontColor(this.mapReady === MapReadyState.READY ? COLOR_TEXT_PRIMARY : COLOR_TEXT_MUTED)
+              .fontColor(this.mapReady === MapReadyState.READY
+                ? (this.recentOnly ? COLOR_ACCENT : COLOR_TEXT_PRIMARY) : COLOR_TEXT_MUTED)
               .width(40)
               .height(40)
               .textAlign(TextAlign.Center)
@@ -4386,8 +4455,33 @@ export struct MapPage {
       .onClick(() => {
         this.onToggleTraffic(!this.trafficOn)
       })
+      Divider().color(COLOR_DIVIDER).margin({ top: 8, bottom: 6 })
+      Row() {
+        Text('仅看最近新增')
+          .fontSize(TEXT_CHIP_TIGHT)
+          .fontColor(COLOR_TEXT_SECONDARY)
+        Blank()
+        Toggle({ type: ToggleType.Switch, isOn: this.recentOnly })
+          .selectedColor(COLOR_ACCENT)
+          .width(40)
+          .height(22)
+          .hitTestBehavior(HitTestMode.None)
+      }
+      .width('100%')
+      .height(SIZE_ICON_TOUCH)
+      .onClick((): void => { this.onToggleRecent() })
+      Text('近7天收录 · 可叠加类别')
+        .fontSize(TEXT_NAV)
+        .fontColor(COLOR_TEXT_MUTED)
+        .width('100%')
+      if (this.recentOnly) {
+        Text('已开启最近新增筛选')
+          .fontSize(TEXT_NAV)
+          .fontColor(COLOR_ACCENT)
+          .width('100%')
+      }
     }
-    .width(152)
+    .width(192)
     .padding({ left: 10, right: 10, top: 10, bottom: 8 })
     .backgroundColor(Color.Transparent)
     .backgroundBlurStyle(BlurStyle.COMPONENT_THICK)
@@ -4460,6 +4554,7 @@ export struct MapPage {
       Stack({ alignContent: Alignment.Bottom }) {
         MarkerInfoCard({
           data: this.selectedMarker!,
+          recencyNow: this.recencyNow,
           compact: this.selectedMarkerCompact,
           placeOnly: this.selectedMarkerPlaceOnly,
           placeAddress: this.selectedMarkerAddress,

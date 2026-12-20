@@ -54,13 +54,20 @@ interface RawPointLite {
   roadName?: string
 }
 
-/** 一次更新的增量结果 */
+/** 更新名单项：坐标稳定键负责定位，路名仅用于展示。 */
+export interface CameraAddedPoint {
+  pointKey: string
+  name: string
+}
+
+/** 一次更新的增量结果。 */
 interface PointDiff {
+  points: CameraAddedPoint[]
   /** 新增点位数 */
   added: number
   /** 消失点位数 */
   removed: number
-  /** 新增点位的前几条路名（最多 3 条） */
+  /** 新增点位路名（最多 ADDED_NAMES_MAX 条） */
   names: string[]
 }
 
@@ -82,6 +89,7 @@ export class CameraUpdateResult {
   removedCount: number = 0
   /** 新增点位的路名，供界面列完整名单（上限 ADDED_NAMES_MAX 条） */
   addedNames: string[] = []
+  addedPoints: CameraAddedPoint[] = []
   /**
    * 首次安装后的第一次同步。
    * 用户从未见过"旧数据"，此时与内置基线的差异不是"更新"，不弹"已更新"提示。
@@ -101,6 +109,7 @@ export class CameraUpdateResult {
  * 两页之间没有直接引用，走和 cameraDataVersion 同一套跨页通信。
  */
 export interface CameraUpdateNotice {
+  points?: CameraAddedPoint[]
   added: number
   removed: number
   names: string[]
@@ -300,6 +309,7 @@ export class CameraDataUpdater {
       result.addedCount = diff.added
       result.removedCount = diff.removed
       result.addedNames = diff.names
+      result.addedPoints = diff.points
     }
 
     // 关键事件：用户反馈"数据没更新"时，先看这条有没有出现
@@ -329,14 +339,17 @@ export class CameraDataUpdater {
         return null
       }
       const names: string[] = []
+      const points: CameraAddedPoint[] = []
       let added: number = 0
       nextPoints.forEach((name: string, key: string) => {
         if (!prevKeys.has(key)) {
           added += 1
           // 存"全部"给用户翻，不再是前 3 条：卡片里能展开看完整名单。
           // 封顶 200 条——单次更新到这个量级已经远超正常，再多只会把 AppStorage 撑大。
-          if (names.length < ADDED_NAMES_MAX && name.length > 0) {
-            names.push(name)
+          if (names.length < ADDED_NAMES_MAX) {
+            const label: string = name.length > 0 ? name : '未命名摄像头'
+            names.push(label)
+            points.push({ pointKey: key, name: label })
           }
         }
       })
@@ -346,7 +359,7 @@ export class CameraDataUpdater {
           removed += 1
         }
       })
-      const out: PointDiff = { added: added, removed: removed, names: names }
+      const out: PointDiff = { added: added, removed: removed, names: names, points: points }
       return out
     } catch (err) {
       log.w('diff against prev failed: ' + String(err))
@@ -403,7 +416,9 @@ export class CameraDataUpdater {
         const list: Object[] = Array.isArray(element) ? element as Object[] : [element]
         for (let j = 0; j < list.length; j++) {
           const p: RawPointLite = list[j] as RawPointLite
-          if (typeof p.lat !== 'number' || typeof p.lng !== 'number') {
+          if (typeof p.lat !== 'number' || typeof p.lng !== 'number'
+            || !Number.isFinite(p.lat) || !Number.isFinite(p.lng)
+            || p.lat < -90 || p.lat > 90 || p.lng < -180 || p.lng > 180) {
             continue
           }
           keys.set(p.lng.toFixed(6) + ',' + p.lat.toFixed(6), true)
@@ -429,7 +444,9 @@ export class CameraDataUpdater {
         const list: Object[] = Array.isArray(element) ? element as Object[] : [element]
         for (let j = 0; j < list.length; j++) {
           const p: RawPointLite = list[j] as RawPointLite
-          if (typeof p.lat !== 'number' || typeof p.lng !== 'number') {
+          if (typeof p.lat !== 'number' || typeof p.lng !== 'number'
+            || !Number.isFinite(p.lat) || !Number.isFinite(p.lng)
+            || p.lat < -90 || p.lat > 90 || p.lng < -180 || p.lng > 180) {
             continue
           }
           const name: string = typeof p.roadName === 'string' ? p.roadName : ''

@@ -397,7 +397,30 @@ struct PermitApplyPage {
     }
   }
 
-  private async toggleRenew(enabled: boolean): Promise<void> {
+  private toggleRenew(enabled: boolean): void {
+    if (enabled) {
+      this.getUIContext().showAlertDialog({
+        title: '开启前请了解自动续办条件',
+        message: this.autoRenewConditions() + '\n开启后会立即检查，符合条件时自动提交续办。',
+        primaryButton: {
+          value: '暂不开启',
+          action: (): void => { this.autoRenew = bjzRenewService.isAutoRenewEnabled() }
+        },
+        secondaryButton: {
+          value: '了解并开启',
+          action: (): void => { this.persistAutoRenew(true) }
+        }
+      })
+      return
+    }
+    this.persistAutoRenew(false)
+  }
+
+  private autoRenewConditions(): string {
+    return '仅续办已有的六环外证件，不会自动办理首次申请。需保持进京证授权有效、为车辆保存固定续办行程，并通过官方资格校验且有可选日期。应用启动或回到前台时才检查；应用关闭期间不会定时办理。'
+  }
+
+  private async persistAutoRenew(enabled: boolean): Promise<void> {
     this.renewing = true
     const saved = await bjzRenewService.setAutoRenew(enabled)
     this.autoRenew = bjzRenewService.isAutoRenewEnabled()
@@ -633,24 +656,32 @@ struct PermitApplyPage {
       return
     }
     this.renewing = true
+    let showRenewConditions: boolean = false
     if (first) {
       const res = await bjzRenewService.submitFirstApplication(car, info, true, this.applyType)
       const ok: boolean = res.outcome === BjzRenewOutcome.SUCCESS
         || res.outcome === BjzRenewOutcome.PENDING_VERIFY
-      if (ok) {
-        // 【自动申请闭环】首次申请成功即保存固定续办行程并开启自动续办：
-        // 到期当天打开 App（启动/回前台）由 autoRenewIfDue 自动提交次日续办，
-        // 不再需要用户手动再点一次「申请」。
-        await bjzRenewService.saveTrip(car, info)
-        await bjzRenewService.setAutoRenew(true)
-        this.autoRenew = bjzRenewService.isAutoRenewEnabled()
+      const isOuter: boolean = this.applyType === BjzPermitType.OUTER
+      let renewalSetupMessage: string = ''
+      if (ok && isOuter) {
+        const saved: boolean = await bjzRenewService.saveTrip(car, info)
+        if (!saved) {
+          renewalSetupMessage = '；续办行程保存失败，自动续办未因本次申请开启，请稍后重新保存行程'
+        } else {
+          const enabled: boolean = await bjzRenewService.setAutoRenew(true)
+          this.autoRenew = bjzRenewService.isAutoRenewEnabled()
+          showRenewConditions = enabled
+          renewalSetupMessage = enabled
+            ? '；已保存为续办行程并开启自动续办，到期当天打开应用时检查办理'
+            : '；续办行程已保存，但自动续办开启失败，请手动开启'
+        }
       }
       if (res.outcome !== BjzRenewOutcome.FAILED || bjzRenewService.pendingDate(car) || !bjzSessionService.hasSession()) {
         this.cancelEditing()
       }
       this.showResult(res)
       if (ok) {
-        this.tip = this.tip + '；已保存为续办行程并开启自动续办，到期当天自动申请'
+        this.tip = this.tip + (isOuter ? renewalSetupMessage : '；六环内申请不会开启六环外自动续办')
       }
     } else {
       const saved = await bjzRenewService.saveTrip(car, info)
@@ -666,6 +697,13 @@ struct PermitApplyPage {
       await this.loadData()
     }
     this.renewing = false
+    if (showRenewConditions) {
+      this.getUIContext().showAlertDialog({
+        title: '六环外自动续办已开启',
+        message: this.autoRenewConditions(),
+        primaryButton: { value: '知道了', action: (): void => {} }
+      })
+    }
   }
 
   private review(car: BjzVehicle): void {
@@ -1132,7 +1170,7 @@ struct PermitApplyPage {
             .onChange((isOn: boolean): void => { this.toggleRenew(isOn) })
         }.width('100%')
         Divider().color(COLOR_DIVIDER)
-        Text('开启后立即检查，并在启动或回到前台时，按固定行程与官方可选的最早衔接日期续办。应用关闭期间不会定时办理。')
+        Text('仅续办已有六环外证件，不含首次申请；需有效授权、已保存该车固定行程，并通过官方资格校验且有可选日期。应用启动或回到前台时检查，关闭期间不会定时办理。')
           .fontSize(TEXT_CAPTION_SMALL).fontColor(COLOR_TEXT_SECONDARY).lineHeight(18).width('100%')
         Button(this.renewing ? '正在检查…' : (this.autoRenew ? '立即检查并续办' : '刷新并核实申请'))
           .fontSize(TEXT_CAPTION).fontWeight(FontWeight.Medium).fontColor(COLOR_ACCENT)

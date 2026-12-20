@@ -51,6 +51,7 @@ import {
   MarkerKind,
   markerKindLabel
 } from '../models/MapDataSource'
+import { formatFirstSeenDate } from '../models/CameraRecency'
 import { VerifyStatus } from '../models/RoadModel'
 
 /** 执法属性标签的配色（与地图图标 A/B/D 主色一致） */
@@ -90,21 +91,6 @@ function formatVerifyTime(ts: number): string {
 }
 
 /**
- * 时间戳 → "2026-11-10"（只到日，月日补零）。
- *
- * 【为什么不显示时分秒】点位记录时间是数据来源给出的日期，精度本来就到天。
- * 补上 00:00:00 反而像"精确核实到这一秒"，比不写更容易让人误解。
- */
-function formatDateOnly(ts: number): string {
-  const d: Date = new Date(ts)
-  const month: number = d.getMonth() + 1
-  const mo: string = month < 10 ? '0' + month : '' + month
-  const dayNum: number = d.getDate()
-  const day: string = dayNum < 10 ? '0' + dayNum : '' + dayNum
-  return d.getFullYear() + '-' + mo + '-' + day
-}
-
-/**
  * 距离（米）→ 口语化文案，与主流地图一致：
  *   小于 1km 按整数米（<10 米就说「就在附近」，避免"0 米"这种没信息量的读数）
  *   1~10km 一位小数
@@ -140,6 +126,8 @@ export function haversineMeters(lat1: number, lon1: number, lat2: number, lon2: 
 
 @Component
 export struct MarkerInfoCard {
+  @Prop recencyNow: number = Date.now()
+
   @Prop data: MapMarkerData = {
     id: '',
     title: '',
@@ -652,9 +640,9 @@ export struct MarkerInfoCard {
    *
    * 版式（自上而下）：
    *   标题行「点位名称 抓拍方向 [· 状态]  ✕」  ← 名称自动折行，方向紧跟名称
-   *   记录时间：2026-11-10                  ← 独占一行，灰小字，只到日
+   *   收录日期：2026-11-10                  ← 独占一行，灰小字，只到日
    *   执法属性标签                          ← 彩色描边 chip
-   *   固定说明                              ← 解释记录时间口径
+   *   固定说明                              ← 解释收录日期口径
    *   D 类区域提示（仅区域提示点位）
    *
    * 【为什么没有"点位名称/执法属性"明细表】名称已在标题行完整展示，
@@ -707,15 +695,6 @@ export struct MarkerInfoCard {
     .width('100%')
     .alignItems(VerticalAlign.Top)
 
-    // 记录时间独占一行：名称折行后挤在同一行会变成"名称 北向南 时间：…"混在一起
-    if (this.data.updatedAt > 0) {
-      Text('记录时间：' + formatDateOnly(this.data.updatedAt))
-        .fontSize(TEXT_CAPTION_SMALL)
-        .fontColor(COLOR_TEXT_MUTED)
-        .width('100%')
-        .margin({ top: 2 })
-    }
-
     // 执法属性标签 + 点位状态并排（如【六环内进京证】【正常执法】）
     //
     // 【为什么状态和类型并排】两者回答的是同一类问题：
@@ -727,8 +706,8 @@ export struct MarkerInfoCard {
     //   只判 enforcementTypes 会让它们的状态标签一起消失。
     if ((this.data.enforcementTypes !== undefined
       && this.data.enforcementTypes.length > 0)
-      || this.statusBadgeText() !== '') {
-      Row() {
+      || this.statusBadgeText() !== '' || isRecentlyAdded(this.data.firstSeenAt, this.recencyNow)) {
+      Flex({ wrap: FlexWrap.Wrap }) {
         if (this.data.enforcementTypes !== undefined) {
           ForEach(this.data.enforcementTypes, (type: EnforcementType) => {
             Text(enforcementTypeLabel(type))
@@ -750,16 +729,28 @@ export struct MarkerInfoCard {
             .border({ width: 0.5, color: this.statusBadgeColor() })
             .margin({ right: 6 })
         }
+        if (isRecentlyAdded(this.data.firstSeenAt, this.recencyNow)) {
+          Text('近7天收录')
+            .fontSize(TEXT_CAPTION_SMALL - 1)
+            .fontColor(COLOR_ACCENT)
+            .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+            .borderRadius(4)
+            .border({ width: 0.5, color: COLOR_ACCENT })
+        }
       }
       .width('100%')
       .margin({ top: 8 })
     }
 
-    // 记录时间口径说明：解释"记录时间"是什么、为什么可能和实景图日期不一致。
-    // 原句「更新时间系首次添加的时间…并非未卜先知」有两个问题：一是还叫"更新时间"，
-    // 与卡片头部的"记录时间"对不上；二是"并非未卜先知"像在辩解，读着别扭。
-    // 拆成两句短句：先说清记录时间的含义，再说实景图为何可能更新。
-    Text('注：记录时间为首次收录时间；实景图会持续更换，图中日期可能更晚。')
+    // 点位记录日期用于最近新增判断，与源站编辑时间分开显示。
+    if (this.data.firstSeenAt !== undefined && this.data.firstSeenAt > 0) {
+      Text('收录日期：' + formatFirstSeenDate(this.data.firstSeenAt))
+        .fontSize(TEXT_CAPTION_SMALL - 1)
+        .fontColor(COLOR_TEXT_MUTED)
+        .width('100%')
+        .margin({ top: 6 })
+    }
+    Text('近7天收录按点位记录日期计算，不代表新安装或开始执法。')
       .fontSize(TEXT_CAPTION_SMALL - 1)
       .fontColor(COLOR_TEXT_MUTED)
       .width('100%')
@@ -823,7 +814,7 @@ export struct MarkerInfoCard {
     Row() {
       // 「新增」标识排在最前：它回答的是"这个点我以前没见过"，
       // 比类型/核实状态更该被先看到。判定依据是首次抓取时间，见 isRecentlyAdded。
-      if (isRecentlyAdded(this.data.firstSeenAt, Date.now())) {
+      if (isRecentlyAdded(this.data.firstSeenAt, this.recencyNow)) {
         Text('新增')
           .fontSize(TEXT_CAPTION_SMALL - 1)
           .fontColor(COLOR_TEXT_ON_COLOR)

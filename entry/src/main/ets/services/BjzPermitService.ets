@@ -50,6 +50,8 @@ interface PermitRaw {
   yxqz?: string
   applyId?: string
   bnbzyy?: string
+  /** 审核状态数字代码（5 审核中 / 6 驳回 / …） */
+  blzt?: number | string
   /** 审核不通过原因代码 */
   shsbyy?: string
   /** 审核不通过原因文案 */
@@ -419,10 +421,14 @@ export class BjzPermitService {
         permits.push(this.toPermit(vehicle, bothLists[j]))
       }
     }
+    let detail: string = ''
+    for (let i = 0; i < permits.length; i++) {
+      const p: BjzPermitRecord = permits[i]
+      detail += (i > 0 ? ' | ' : '') + p.hphm.slice(-4) + '/' + p.jjzzl + '/' + p.status
+        + '/' + p.effectiveTime + '~' + p.expireTime
+    }
     log.evt('state_list_parsed', 'vehicles=' + String(vehicles.length) + ' permits=' + String(permits.length)
-      + ' first=' + (permits.length > 0
-        ? permits[0].vId.slice(-4) + '/' + permits[0].jjzzl + '/' + permits[0].status + '/complete='
-          + String(vehicles.length > 0 ? vehicles[0].listsComplete : false) : '-'))
+      + ' detail=' + detail)
     return { ok: true, vehicles: vehicles, permits: permits, needLogin: false, reason: '' }
   }
 

@@ -395,50 +395,7 @@ export function matchesCameraFilter(data: MapMarkerData, filter: CameraFilterKin
   }
 }
 
-/**
- * 「最近新增」的判定窗口（天）。
- *
- * 【为什么是 1 天】抓取脚本按天跑（每天一次），一天一批。
- * 窗口取 1 天就是"今天抓到的才是新增"，语义最直接：
- * 昨天以前抓到的点位对用户来说已经不是新东西了，一直挂着标识反而失信。
- *
- * 边界按自然日算（见 isRecentlyAdded），不是滚动 24 小时——
- * 用户凌晨和深夜看到的标识应当一致，不能用"距现在不足 24h"这种漂移判定。
- */
-const RECENT_ADDED_DAYS: number = 1
-
-/** 把毫秒时间戳截到当天 0 点，用于按自然日比较 */
-function startOfDay(ts: number): number {
-  const d: Date = new Date(ts)
-  d.setHours(0, 0, 0, 0)
-  return d.getTime()
-}
-
-/**
- * 判断点位是否是「最近新增」，用于信息卡的视觉标识。
- *
- * 依据是 firstSeenAt（抓取脚本第一次见到该坐标的时间），不是 updatedAt：
- * 老点位被源站重新编辑也会让 updatedAt 变新，那样会把"改过"误标成"新增"。
- *
- * 按自然日比较：firstSeenAt 落在"今天"或"最近 N 天"就标。
- * 用自然日而不是滚动毫秒差，是为了让同一天的判定结果稳定——否则
- * 昨天 23:50 抓的点位，今天 00:10 还算"24 小时内"，10 分钟后就突然不算了。
- *
- * @param firstSeenAt 首次抓取时间（毫秒）；0 表示无此信息（老数据），不标
- * @param now 当前时间（毫秒），显式传入便于测试
- */
-export function isRecentlyAdded(firstSeenAt: number | undefined, now: number): boolean {
-  if (firstSeenAt === undefined || firstSeenAt <= 0) {
-    return false
-  }
-  // 未来时间说明数据有问题，不当作新增（也不编造，直接不显示）
-  if (firstSeenAt > now) {
-    return false
-  }
-  const dayMs: number = 24 * 60 * 60 * 1000
-  const diffDays: number = Math.round((startOfDay(now) - startOfDay(firstSeenAt)) / dayMs)
-  return diffDays < RECENT_ADDED_DAYS
-}
+export { isRecentlyAdded } from './CameraRecency'
 
 /**
  * 待渲染的一个标记点。
@@ -518,14 +475,12 @@ export interface MapMarkerData {
    */
   updatedAt: number
   /**
-   * 首次抓取到该点位的时间（毫秒时间戳），用于「最近新增」标识。
+   * 点位记录日期（毫秒时间戳），用于「最近新增」标识。
    *
-   * 【为什么独立于 updatedAt】updatedAt 是源站记录的更新/核实时间，
-   * 老点位被源站重新编辑过也会变新；而 firstSeenAt 只在抓取脚本第一次
-   * 见到该坐标时写入，之后一直保留（见数据源抓取脚本）。
-   * 只有后者才能回答"这个点位是不是最近才出现的"。
+   * 优先使用数据源记录日期 time；time 缺失或无效时才回退可信的首次收录日期。
+   * 不使用 updatedAt，因为老点位被源站重新编辑过也会变新。
    *
-   * 0 表示无此信息（老数据还没跑过带 firstSeenAt 的抓取脚本），此时不显示标识。
+   * 0 表示未知或迁移基线，此时不显示标识。按北京时间近 7 个自然日判断。
    */
   firstSeenAt?: number
 }

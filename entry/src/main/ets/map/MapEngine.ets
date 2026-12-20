@@ -72,6 +72,7 @@ import {
   MarkerKind,
   matchesCameraFilter
 } from '../models/MapDataSource'
+import { beijingDay, isRecentlyAdded } from '../models/CameraRecency'
 import { VerifyStatus } from '../models/RoadModel'
 import { AvoidFailedCluster } from '../services/RouteService'
 // 抽稀算法与地图引擎无关，抽到独立文件供点位管线共用
@@ -79,6 +80,8 @@ import { buildNestedLodIndexTiers, resolveLodTier } from './MarkerThinning'
 import {
   BASE_DPI,
   buildIconPixels,
+  buildRecentIconPixels,
+  recentIconSize,
   DEFAULT_DENSITY,
   IconGlyph,
   MAX_ICON_PX,
@@ -391,6 +394,8 @@ export class MapEngine {
    */
   private mapType: mapCommon.MapType = mapCommon.MapType.STANDARD
   /** 摄像头类别筛选：渲染前按它过滤数据源点位（自定义点位不受影响） */
+  private recentOnly: boolean = false
+  private recencyDay: number = beijingDay(Date.now())
   private cameraFilter: CameraFilterKind = CameraFilterKind.ALL
   private provider: MapMarkerProvider | null = null
   /** 用于 rectifyCoordinate 的上下文，页面在 aboutToAppear 里注入 */
@@ -434,7 +439,7 @@ export class MapEngine {
   /** 对齐缓存容量上限：数据集点位量级为几千，上限留足余量又封住增长 */
   private static readonly RECTIFY_CACHE_MAX: number = 4000
   /**
-   * 数据源点位的常驻海量点图层（按「颜色+图形」分桶，至多 5 个）。
+   * 数据源点位的常驻海量点图层（按「颜色+图形+新增角标」分桶，常规样式至多 9 个）。
    * 图标只在创建图层时传一次；缩放/平移不产生任何跨进程图标回调。
    */
   private massOverlays: Map<string, map.MassPointOverlay> = new Map<string, map.MassPointOverlay>()
@@ -2228,6 +2233,23 @@ export class MapEngine {
     }
   }
 
+  /** 与类别筛选取交集；自定义点和区域提示不属于最近收录摄像头。 */
+  async setRecentOnly(enabled: boolean): Promise<number> {
+    if (this.recentOnly !== enabled) {
+      this.recentOnly = enabled
+      this.lodCacheTiers = null
+      this.lodAppliedSrc = null
+    }
+    return this.refreshMarkers()
+  }
+
+  /** 北京零点或回前台时失效，静止地图也会移除过期角标。 */
+  async refreshRecentDay(): Promise<void> {
+    if (this.recencyDay !== beijingDay(Date.now())) {
+      await this.refreshMarkers()
+    }
+  }
+
   /** 当前摄像头类别筛选 */
   getCameraFilter(): CameraFilterKind {
     return this.cameraFilter
@@ -2383,7 +2405,9 @@ export class MapEngine {
     const t0: number = Date.now()
     const filtered: MapMarkerData[] = []
     for (let i = 0; i < src.length; i++) {
-      if (matchesCameraFilter(src[i], this.cameraFilter)) {
+      if (matchesCameraFilter(src[i], this.cameraFilter)
+        && (!this.recentOnly || (src[i].kind === MarkerKind.CAMERA
+          && isRecentlyAdded(src[i].firstSeenAt, t0)))) {
         filtered.push(src[i])
       }
     }
@@ -2456,6 +2480,12 @@ export class MapEngine {
       return
     }
 
+    const day: number = beijingDay(Date.now())
+    if (day !== this.recencyDay) {
+      this.recencyDay = day
+      this.lodCacheTiers = null
+      this.lodAppliedSrc = null
+    }
     const tiers: Array<Array<MapMarkerData>> = this.lodTiersFor(result.markers)
     const tier: number = resolveLodTier(zoom, this.currentLodTier)
     if (tier === this.currentLodTier && this.lodAppliedSrc === result.markers
@@ -2463,7 +2493,7 @@ export class MapEngine {
       this.emitMarkerCount()
       return
     }
-    const applied: boolean = await this.syncMarkers(ctrl, tiers[tier], reqSeq)
+    const applied: boolean = await this.syncMarkers(ctrl, tiers[tier], reqSeq, true)
     if (isStale()) {
       return
     }
@@ -2494,14 +2524,14 @@ export class MapEngine {
    * 把某一 LOD 档位的点位集合同步到常驻 MassPointOverlay。
    *
    * 【为什么用 MassPointOverlay】原 ClusterOverlay（1vp）每次重建要 ~1000 次 getCustomIcon
-   * 跨进程回调 + 捏合帧内持续重算聚类。这里按「颜色+图形」分成至多 5 个常驻图层，
+   * 跨进程回调 + 捏合帧内持续重算聚类。这里按「颜色+图形+新增角标」分成至多 9 个常驻图层，
    * 每层只在创建时传一次图标；平移与同档位缩放完全不碰 ArkTS，跨档只 setItems 原地换点。
    *
    * 坐标：数据集为 GCJ02 直接使用；内置少量 WGS84 点走本地换算（纯同步、零网络）。
    * 返回本次同步是否真正落地（被更新请求淘汰、图层创建失败返回 false）。
    */
   private async syncMarkers(ctrl: map.MapComponentController, markers: MapMarkerData[],
-    reqSeq: number): Promise<boolean> {
+    reqSeq: number, showRecentBadge: boolean): Promise<boolean> {
     const t0: number = Date.now()
     const isStale = (): boolean => {
       return reqSeq !== this.markerRequestSeq || this.ctrl !== ctrl
@@ -2530,7 +2560,9 @@ export class MapEngine {
       }
       const color: string = markerIconColor(item)
       const glyph: IconGlyph = markerIconGlyph(item)
-      const key: string = markerStyleKey(color, glyph)
+      const recent: boolean = showRecentBadge && item.kind === MarkerKind.CAMERA
+        && isRecentlyAdded(item.firstSeenAt, t0)
+      const key: string = markerStyleKey(color, glyph, recent)
       let bucket: Array<mapCommon.MassPointItem> | undefined = buckets.get(key)
       if (bucket === undefined) {
         bucket = []
@@ -2599,7 +2631,7 @@ export class MapEngine {
         if (color === undefined || glyph === undefined) {
           continue
         }
-        const icon: image.PixelMap | undefined = this.getMarkerIcon(color, glyph)
+        const icon: image.PixelMap | undefined = this.getMarkerIcon(color, glyph, key.endsWith('#new'))
         if (icon === undefined) {
           logw('mass overlay skipped: icon build failed for ' + key)
           continue
@@ -2657,13 +2689,11 @@ export class MapEngine {
    * 从未生效。改为直接按像素填充构造 PixelMap：
    *   · 只依赖 image.ImageKit 的公开同步接口，无隐式 C 接口依赖；
    *   · 圆底 + 白色图形（摄像头/定位）在 CPU 上算，图形边缘 3x3 超采样抗锯齿，
-   *     尺寸固定 20vp，开销可忽略。
+   *     圆面固定 24vp，角标通过对称留白扩展，开销可忽略。
    * 返回 undefined 时调用方退回默认图钉样式，不影响点位上图。
    */
-  private getMarkerIcon(color: string, glyph: IconGlyph): image.PixelMap | undefined {
-    const glyphKey: string = glyph === IconGlyph.CAMERA
-      ? 'cam' : (glyph === IconGlyph.PIN ? 'pin' : 'dot')
-    const cacheKey: string = color + '#' + glyphKey
+  private getMarkerIcon(color: string, glyph: IconGlyph, recent: boolean = false): image.PixelMap | undefined {
+    const cacheKey: string = markerStyleKey(color, glyph, recent)
     const cached: image.PixelMap | undefined = this.dotIconCache.get(cacheKey)
     if (cached !== undefined) {
       return cached
@@ -2672,12 +2702,14 @@ export class MapEngine {
       // 物理像素尺寸：vp × 屏幕密度，保证在不同密度设备上视觉大小一致
       const density: number = this.displayDensity > 0 ? this.displayDensity : DEFAULT_DENSITY
       const sizePx: number = Math.min(MAX_ICON_PX, Math.max(MIN_ICON_PX, Math.round(MARKER_DOT_SIZE * density)))
-      const buf: ArrayBuffer = buildIconPixels(sizePx, parseHexColor(color), glyph)
+      const outputSize: number = recent ? recentIconSize(sizePx) : sizePx
+      const buf: ArrayBuffer = recent ? buildRecentIconPixels(sizePx, parseHexColor(color), glyph)
+        : buildIconPixels(sizePx, parseHexColor(color), glyph)
       // 【关键】srcPixelFormat 必须显式声明为 RGBA_8888：
       // SDK 的默认值是 BGRA_8888，不声明会把像素缓冲的红蓝通道互换，
       // 表现为 A类红点变蓝、D类蓝点变橙（模拟器/真机均已实测复现）。
       const pm: image.PixelMap = image.createPixelMapFromPixelsSync(buf, {
-        size: { width: sizePx, height: sizePx },
+        size: { width: outputSize, height: outputSize },
         srcPixelFormat: image.PixelMapFormat.RGBA_8888,
         pixelFormat: image.PixelMapFormat.RGBA_8888,
         alphaType: image.AlphaType.PREMUL,

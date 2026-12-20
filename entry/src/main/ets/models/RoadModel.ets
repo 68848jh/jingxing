@@ -55,9 +55,11 @@ export interface CameraPoint {
   /**
    * 首次抓到该点位的日期（如 "2026-11-11"）。
    * 由数据源抓取脚本在第一次见到该坐标时写入，之后每次抓取原样保留，
-   * 是「最近新增」标识的唯一依据。老数据（脚本引入该字段之前）为空串。
+   * 必须配合 firstSeenSource 使用。未知留空，不以来源时间或编辑时间回填。
    */
   firstSeenAt: string
+  /** observed=与上一版坐标集比对发现；manual=人工创建；legacy/缺失=历史导入未知。 */
+  firstSeenSource?: string
   /**
    * 后台订正后的执法状态：ACTIVE / INACTIVE / UNCERTAIN。
    * 空串表示后台没订正过（老数据、内置基线），此时按 iconType 推导默认态。

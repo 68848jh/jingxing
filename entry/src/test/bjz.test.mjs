@@ -80,14 +80,14 @@ function harness() {
 }
 
 // Exercise the page's state transitions without a WebView or the ArkUI rendering DSL.
-function pageHarness() {
+function pageHarness(overrides = {}) {
   const h = harness()
   const source = readFileSync(new URL('../main/ets/pages/PermitApplyPage.ets', import.meta.url), 'utf8')
   const fields = source.slice(source.indexOf('struct PermitApplyPage'), source.indexOf('  build() {'))
     .replace('struct PermitApplyPage', 'class PermitApplyPage').replace(/@(State|StorageProp|Watch)(\([^)]*\))? /g, '')
   const js = stripTypeScriptTypes(fields + '}', { mode: 'transform' })
   const page = runInNewContext(js + '\nnew PermitApplyPage()', {
-    ...h, webview: { WebviewController: class {} }, extractSsoToken: () => 'unused',
+    ...h, ...overrides, webview: { WebviewController: class {} }, extractSsoToken: () => 'unused',
     Scroller: class {}
   })
   return { ...h, page, source }
@@ -115,6 +115,99 @@ test('foreign person submits as no unless yes is selected', () => {
   assert.equal(page.foreignPerson, 'yes')
   page.foreignPerson = 'no'
   assert.equal(page.foreignPerson, 'no')
+})
+
+test('first application only enables outer auto-renew after trip save and setting both succeed', async () => {
+  const { BjzPermitType, BjzRenewOutcome, car, trip } = harness()
+  const makePage = (type, saveResult, enableResult) => {
+    const calls = []
+    const dialogs = []
+    let autoRenew = false
+    const renewal = {
+      submitFirstApplication: async (_car, _info, _confirmed, submittedType) => {
+        calls.push(['submit', submittedType])
+        return { outcome: BjzRenewOutcome.SUCCESS, reason: '申请已提交', plate: '' }
+      },
+      saveTrip: async () => {
+        calls.push(['save'])
+        return saveResult
+      },
+      setAutoRenew: async enabled => {
+        calls.push(['enable', enabled])
+        autoRenew = enableResult && enabled
+        return enableResult
+      },
+      isAutoRenewEnabled: () => autoRenew,
+      pendingDate: () => ''
+    }
+    const { page } = pageHarness({ bjzRenewService: renewal })
+    page.applyType = type
+    page.showResult = res => { page.tip = res.reason }
+    page.cancelEditing = () => { page.editing = false }
+    page.loadData = async () => {}
+    page.runRenew = () => {}
+    page.getUIContext = () => ({ showAlertDialog: dialog => { dialogs.push(dialog) } })
+    return { page, calls, dialogs }
+  }
+
+  const manual = makePage(BjzPermitType.OUTER, true, true)
+  manual.page.toggleRenew(true)
+  assert.deepEqual(manual.calls, [])
+  assert.match(manual.dialogs[0].message, /不会自动办理首次申请/)
+  assert.match(manual.dialogs[0].message, /应用关闭期间不会定时办理/)
+  manual.dialogs[0].secondaryButton.action()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(manual.calls, [['enable', true]])
+  assert.equal(manual.page.autoRenew, true)
+
+  const declined = makePage(BjzPermitType.OUTER, true, true)
+  declined.page.toggleRenew(true)
+  declined.dialogs[0].primaryButton.action()
+  assert.deepEqual(declined.calls, [])
+  assert.equal(declined.page.autoRenew, false)
+
+  const failedSave = makePage(BjzPermitType.OUTER, false, true)
+  await failedSave.page.finishTrip(car(1), trip, true)
+  assert.deepEqual(failedSave.calls.map(call => call[0]), ['submit', 'save'])
+  assert.match(failedSave.page.tip, /续办行程保存失败/)
+  assert.doesNotMatch(failedSave.page.tip, /已保存为续办行程并开启自动续办/)
+
+  const failedEnable = makePage(BjzPermitType.OUTER, true, false)
+  await failedEnable.page.finishTrip(car(1), trip, true)
+  assert.deepEqual(failedEnable.calls.map(call => call[0]), ['submit', 'save', 'enable'])
+  assert.match(failedEnable.page.tip, /自动续办开启失败/)
+
+  const complete = makePage(BjzPermitType.OUTER, true, true)
+  await complete.page.finishTrip(car(1), trip, true)
+  assert.deepEqual(complete.calls.map(call => call[0]), ['submit', 'save', 'enable'])
+  assert.equal(complete.page.autoRenew, true)
+  assert.match(complete.page.tip, /已保存为续办行程并开启自动续办/)
+  assert.match(complete.dialogs[0].message, /需保持进京证授权有效/)
+
+  const inner = makePage(BjzPermitType.INNER, true, true)
+  await inner.page.finishTrip(car(1), trip, true)
+  assert.deepEqual(inner.calls, [['submit', BjzPermitType.INNER]])
+  assert.match(inner.page.tip, /六环内申请不会开启六环外自动续办/)
+})
+
+test('login and SMS requests require explicit authorization acceptance', async () => {
+  const { page, mock } = pageHarness()
+  page.loginMobile = '13800000000'
+  page.loginPassword = 'test-password'
+  page.loginCaptcha = '1234'
+  page.smsCode = '123456'
+  assert.equal(page.authorizationAccepted, false)
+  for (const mode of ['password', 'sms']) {
+    page.loginMode = mode
+    await page.doLogin()
+    assert.equal(page.loginError, '请先阅读并同意授权说明与免责声明')
+    assert.equal(page.renewing, false)
+  }
+  await page.doSendSms()
+  assert.equal(page.loginError, '请先阅读并同意授权说明与免责声明')
+  assert.equal(page.smsSending, false)
+  assert.equal(mock.requests.length, 0)
+  assert.equal(mock.storage.size, 0)
 })
 
 test('first application suggests a destination without populating the draft until selected', () => {

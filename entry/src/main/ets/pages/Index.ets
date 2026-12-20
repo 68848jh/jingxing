@@ -231,7 +231,8 @@ struct Index {
           const notice: CameraUpdateNotice = {
             added: result.addedCount,
             removed: result.removedCount,
-            names: result.addedNames
+            names: result.addedNames,
+            points: result.addedPoints
           }
           AppStorage.setOrCreate(NOTICE_KEY, JSON.stringify(notice))
         }

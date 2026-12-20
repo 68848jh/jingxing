@@ -52,6 +52,25 @@ hvigorw --mode module -p product=jingxing -p buildMode=release assembleHap --no-
 
 产物：`entry/build/<product>/outputs/<product>/entry-<product>-signed.hap`
 
+## 最近新增点位数据约定
+
+“近7天收录”按北京时间今天及前六个自然日判断，地图放大到街道级显示“新”角标。
+它仅表示数据首次收录，不表示摄像头新安装或开始执法；修改名称、拍向、状态不重置日期。
+
+生产端需同时提供以下字段：
+
+| 字段 | 含义 |
+| --- | --- |
+| firstSeenAt | YYYY-MM-DD 或 ISO 时间；无时区日期按北京时间解释 |
+| firstSeenSource | observed：与上一版坐标集比对发现；manual：人工创建；legacy 或缺失：历史导入未知 |
+
+只有 observed / manual 的合法日期参与标新；未知历史数据保留原字段但不猜测首次收录时间。
+首次整库导入不能统一标新，后续抓取按经纬度六位小数稳定键保留首次收录信息。
+仅升级客户端不会追认旧数据，数据生产端也需发布包含来源标记的新版本。
+更新名单按同一坐标稳定键定位，路名和每次重排的数字 id 均不作为点位身份。
+
+客户端回归：Node 24+ 执行 node --test entry/src/test/camera-recency.test.mjs entry/src/test/bjz.test.mjs。
+
 ## 许可
 
 个人项目，未声明开源许可；如需引用请先联系作者。

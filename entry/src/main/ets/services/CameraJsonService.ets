@@ -29,6 +29,7 @@
  *   本服务只负责加载与模型转换，不感知渲染方式。
  */
 
+import { parseFirstSeenAt } from '../models/CameraRecency'
 import { common } from '@kit.AbilityKit'
 import { util } from '@kit.ArkTS'
 import { fileIo } from '@kit.CoreFileKit'
@@ -300,7 +301,9 @@ export class CameraJsonService {
     const sem: CameraIconSemantics = CameraJsonService.resolveIconSemantics(p)
     const editTs: number = CameraJsonService.parseTimestamp(p.edittime)
     const dataTs: number = CameraJsonService.parseTimestamp(p.time)
-    const firstTs: number = CameraJsonService.parseTimestamp(p.firstSeenAt)
+    const recordedTs: number = parseFirstSeenAt(p.time, 'observed')
+    const firstSeenTs: number = parseFirstSeenAt(p.firstSeenAt, p.firstSeenSource)
+    const firstTs: number = recordedTs > 0 ? recordedTs : firstSeenTs
     const dir: string | undefined = CameraJsonService.resolveCaptureDirection(p.captureDirection)
     // 展示文案：能规范化就用规范值；规范不出来就退回源站原文
     // （用户要看到"方向待确认"这类说明，而不是一片空白）
