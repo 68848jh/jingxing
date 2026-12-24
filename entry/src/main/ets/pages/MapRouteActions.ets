@@ -4,7 +4,7 @@ import { mapCommon } from '@kit.MapKit'
 import { ROUTE_PANEL_MAX_HEIGHT_RATIO } from '../components/RoutePanel'
 import { CameraPointStatus, CoordSystem, GeoPoint, MapMarkerData, MapMarkerProvider, MarkerFetchResult, MarkerKind, isRegionHint } from '../models/MapDataSource'
 import { VerifyStatus } from '../models/RoadModel'
-import { AvoidFailedCluster, AvoidPlanOutcome, CameraCandidate, MatchedCamera, RouteCameraSummary, RoutePlanItem, RouteService, ROUTE_CAMERA_THRESHOLD_M } from '../services/RouteService'
+import { AvoidFailedCluster, AvoidPlanOutcome, CameraCandidate, MatchedCamera, RouteCameraSummary, RoutePlanItem, RouteService } from '../services/RouteService'
 import { RouteModeSpec } from '../services/RoutePlanModeService'
 import { cameraJsonService } from '../services/CameraJsonService'
 import { permitStatusService, isPeakHoursNow } from '../services/PermitStatusService'
@@ -22,6 +22,7 @@ export interface RouteActionHost {
   routeItems: Array<RoutePlanItem>
   routeSelectedIndex: number
   routeCameraPool: Array<CameraCandidate>
+  routeAvoidPoints: Array<mapCommon.LatLng>
   routeFailedClusters: Array<AvoidFailedCluster>
   routeCameras: Array<MatchedCamera>
   routeMessage: string
@@ -123,7 +124,7 @@ async function waitCameraData(host: RouteActionHost, timeoutMs: number): Promise
 }
 
 export async function applyRouteSelection(host: RouteActionHost, fit: boolean,
-  planSeq: number): Promise<void> {
+  planSeq: number, summary?: RouteCameraSummary): Promise<void> {
   // 画线、红圈和视野适配共用同一个规划代际，所有入口都必须传序号。
   const stale = (): boolean => {
     return host.routePlanSeq !== planSeq
@@ -133,6 +134,12 @@ export async function applyRouteSelection(host: RouteActionHost, fit: boolean,
     return
   }
   const idx: number = host.routeSelectedIndex
+  if (idx < 0 || idx >= items.length) {
+    return
+  }
+  const selectedSummary: RouteCameraSummary = summary === undefined
+    ? RouteService.summarizeRoute(items[idx], host.routeCameraPool) : summary
+  updateRouteCameraSummary(host, selectedSummary)
   const primary: Array<mapCommon.LatLng> = items[idx].polyline
   const alts: Array<Array<mapCommon.LatLng>> = []
   for (let i = 0; i < items.length; i++) {
@@ -149,10 +156,11 @@ export async function applyRouteSelection(host: RouteActionHost, fit: boolean,
     host.routeMessage = '路线绘制失败，请关闭后重试'
     return
   }
-  // 画线前先让一帧：下面的途经比对是"折线 × 池子"的同步投影，
-  // 紧接在画线（原生异步）之后，不和上一段计算连成一大块
+  // 原生绘制后让出一帧；恢复时再次检查代际，旧任务不得继续画圈或调整视野。
   await yieldToUiIfDue('draw-match')
-  host.routeCameras = RouteService.matchCamerasOnRoute(primary, host.routeCameraPool, ROUTE_CAMERA_THRESHOLD_M)
+  if (stale()) {
+    return
+  }
   // 结构化留痕：路线"看着不对"时，先看候选数、命中数、距离对不对。
   // 只记计数与距离，不记地址与坐标——日志不能变成行程记录。
   const plan: RoutePlanItem = items[idx]
@@ -181,6 +189,35 @@ export async function applyRouteSelection(host: RouteActionHost, fit: boolean,
   }
 }
 
+/** 同步发布卡片、清单和结论；不再在原生绘制完成后以另一套口径覆盖清单。 */
+export function updateRouteCameraSummary(host: RouteActionHost, summary: RouteCameraSummary,
+  refreshResult: boolean = false): void {
+  const route: RoutePlanItem = host.routeItems[host.routeSelectedIndex]
+  const known: boolean = host.routeCameraPool.some((c: CameraCandidate): boolean => c.aligned !== null)
+    && route.polyline.length >= 2
+    && route.polyline.every((p: mapCommon.LatLng): boolean =>
+      Number.isFinite(p.latitude) && Number.isFinite(p.longitude))
+  const count: number = known ? summary.count : -1
+  route.cameraCount = count
+  route.remainingActiveCameras = count
+  host.routeItems = host.routeItems.slice()
+  host.routeCameras = known ? summary.matchedCameras : []
+  if (refreshResult || (host.routeResultOk && count !== 0)) {
+    const avoidSummary: RouteCameraSummary | null = host.routeAvoidPoints.length === 0 ? null
+      : RouteService.summarizeRoute(route, buildAvoidPointCandidates(host.routeAvoidPoints))
+    const avoidCount: number = avoidSummary === null ? 0 : avoidSummary.count
+    host.routeResultOk = count === 0 && avoidCount === 0 && !route.avoidFailed
+      && route.deliveryVerified !== false
+    host.routeResultText = describeSelectedRouteByCount(route, count)
+    if (avoidCount > 0) {
+      host.routeResultText = (count === 0 ? '当前路线无在拍点位' : host.routeResultText)
+        + '；仍有 ' + avoidCount + ' 处避让点未避开'
+    }
+    host.routeFailedClusters = RouteService.failedClustersFromHits(summary.hits.concat(
+      avoidSummary === null ? [] : avoidSummary.hits))
+  }
+}
+
 /** 基准候选的预计算结果：排序只读它，不在比较器里现算 */
 interface BaseScore {
   route: RoutePlanItem
@@ -188,7 +225,7 @@ interface BaseScore {
 }
 
 /**
- * 挑基准方案：第 0 条永远排第一，其余按"剩余在拍点位数 → 时长"排序。
+ * 挑基准方案：已有零命中时优先送验，否则第 0 条排第一，其余按"剩余在拍点位数 → 时长"排序。
  *
  * 【为什么要把计数提到排序外面】比较器里现算 countRemainingActiveOnRoute，
  * 一次排序是 O(n log n) 次"整条折线 × 池子"的全量比对（3 条备选就要跑十几次，
@@ -202,10 +239,29 @@ interface BaseScore {
 export async function pickAvoidBases(routeItems: Array<RoutePlanItem>,
   routeCameraPool: Array<CameraCandidate>,
   cached?: Map<RoutePlanItem, RouteCameraSummary>): Promise<Array<RoutePlanItem>> {
+  if (routeItems.length === 0) {
+    return []
+  }
+  // 变体可能排在前三条之外。已有无命中方案时先验收，不能让精简预算把它跳过。
+  // 输入含手动避让点时 cached 为空，此时不能把普通点位计数当作完整结论。
   const bases: Array<RoutePlanItem> = [routeItems[0]]
+  if (cached !== undefined && cached.get(routeItems[0])?.count !== 0) {
+    let clean: RoutePlanItem | undefined = undefined
+    for (let i = 1; i < routeItems.length; i++) {
+      const item = routeItems[i]
+      if (cached.get(item)?.count === 0 && (clean === undefined || item.durationSeconds < clean.durationSeconds)) {
+        clean = item
+      }
+    }
+    if (clean !== undefined) {
+      bases.unshift(clean)
+    }
+  }
   const rest: Array<RoutePlanItem> = []
   for (let i = 1; i < routeItems.length && i < AVOID_MAX_BASES; i++) {
-    rest.push(routeItems[i])
+    if (bases.indexOf(routeItems[i]) < 0) {
+      rest.push(routeItems[i])
+    }
   }
   const scored: Array<BaseScore> = []
   for (let i = 0; i < rest.length; i++) {
@@ -231,7 +287,7 @@ export async function pickAvoidBases(routeItems: Array<RoutePlanItem>,
   for (let i = 0; i < scored.length; i++) {
     ordered.push(scored[i].route)
   }
-  return bases.concat(ordered)
+  return bases.concat(ordered).slice(0, AVOID_MAX_BASES)
 }
 
 // 【"离点位最近 N 米"已从成功结论中移除】
@@ -268,6 +324,12 @@ export function describeSelectedRoute(routeItems: Array<RoutePlanItem>, index: n
  * 点击响应时延是上架自检的性能项，这条同步块直接算在"抬手→首帧"里。
  */
 export function describeSelectedRouteByCount(route: RoutePlanItem, active: number): string {
+  if (active < 0) {
+    return '当前路线的拍摄点位尚未完成核对，请重新规划'
+  }
+  if (active === 0 && (route.avoidFailed || route.deliveryVerified === false)) {
+    return '当前路线无在拍点位，但尚未通过交付验证，请重新规划'
+  }
   if (route.isAvoiding && active === 0) {
     return '已选择规避路线：全程不经过在拍点位'
   }

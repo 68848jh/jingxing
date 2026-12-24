@@ -1,17 +1,19 @@
+import { SearchHistoryPanel } from './SearchHistoryPanel'
+import { SearchHistoryItem } from '../services/SearchHistoryService'
 /**
  * 京行 - 路线规划面板
  *
  * 展示应用内驾车路线规划结果：
  *   - 起终点（就地编辑）+ 手动途经点 / 避让点（长按地图添加，可删）
  *   - 方案列表（距离/时长/红绿灯数），点击切换主选方案（地图折线同步换色）
- *   - 途经拍摄点比对结果：内置摄像头数据集中距路线 150 米内的点位，按类型汇总并逐条列出
+ *   - 途经拍摄点比对结果：按路线投影与拍摄方向匹配的点位，按类型汇总并逐条列出
  *   - 底部两种导航入口："应用内导航"沿已规划路线跟踪进度（含规避结果，无语音）；
  *     "花瓣地图导航"交给花瓣地图做完整行车引导（它会按自己的路线重新规划）
  *
  * 【布局总则：三段定高，绝不依赖内容撑开】
  * 面板由三段构成，每段的高度是确定的：
- *   1) 头部（拖拽条 + 标题 + 起终点/途经点/结论横幅）—— 内容自适应、flexShrink(0)
- *   2) 中部滚动区 —— layoutWeight(1)，吃掉头部与底部之外的全部高度
+ *   1) 头部（拖拽条 + 标题 + 起终点/途经点）—— 内容自适应、flexShrink(0)
+ *   2) 中部滚动区包含失败提示，最大高度扣除头部与底部实测高度
  *   3) 底部按钮区 —— 内容自适应、flexShrink(0)
  * 面板整体高度在 aboutToAppear 里按屏幕高度算好绝对 vp（两档：常规 / 展开）。
  *
@@ -26,9 +28,10 @@
 
 import {
   COLOR_ACCENT,
+  COLOR_ACCENT_FILL,
+  COLOR_DIVIDER,
   COLOR_BORDER_TEXT,
   COLOR_BUTTON_BACKGROUND,
-  COLOR_CAMERA_STOPPED,
   COLOR_PANEL_BACKGROUND,
   COLOR_STATUS_ERROR,
   COLOR_STATUS_SUCCESS,
@@ -43,6 +46,7 @@ import {
   SIZE_ICON,
   SIZE_ICON_TOUCH,
   SPACE_PAGE_PADDING,
+  TEXT_BODY,
   TEXT_BUTTON,
   TEXT_CAPTION_SMALL,
   TEXT_PAGE_TITLE
@@ -54,7 +58,7 @@ import {
   PermitStatus
 } from '../models/MapDataSource'
 import { mapCommon } from '@kit.MapKit'
-import { display } from '@kit.ArkUI'
+import { display, KeyboardAvoidMode } from '@kit.ArkUI'
 import { makeLogger } from '../utils/AppLog'
 import {
   MatchedCamera,
@@ -63,27 +67,11 @@ import {
   ROUTE_CAMERA_THRESHOLD_M
 } from '../services/RouteService'
 import { PERMIT_STATUS_SPECS, PermitStatusSpec, isPeakHoursNow } from '../services/PermitStatusService'
+import { RouteFailureBanner } from './RouteFailureBanner'
+import { RouteOptionCard } from './RouteOptionCard'
+import { RouteCameraListRow } from './RouteCameraListRow'
 
 const log = makeLogger('RoutePanel')
-
-/** 距离格式化：850米 / 12.5公里 */
-function formatDistanceM(m: number): string {
-  if (m < 1000) {
-    return Math.round(m) + '米'
-  }
-  return (m / 1000).toFixed(1) + '公里'
-}
-
-/** 时长格式化：35分钟 / 1小时5分 */
-function formatDurationS(s: number): string {
-  const totalMin: number = Math.round(s / 60)
-  if (totalMin < 60) {
-    return totalMin + '分钟'
-  }
-  const h: number = Math.floor(totalMin / 60)
-  const m: number = totalMin % 60
-  return m > 0 ? h + '小时' + m + '分' : h + '小时'
-}
 
 /** 方案序号文案（navi 最多 3 条 + 1 条规避路线） */
 const ROUTE_NAMES: string[] = ['方案一', '方案二', '方案三']
@@ -154,10 +142,10 @@ export struct RoutePanel {
   @Prop destinationName: string = ''
 
   /** 正在编辑哪一端（''=不编辑，'origin' / 'destination'） */
-  @Prop @Watch('onEditingEndChanged') editingEnd: string = ''
+  @Prop @Watch('syncKeyboardMode') editingEnd: string = ''
 
   /** 编辑中的文字（父组件持有的权威值；本组件只用它做初值同步） */
-  @Prop editingText: string = ''
+  @Prop @Watch('syncEditDraft') editingText: string = ''
 
   /**
    * 输入框本体的草稿。父组件只在"进入编辑/换一端编辑"时给初值，
@@ -211,8 +199,9 @@ export struct RoutePanel {
   private unresolvedCacheSrc: Array<MatchedCamera> = []
   private unresolvedCacheIndex: number = -1
 
-  /** 编辑态的候选建议（搜索历史 + 常用地点） */
-  @Prop editSuggestions: Array<string> = []
+  @Prop historyItems: SearchHistoryItem[] = []
+  onRemoveHistory: (key: string) => void = () => {}
+  onClearHistory: () => void = () => {}
 
   /** 起点是否可改（导航中不可改，避免改到一半线路错乱） */
   @Prop canEditEndpoints: boolean = true
@@ -266,7 +255,7 @@ export struct RoutePanel {
   /** 失败/空结果时的说明文案（成功时为空） */
   @Prop @Watch('onLayoutInputChanged') message: string = ''
 
-  /** 本轮规划结论，常驻显示在头部（不靠轻提示，避免用户没看见就消失） */
+  /** 本轮规划结论，失败时显示在方案列表上方（不靠轻提示，避免用户没看见就消失） */
   @Prop @Watch('onLayoutInputChanged') resultText: string = ''
 
   /** 结论是否算成功（决定横幅配色） */
@@ -292,6 +281,8 @@ export struct RoutePanel {
 
   /** 切换主选方案 */
   onSelectRoute: (index: number) => void = () => {}
+  /** 点位清单点击：定位地图，保留路线面板。 */
+  onSelectCamera: (item: MatchedCamera) => void = () => {}
 
   /** 点击底部「开始规划」按钮 */
   onStartPlan: () => void = () => {}
@@ -310,6 +301,42 @@ export struct RoutePanel {
 
   aboutToAppear(): void {
     this.measureScreen()
+    this.syncKeyboardMode()
+  }
+
+  private previousKeyboardMode?: KeyboardAvoidMode
+  private focusTimer: number = -1
+
+  // 仅在编辑起终点时让窗口跟随键盘缩小，面板始终贴着可用区域底边。
+  private syncKeyboardMode(): void {
+    if (this.editingEnd === '') {
+      this.restoreKeyboardMode()
+    } else if (this.previousKeyboardMode === undefined) {
+      const ui = this.getUIContext()
+      this.previousKeyboardMode = ui.getKeyboardAvoidMode()
+      ui.setKeyboardAvoidMode(KeyboardAvoidMode.RESIZE)
+    }
+  }
+
+  private restoreKeyboardMode(): void {
+    clearTimeout(this.focusTimer)
+    if (this.previousKeyboardMode !== undefined) {
+      this.getUIContext().setKeyboardAvoidMode(this.previousKeyboardMode)
+      this.previousKeyboardMode = undefined
+    }
+  }
+
+  aboutToDisappear(): void {
+    this.restoreKeyboardMode()
+  }
+
+  private focusEndpoint(which: string): void {
+    clearTimeout(this.focusTimer)
+    this.focusTimer = setTimeout((): void => {
+      if (this.editingEnd === which) {
+        this.getUIContext().getFocusController().requestFocus('route-input-' + which)
+      }
+    }, 40)
   }
 
   /** 读屏幕高度，作为面板高度的上限基准 */
@@ -458,13 +485,11 @@ export struct RoutePanel {
     this.refreshHeight()
   }
 
-  /**
-   * 进入/退出编辑时把父组件的文字同步进草稿。
-   * 只在 editingEnd 变化时同步（而不是监听 editingText），
-   * 否则用户每敲一个字父组件回写一次，草稿又被覆盖，光标会被拽回末尾。
-   */
-  private onEditingEndChanged(): void {
-    this.editDraft = this.editingEnd === '' ? '' : this.editingText
+  // 两个 Prop 的更新顺序不固定。只同步外部新值，避免回写相同文字打断中文输入。
+  private syncEditDraft(): void {
+    if (this.editDraft !== this.editingText) {
+      this.editDraft = this.editingText
+    }
   }
 
   /**
@@ -565,8 +590,22 @@ export struct RoutePanel {
       }
     }
 
+    // 当前选中方案（若它是有风险方案）。失败分支保留 navi 原有方案时，地图上
+    // 画的、横幅/结论行统计的都是 selectedIndex 指向的那条；面板若不展示它，
+    // 就会出现「卡片 拍摄点 4 / 结论 未能避开 1 个」且两张卡都没有选中标记。
+    let selectedBad: DisplayRoute | null = null
+    for (let i = 0; i < bad.length; i++) {
+      if (bad[i].index === this.selectedIndex) {
+        selectedBad = bad[i]
+      }
+    }
+
     // ① 两条以上成功：取前两条，并保证当前选中的那条在里面
     if (ok.length >= 2) {
+      if (selectedBad !== null) {
+        const pair: Array<DisplayRoute> = [ok[0], selectedBad]
+        return pair[0].index <= pair[1].index ? pair : [pair[1], pair[0]]
+      }
       const selInFirstTwo: boolean = ok[0].index === this.selectedIndex
         || ok[1].index === this.selectedIndex
       if (!selInFirstTwo) {
@@ -579,16 +618,21 @@ export struct RoutePanel {
       return [ok[0], ok[1]]
     }
 
-    // ② 恰好一条成功：成功 + 最快失败，按下标升序（位置稳定）
+    // ② 恰好一条成功：成功 + 当前选中的失败方案（没有则取最快失败），按下标升序
     if (ok.length === 1) {
-      if (fastestBad === null) {
+      const companion: DisplayRoute | null = selectedBad !== null ? selectedBad : fastestBad
+      if (companion === null) {
         return ok
       }
-      const pair: Array<DisplayRoute> = [ok[0], fastestBad]
+      const pair: Array<DisplayRoute> = [ok[0], companion]
       return pair[0].index <= pair[1].index ? pair : [pair[1], pair[0]]
     }
 
-    // ③ 没有成功方案：只展示最快的一条，避免列 3 条失败方案让人更犹豫
+    // ③ 没有成功方案：只展示当前选中的那条（与地图/横幅/结论同源），
+    //    避免列 3 条失败方案让人更犹豫，也避免展示一条并非当前选中的路线。
+    if (selectedBad !== null) {
+      return [selectedBad]
+    }
     if (fastestBad !== null) {
       return [fastestBad]
     }
@@ -630,17 +674,6 @@ export struct RoutePanel {
   // ==============================
   // 视觉小组件
   // ==============================
-
-  /** 小号圆角短标签（方案卡 / 信息行共用） */
-  @Builder
-  TagChip(labelText: string, chipColor: ResourceColor) {
-    Text(labelText)
-      .fontSize(TEXT_CAPTION_SMALL - 3)
-      .fontColor(chipColor)
-      .padding({ left: 6, right: 6, top: 2, bottom: 2 })
-      .backgroundColor(COLOR_BUTTON_BACKGROUND)
-      .borderRadius(4)
-  }
 
   /** 途经点图标：空心圆环 + 中心实心点（与起终点实心徽标区分） */
   @Builder
@@ -697,166 +730,106 @@ export struct RoutePanel {
    */
   @Builder
   EndpointRow(which: string, tag: string, tagColor: ResourceColor) {
-    Column() {
-      Row() {
-        Text(tag)
-          .fontSize(11)
-          .fontColor(COLOR_TEXT_ON_COLOR)
-          .width(SIZE_ICON)
-          .height(SIZE_ICON)
-          .textAlign(TextAlign.Center)
-          .borderRadius(SIZE_ICON / 2)
-          .backgroundColor(tagColor)
+    Row({ space: 10 }) {
+      Text(tag)
+        .fontSize(11)
+        .fontColor(COLOR_TEXT_ON_COLOR)
+        .width(SIZE_ICON).height(SIZE_ICON)
+        .textAlign(TextAlign.Center)
+        .borderRadius(SIZE_ICON / 2)
+        .backgroundColor(tagColor)
 
-        if (this.editingEnd === which) {
-          // 本地 draft 做输入缓冲，不回绑 editingText：
-          // 受控写法下父组件每次 onChange 回写都会重设文本，中文输入法组合期间光标会跳到末尾。
-          //
-          // 【必须有可见的输入框外观】原来输入框是透明无边框、padding 归零，
-          // 跟普通文本行长得一模一样，右边却凭空多出「确定」「✕」两个按钮——
-          // 看着像"文字后面挂了两个按钮"，不知道哪里能打字。给底色 + 圆角 + 内边距。
-          //
-          // 【上下内边距必须显式归零】TextInput 自带上下内边距（约 8+8），
-          // 在固定高度里它会把 12vp 的字压掉半行——这就是"输入状态下文字展示不全"。
-          // 高度也要留够：行高 38 - 上下各 3 留白 = 32，字高约 17，余量充足。
-          // 左右各 8 是内容留白，不能省，否则第一个字会贴到圆角上。
-          TextInput({ text: this.editDraft, placeholder: which === 'origin'
-            ? '起点（默认我的位置）' : '终点' })
-            .placeholderColor(COLOR_TEXT_MUTED)
-            .fontColor(COLOR_TEXT_PRIMARY)
-            .fontSize(TEXT_CAPTION_SMALL)
-            .backgroundColor(COLOR_BUTTON_BACKGROUND)
-            .borderRadius(SIZE_BUTTON_RADIUS)
-            .padding({ left: 8, right: 8, top: 0, bottom: 0 })
-            .layoutWeight(1)
-            .height(32)
-            .margin({ left: 8 })
-            .enterKeyType(EnterKeyType.Done)
-            .onChange((v: string) => {
-              this.editDraft = v
-              this.onEditTextChange(v)
-            })
-            .onSubmit(() => {
-              this.onConfirmEndpoint(which, this.editDraft)
-            })
-
-          // 「确定」「✕」都收成窄按钮：这一行在手机上只有约 320vp，
-          // 两个文字按钮（各约 40vp）会把输入框挤到放不下一个完整地名。
-          Text('确定')
-            .fontSize(TEXT_CAPTION_SMALL)
-            .fontColor(COLOR_TEXT_BRAND_BUTTON)
-            .padding({ left: 6, right: 6, top: 5, bottom: 5 })
-            .backgroundColor(COLOR_BUTTON_BACKGROUND)
-            .borderRadius(SIZE_BUTTON_RADIUS)
-            .margin({ left: 5 })
-            .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
-            .onClick(() => {
-              this.onConfirmEndpoint(which, this.editDraft)
-            })
-
-          Text('✕')
-            .fontSize(SIZE_ICON)
-            .fontColor(COLOR_TEXT_MUTED)
-            .width(SIZE_ICON_TOUCH)
-            .height(SIZE_ICON_TOUCH)
-            .textAlign(TextAlign.Center)
-            .margin({ left: 1 })
-            .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
-            .onClick(() => {
-              this.onCancelEdit()
-            })
-        } else {
-          Text(this.endpointText(which).length > 0
-            ? this.endpointText(which)
-            : (which === 'origin' ? '我的位置' : '未设置'))
-            .fontSize(TEXT_CAPTION_SMALL)
-            .fontColor(this.endpointText(which).length > 0 ? COLOR_TEXT_PRIMARY : COLOR_TEXT_MUTED)
-            .maxLines(1)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
-            .layoutWeight(1)
-            .margin({ left: 8 })
-
-          // 历史入口已移除（2026-11-23）：它跳的是底部「收藏」tab，等于放弃当前规划
-          // 跳去另一个页面，是上下文断裂最严重的一种跳转；而"再去一次"这个真实需求
-          // 已经由「收藏路线」覆盖（存的是折线快照，可直接导航，比历史更强）。
-          // 历史本身仍在「收藏」页的独立分区里，功能不丢，只是不再从终点行绕进去。
-          if (this.canEditEndpoints) {
-            Text('修改')
-              .fontSize(TEXT_CAPTION_SMALL - 1)
-              .fontColor(COLOR_ACCENT)
-              .padding({ left: 10, right: 10, top: 5, bottom: 5 })
-              .backgroundColor(COLOR_BUTTON_BACKGROUND)
-              .borderRadius(SIZE_BUTTON_RADIUS)
-              .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
-              .onClick(() => {
-                this.onEditEndpoint(which)
-              })
-          }
-        }
-      }
-      .width('100%')
-      .alignItems(VerticalAlign.Center)
-      // 固定行高：编辑态与非编辑态一样高，切进切出时下方内容不会上下窜
-      .height(48)
-
-      // 编辑态建议：当前位置 + 历史/常用地点，点一条直接确定
       if (this.editingEnd === which) {
-        Column() {
-          if (which === 'origin') {
-            Row() {
-              Text('◎')
-                .fontSize(SIZE_ICON)
-                .fontColor(COLOR_STATUS_SUCCESS)
-              Text('使用我的位置')
-                .fontSize(TEXT_CAPTION_SMALL)
-                .fontColor(COLOR_TEXT_PRIMARY)
-                .margin({ left: 6 })
-            }
-            .width('100%')
-            .padding({ left: 26, top: 7, bottom: 7 })
-            .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
-            .onClick(() => {
-              this.onUseMyLocation()
-            })
-          }
-
-          if (this.editSuggestions.length > 0) {
-            Divider()
-              .strokeWidth(0.5)
-              .color(COLOR_BORDER_TEXT)
-              .margin({ left: 26 })
-
-            ForEach(this.editSuggestions.slice(0, 4), (s: string) => {
-              Row() {
-                Text('⌕')
-                  .fontSize(SIZE_ICON)
-                  .fontColor(COLOR_TEXT_MUTED)
-                  .margin({ top: -2, right: 6 })
-                Text(s)
-                  .fontSize(TEXT_CAPTION_SMALL)
-                  .fontColor(COLOR_TEXT_PRIMARY)
-                  .maxLines(1)
-                  .textOverflow({ overflow: TextOverflow.Ellipsis })
-                  .layoutWeight(1)
-              }
-              .width('100%')
-              .padding({ left: 26, top: 7, bottom: 7 })
-              .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
-              .onClick(() => {
-                // 先把选中的文字落进草稿，再提交，保证输入框与最终生效值一致
-                this.editDraft = s
-                this.onConfirmEndpoint(which, s)
-              })
-            }, (s: string) => s)
+        TextInput({ text: this.editDraft, placeholder: which === 'origin' ? '输入起点' : '输入终点' })
+          .id('route-input-' + which)
+          .accessibilityText(which === 'origin' ? '起点' : '终点')
+          .fontColor(COLOR_TEXT_PRIMARY).fontSize(TEXT_BODY)
+          .placeholderColor(COLOR_TEXT_MUTED)
+          .backgroundColor(COLOR_ACCENT_FILL)
+          .border({ width: 1, color: COLOR_ACCENT, radius: SIZE_BUTTON_RADIUS })
+          .padding({ left: 10, right: 8, top: 0, bottom: 0 })
+          .layoutWeight(1).height(42)
+          .cancelButton({ style: CancelButtonStyle.INPUT })
+          .enterKeyType(EnterKeyType.Done)
+          .onAppear((): void => { this.focusEndpoint(which) })
+          .onChange((text: string): void => {
+            this.editDraft = text
+            this.onEditTextChange(text)
+          })
+          .onSubmit((): void => { this.onConfirmEndpoint(which, this.editDraft) })
+      } else {
+        Row({ space: 8 }) {
+          Text(this.endpointText(which) || (which === 'origin' ? '我的位置' : '未设置'))
+            .fontSize(TEXT_BODY).fontColor(COLOR_TEXT_PRIMARY)
+            .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+            .layoutWeight(1)
+          if (this.canEditEndpoints && !this.editingEnd) {
+            Text('修改').fontSize(TEXT_CAPTION_SMALL).fontColor(COLOR_ACCENT)
           }
         }
-        .width('100%')
-        .alignItems(HorizontalAlign.Start)
-        .margin({ bottom: 4 })
+        .layoutWeight(1).height(42)
+        .padding({ left: 10, right: 10 })
+        .backgroundColor(COLOR_BUTTON_BACKGROUND)
+        .borderRadius(SIZE_BUTTON_RADIUS)
+        .clickEffect({ level: ClickEffectLevel.LIGHT })
+        .onClick((): void => {
+          if (this.canEditEndpoints) {
+            this.onEditEndpoint(which)
+          }
+        })
       }
     }
-    .alignItems(HorizontalAlign.Start)
-    .width('100%')
+    .width('100%').height(50)
+  }
+
+  @Builder
+  EndpointEditor() {
+    Column() {
+      Row({ space: 12 }) {
+        Text(this.editingEnd === 'origin' ? '修改起点' : '修改终点')
+          .fontSize(TEXT_PAGE_TITLE - 8).fontWeight(FontWeight.Bold)
+          .fontColor(COLOR_TEXT_PRIMARY).layoutWeight(1)
+        Text('取消').fontSize(TEXT_BODY).fontColor(COLOR_TEXT_SECONDARY)
+          .height(SIZE_ICON_TOUCH).padding({ left: 4, right: 4 })
+          .onClick((): void => { this.onCancelEdit() })
+        Text('确定').fontSize(TEXT_BODY).fontWeight(FontWeight.Medium)
+          .fontColor(COLOR_TEXT_ON_COLOR).backgroundColor(COLOR_ACCENT)
+          .height(SIZE_ICON_TOUCH).padding({ left: 14, right: 14 }).borderRadius(20)
+          .onClick((): void => { this.onConfirmEndpoint(this.editingEnd, this.editDraft) })
+      }
+      .height(56).width('100%')
+      this.EndpointRow('origin', '起', COLOR_STATUS_SUCCESS)
+      this.EndpointRow('destination', '终', COLOR_STATUS_ERROR)
+      Divider().strokeWidth(0.5).color(COLOR_DIVIDER).margin({ top: 6 })
+      Scroll() {
+        Column() {
+          if (this.editingEnd === 'origin') {
+            Text('使用我的位置')
+              .fontSize(TEXT_BODY).fontColor(COLOR_ACCENT)
+              .width('100%').height(42).padding({ left: 14 })
+              .onClick((): void => { this.onUseMyLocation() })
+          }
+          if (this.historyItems.length > 0) {
+            SearchHistoryPanel({
+              historyItems: this.historyItems,
+              onRemoveHistory: this.onRemoveHistory,
+              onClearHistory: this.onClearHistory,
+              onPickHistory: (item: SearchHistoryItem): void => {
+                this.editDraft = item.text
+                this.onEditTextChange(item.text)
+                this.onConfirmEndpoint(this.editingEnd, item.text)
+              }
+            })
+          } else {
+            Text(this.editDraft.trim() ? '点击确定，查找输入的地点' : '输入地点名称或地址')
+              .fontSize(TEXT_CAPTION_SMALL).fontColor(COLOR_TEXT_MUTED).margin({ top: 16 })
+          }
+        }.width('100%')
+      }
+      .align(Alignment.Top).layoutWeight(1).width('100%')
+    }
+    .width('100%').height(348).constraintSize({ maxHeight: '92%' })
+    .padding({ left: SPACE_PAGE_PADDING + 4, right: SPACE_PAGE_PADDING + 4, bottom: 6 })
   }
 
   /** 手动添加的点位行（途经点/避让点共用结构，只换图标与文案） */
@@ -942,11 +915,11 @@ export struct RoutePanel {
 
         // 非高峰时段才提示：高峰限行点位此时不计入，直接影响下面的数字口径
         if (!isPeakHoursNow()) {
-          Text('（非高峰，限行点位不计入）')
+          Text('非高峰，忽略高峰限行点')
             .fontSize(TEXT_CAPTION_SMALL - 2)
             .fontColor(COLOR_TEXT_MUTED)
             .layoutWeight(1)
-            .maxLines(1)
+            .maxLines(2)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
         } else {
           Blank()
@@ -1125,41 +1098,7 @@ export struct RoutePanel {
           // 进京证持证状态：决定哪些执法类型还会计入规避计算
           this.PermitStatusRow()
 
-          // 规划结论横幅：只在"有事要说"时出现，即规避失败/降级。
-          //
-          // 【成功态为什么不显示】成功时这条横幅讲的是"已生成规避路线，全程不经过在拍点位"，
-          // 而下方清单结论行（见 PanelBody 的"途经拍摄点比对"）用绿字讲了同一件事，
-          // 两处相隔不到一个方案卡的高度，属于同屏重复。而且横幅原先把"成功"说了两遍
-          // （"规划成功"+"已生成"）。成功是默认预期，不是需要强调的异常——
-          // 绿色结论文案留在清单行承担收尾就够，横幅的视觉重量应该留给失败。
-          //
-          // 【resultText 仍然保留、不裁减】它同时是收藏快照的 summary（RouteSnapshotService）
-          // 和历史列表的副标题（RouteHistoryPage），在这里只是不渲染成功态而已。
-          if (this.resultText !== '' && !this.resultOk) {
-            Row() {
-              Divider()
-                .vertical(true)
-                .strokeWidth(3)
-                .height(16)
-                .color(COLOR_STATUS_WARNING)
-                .margin({ right: 8 })
-
-              Text(this.resultText)
-                .fontSize(TEXT_CAPTION_SMALL)
-                .fontColor(COLOR_STATUS_WARNING)
-                .fontWeight(FontWeight.Medium)
-                .layoutWeight(1)
-                .maxLines(3)
-            }
-            .width('100%')
-            .alignItems(VerticalAlign.Center)
-            .padding({ left: 10, right: 10, top: 8, bottom: 8 })
-            .backgroundColor(COLOR_BUTTON_BACKGROUND)
-            .borderRadius(SIZE_BUTTON_RADIUS)
-            .margin({ top: 8 })
-          }
-
-          // 收藏这条路线：已并入方案卡右上角的 ☆（见 RouteCard）。
+          // 收藏这条路线：已并入全宽方案卡右上角的 ☆（见 RouteOptionCard）。
           // 原来这里是独立一行，占面板 5.8% 高度且语义错位（收藏的是路线，不是规划）。
 
           // searchNote（搜索提前结束）仍留在底部「说明」折叠区：
@@ -1186,268 +1125,19 @@ export struct RoutePanel {
   // 中部：方案列表与比对清单
   // ==============================
 
-  /**
-   * 方案卡：一屏内快速对比几条路线的"时间 / 距离 / 风险"。
-   *
-   * 信息层级（从上到下、从重到轻）：
-   *   1) 时长——最大最粗，选方案第一看的就是它
-   *   2) 风险标签——"无拍摄点/拍摄点 N"决定愿不愿意走这条路
-   *   3) 距离 + 红绿灯 + 限行——补充判断
-   *
-   * 选中态用「左侧 3vp 主色竖条 + 主色细边 + 浅底」三重标记：
-   * 只靠底色时在浅色主题下几乎看不出来（实测），竖条是最稳的视觉锚点。
-   */
-  @Builder
-  RouteCard(route: RoutePlanItem, index: number, selected: boolean) {
-    Column() {
-      // 第一行：时长 + 风险标签 + 选中勾
-      Row() {
-        Text(formatDurationS(route.durationSeconds))
-          .fontSize(TEXT_PAGE_TITLE - 3)
-          .fontWeight(FontWeight.Bold)
-          .fontColor(selected ? COLOR_ACCENT : COLOR_TEXT_PRIMARY)
 
-        Row({ space: 5 }) {
-          // "最快"只给第一条非规避方案：navi 按最优排序，第一条即最快
-          if (index === 0 && !route.isAvoiding) {
-            this.TagChip('最快', COLOR_ACCENT)
-          }
-          if (route.isAvoiding) {
-            this.TagChip('规避路线', COLOR_STATUS_SUCCESS)
-          }
-          // 【不是"无拍摄点"就是"拍摄点 N"，绝不印 -1】
-          // -1 是"还没评估出来"的哨兵值（见 selectedCameraCount）。早先这里走
-          // else 分支直接拼数字，比对没回填时卡片就出现「拍摄点 -1」。
-          // 未评估时宁可不显示这个标签：它不影响用户决策，印出来只会让人困惑。
-          if (this.cardCameraCount(route, index) === 0) {
-            this.TagChip('无拍摄点', COLOR_STATUS_SUCCESS)
-          } else if (this.cardCameraCount(route, index) > 0) {
-            this.TagChip('拍摄点 ' + this.cardCameraCount(route, index), COLOR_STATUS_WARNING)
-          }
-        }
-        .margin({ left: 8 })
-
-        Blank()
-
-        // 收藏这条路线：放在方案卡里而不是独立一行。
-        // 收藏的对象是"这条路线"（存的是折线快照），长在路线卡上语义才对；
-        // 独立成行既占了 5.8% 面板高度，又让人误以为收藏的是"整个规划"。
-        // 已收藏后不再响应点击——取消收藏在收藏页做，这里只表达状态。
-        Row() {
-          Text(this.routeFavorited ? '★' : '☆')
-            .fontSize(SIZE_ICON)
-            .fontColor(this.routeFavorited ? COLOR_STATUS_SUCCESS : COLOR_TEXT_MUTED)
-        }
-        .width(SIZE_ICON_TOUCH)
-        .height(SIZE_ICON_TOUCH)
-        .justifyContent(FlexAlign.Center)
-        .margin({ right: 2 })
-        .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
-        .onClick(() => {
-          if (!this.routeFavorited) {
-            this.onFavoriteRoute()
-          }
-        })
-
-        // 选中标记：实心圆 + 白勾
-        this.SelectedMark(selected)
-      }
-      .width('100%')
-      .alignItems(VerticalAlign.Center)
-
-      // 第二行：距离 · 红绿灯 · 限行（次要信息，弱化处理）
-      Row({ space: 4 }) {
-        Text(formatDistanceM(route.distanceMeters))
-          .fontSize(TEXT_CAPTION_SMALL)
-          .fontColor(COLOR_TEXT_SECONDARY)
-
-        Text('·')
-          .fontSize(TEXT_CAPTION_SMALL)
-          .fontColor(COLOR_TEXT_MUTED)
-
-        Text('红绿灯 ' + (route.trafficLightCount >= 0
-          ? route.trafficLightCount : '未知'))
-          .fontSize(TEXT_CAPTION_SMALL)
-          .fontColor(COLOR_TEXT_MUTED)
-
-        if (route.destinationRestricted) {
-          Text('·')
-            .fontSize(TEXT_CAPTION_SMALL)
-            .fontColor(COLOR_TEXT_MUTED)
-          Text('目的地限行')
-            .fontSize(TEXT_CAPTION_SMALL)
-            .fontColor(COLOR_STATUS_WARNING)
-        }
-
-        Blank()
-
-        Text(this.routeName(route, index))
-          .fontSize(TEXT_CAPTION_SMALL - 1)
-          .fontColor(COLOR_TEXT_MUTED)
-      }
-      .width('100%')
-      .alignItems(VerticalAlign.Center)
-      .margin({ top: 5 })
-    }
-    .padding({ left: 12, right: 12, top: 10, bottom: 10 })
-    .borderRadius(SIZE_BUTTON_RADIUS + 2)
-    .backgroundColor(selected ? COLOR_BUTTON_BACKGROUND : Color.Transparent)
-    // 分边边框：选中时左侧 3vp 主色竖条（视觉锚点）+ 四周 1vp 主色细边；
-    // 未选中时左侧同样留 3vp 但用极淡的边框色，保证两种状态宽度一致不跳动。
-    .border({
-      width: {
-        left: 3,
-        top: selected ? 1 : 0.5,
-        right: selected ? 1 : 0.5,
-        bottom: selected ? 1 : 0.5
-      },
-      color: {
-        left: selected ? COLOR_ACCENT : COLOR_BORDER_TEXT,
-        top: selected ? COLOR_ACCENT : COLOR_BORDER_TEXT,
-        right: selected ? COLOR_ACCENT : COLOR_BORDER_TEXT,
-        bottom: selected ? COLOR_ACCENT : COLOR_BORDER_TEXT
-      },
-      radius: SIZE_BUTTON_RADIUS + 2
-    })
-    .margin({ top: index === 0 ? 2 : 0, bottom: 8 })
-    .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
-    .onClick(() => {
-      if (index !== this.selectedIndex) {
-        this.onSelectRoute(index)
-      }
-    })
-  }
-
-  /**
-   * 方案卡选中标记：实心圆 + 白勾（未选中时只留空心圆框）。
-   *
-   * 【为什么不再用 Text('✓') 自己当圆】字号和圆一样大（都是 SIZE_ICON）时，
-   * 字形的行高与基线偏移会把勾挤出圆外，再叠上 1vp 边框只会更偏。
-   * 改成固定尺寸的圆形容器 + 居中的矢量勾，和 MinePage 协议勾选框同一写法。
-   */
-  @Builder
-  SelectedMark(selected: boolean) {
-    Row() {
-      if (selected) {
-        SymbolGlyph($r('sys.symbol.checkmark'))
-          .fontSize(14)
-          .fontWeight(FontWeight.Bold)
-          .fontColor([COLOR_TEXT_ON_COLOR])
-      }
-    }
-    .width(SIZE_ICON)
-    .height(SIZE_ICON)
-    .borderRadius(SIZE_ICON / 2)
-    .backgroundColor(selected ? COLOR_ACCENT : Color.Transparent)
-    .border({
-      width: 1,
-      color: selected ? COLOR_ACCENT : COLOR_BORDER_TEXT
-    })
-    .justifyContent(FlexAlign.Center)
-    .alignItems(VerticalAlign.Center)
-    .flexShrink(0)
-  }
-
-  /**
-   * 并排方案卡（宽度约半屏）：两条成功路线对比时用。
-   *
-   * 窄卡片放不下"时长 + 标签"横排，改成纵向堆叠：
-   *   时长（大字）→ 距离 → 风险标签
-   * 标签用短文案（"无拍摄点"→"无拍摄点"已是最短；"规避路线"→"规避"）。
-   */
-  @Builder
-  RouteCardCompact(route: RoutePlanItem, index: number, selected: boolean) {
-    Column() {
-      // 时长 + 选中勾
-      Row() {
-        Text(formatDurationS(route.durationSeconds))
-          .fontSize(TEXT_PAGE_TITLE - 6)
-          .fontWeight(FontWeight.Bold)
-          .fontColor(selected ? COLOR_ACCENT : COLOR_TEXT_PRIMARY)
-          .layoutWeight(1)
-          .maxLines(1)
-          .textOverflow({ overflow: TextOverflow.Ellipsis })
-
-        this.SelectedMark(selected)
-      }
-      .width('100%')
-      .alignItems(VerticalAlign.Center)
-
-      // 距离
-      Text(formatDistanceM(route.distanceMeters))
-        .fontSize(TEXT_CAPTION_SMALL)
-        .fontColor(COLOR_TEXT_SECONDARY)
-        .width('100%')
-        .maxLines(1)
-        .margin({ top: 3 })
-
-      // 风险标签（窄卡只放一个最关键的）
-      Row({ space: 4 }) {
-        if (this.cardCameraCount(route, index) === 0) {
-          this.TagChip(route.isAvoiding ? '规避·无拍摄点' : '无拍摄点', COLOR_STATUS_SUCCESS)
-        } else if (this.cardCameraCount(route, index) > 0) {
-          this.TagChip('拍摄点 ' + this.cardCameraCount(route, index), COLOR_STATUS_WARNING)
-        } else if (route.isAvoiding) {
-          // 未评估出点位数时，至少把"这是规避路线"这个确定信息显示出来
-          this.TagChip('规避', COLOR_STATUS_SUCCESS)
-        }
-        Blank()
-      }
-      .width('100%')
-      .margin({ top: 5 })
-    }
-    .padding({ left: 10, right: 10, top: 9, bottom: 9 })
-    .borderRadius(SIZE_BUTTON_RADIUS + 2)
-    .backgroundColor(selected ? COLOR_BUTTON_BACKGROUND : Color.Transparent)
-    .border({
-      width: {
-        left: 3,
-        top: selected ? 1 : 0.5,
-        right: selected ? 1 : 0.5,
-        bottom: selected ? 1 : 0.5
-      },
-      color: {
-        left: selected ? COLOR_ACCENT : COLOR_BORDER_TEXT,
-        top: selected ? COLOR_ACCENT : COLOR_BORDER_TEXT,
-        right: selected ? COLOR_ACCENT : COLOR_BORDER_TEXT,
-        bottom: selected ? COLOR_ACCENT : COLOR_BORDER_TEXT
-      },
-      radius: SIZE_BUTTON_RADIUS + 2
-    })
-    .onClick(() => {
-      if (index !== this.selectedIndex) {
-        this.onSelectRoute(index)
-      }
-    })
-  }
 
   /** 清单单行：名称 / 执法类型（含"停拍""待确认"标注）/ 距路线距离 */
   @Builder
   CameraListRow(item: MatchedCamera) {
-    Row() {
-      Text(item.data.title)
-        .fontSize(TEXT_CAPTION_SMALL - 1)
-        .fontColor(COLOR_TEXT_PRIMARY)
-        .maxLines(1)
-        .textOverflow({ overflow: TextOverflow.Ellipsis })
-        .layoutWeight(1)
-
-      Text(this.cameraTypeText(item)
-        + (item.data.pointStatus === CameraPointStatus.INACTIVE ? '（停拍）'
-          : (item.data.pointStatus === CameraPointStatus.UNCERTAIN ? '（待确认）' : '')))
-        .fontSize(TEXT_CAPTION_SMALL - 1)
-        .fontColor(item.data.pointStatus !== undefined
-          && item.data.pointStatus === CameraPointStatus.INACTIVE
-            ? COLOR_CAMERA_STOPPED : COLOR_STATUS_WARNING)
-        .margin({ left: 8 })
-
-      Text('距路线 ' + Math.round(item.distanceMeters) + '米')
-        .fontSize(TEXT_CAPTION_SMALL - 1)
-        .fontColor(COLOR_TEXT_MUTED)
-        .margin({ left: 8 })
-    }
-    .width('100%')
-    .padding({ top: 5, bottom: 5 })
+    RouteCameraListRow({
+      title: item.data.title,
+      typeText: this.cameraTypeText(item),
+      distanceMeters: item.distanceMeters,
+      pointStatus: item.data.pointStatus === undefined
+        ? CameraPointStatus.ACTIVE : item.data.pointStatus,
+      onSelect: () => this.onSelectCamera(item)
+    })
   }
 
   /** 当前选中方案"还会被拍到"的点位数；-1 表示尚未评估 */
@@ -1455,39 +1145,16 @@ export struct RoutePanel {
     if (this.selectedIndex < 0 || this.selectedIndex >= this.routes.length) {
       return -1
     }
-    // 【口径统一】以前这里返回 cameraCount（规划器自己的过滤结果），而下面清单
-    // 头部用的是 unresolvedCameras().length（本面板 isCameraActive 口径），
-    // 同一屏并列出现「拍摄点 13」和「未能避开 14 个」——差 1 个，因为规划器
-    // 和 Panel 的点位过滤规则不完全一致（停拍/背向判定细节有出入）。
-    // 用户只关心"还会不会被拍、几个"，不关心两套算法怎么差出来的，
-    // 所以面板内一律以 unresolvedCameras() 为准，cameraCount 只留给
-    // displayRoutes() 做"成功/失败"分类（那里要的是每个方案各自的结果）。
-    //
-    // 【-1 不伪装成 0】matchedCameras 为空有两种含义：点位池还没建好（规划刚结束、
-    // 比对未回填），或这条路线 150 米内确实一个设备都没有。早先代码统一退回
-    // cameraCount，于是出现「卡片显示 拍摄点 -1、下面清单显示 未能避开 6 个」
-    // 的同屏矛盾（真机实测复现）。
-    // 现在如实区分：cameraCount>=0 说明规划器已评估过，可以直接用；
-    // 只有 -1（未评估）才返回 -1，由展示层跳过这个标签而不是把 -1 印出来。
-    // 配套修复：ForEach 的 key 里编入了本方法的结果，见 displayRoutes 的两处 key——
-    // 否则 @Builder 按值传参 + key 不变会让卡片节点停留在首次渲染的旧值上。
-    if (this.matchedCameras.length === 0) {
-      return this.routes[this.selectedIndex].cameraCount
-    }
-    return this.unresolvedCameras().length
+    // 卡片与清单来自同一次 summarizeRoute，不再根据是否选中切换判定口径。
+    return this.routes[this.selectedIndex].cameraCount
   }
 
   /**
    * 方案卡上的风险点位数；-1 表示"还没评估出来"，调用方应跳过该标签。
    *
-   * 选中方案用明细口径（与清单头部一致）；未选中的方案没有对应的 matchedCameras，
-   * 只能退回它自己的 cameraCount——两张卡的数字可能来自不同算法，但这是原样呈现
-   * 各自方案的评估结论，不比"同屏两个口径打架"更糟。
+   * 所有方案都使用同一判定入口预计算的计数。
    */
   private cardCameraCount(route: RoutePlanItem, index: number): number {
-    if (index === this.selectedIndex) {
-      return this.selectedCameraCount()
-    }
     return route.cameraCount
   }
 
@@ -1495,6 +1162,10 @@ export struct RoutePanel {
   PanelBody() {
     Scroll() {
       Column() {
+        // 长提示随方案滚动，避免大字号下固定头部挤掉底部导航按钮。
+        if (!this.loading && !this.awaitingConfirm && this.resultText !== '' && !this.resultOk) {
+          RouteFailureBanner({ text: this.resultText })
+        }
         if (this.awaitingConfirm) {
           // 等待确认：只给一句提示，方案列表/loading/错误都让位
           Text('点击下方按钮开始规划路线')
@@ -1527,7 +1198,7 @@ export struct RoutePanel {
             .fontSize(TEXT_CAPTION_SMALL - 2)
             .fontColor(COLOR_TEXT_MUTED)
             .width('100%')
-            .margin({ top: 4, left: 21 })
+            .padding({ left: 21 }).margin({ top: 4 })
         } else if (this.message !== '') {
           Text(this.message)
             .fontSize(TEXT_CAPTION_SMALL)
@@ -1550,7 +1221,15 @@ export struct RoutePanel {
             Row({ space: 8 }) {
               ForEach(this.displayRoutes(), (item: DisplayRoute) => {
                 Column() {
-                  this.RouteCardCompact(item.route, item.index, item.index === this.selectedIndex)
+                  RouteOptionCard({
+                    route: item.route,
+                    index: item.index,
+                    selected: item.index === this.selectedIndex,
+                    compact: true,
+                    routeName: this.routeName(item.route, item.index),
+                    cameraCount: this.cardCameraCount(item.route, item.index),
+                    onSelectRoute: (index: number) => this.onSelectRoute(index)
+                  })
                 }
                 .layoutWeight(1)
                 // key 必须带选中态：ForEach 对已存在的 key **不会重新执行 itemGenerator**，
@@ -1567,7 +1246,16 @@ export struct RoutePanel {
             .alignItems(VerticalAlign.Top)
           } else {
             ForEach(this.displayRoutes(), (item: DisplayRoute) => {
-              this.RouteCard(item.route, item.index, item.index === this.selectedIndex)
+              RouteOptionCard({
+                route: item.route,
+                index: item.index,
+                selected: item.index === this.selectedIndex,
+                routeName: this.routeName(item.route, item.index),
+                cameraCount: this.cardCameraCount(item.route, item.index),
+                routeFavorited: this.routeFavorited,
+                onSelectRoute: (index: number) => this.onSelectRoute(index),
+                onFavoriteRoute: () => this.onFavoriteRoute()
+              })
             }, (item: DisplayRoute): string => 'one-' + item.index + '-'
               + item.route.distanceMeters + '-' + item.route.durationSeconds
               + '-' + this.cardCameraCount(item.route, item.index)
@@ -1577,18 +1265,8 @@ export struct RoutePanel {
           // 红绿灯 / 目的地限行已并入每张方案卡的第二行：
           // 放在卡片外只能显示"主选方案"的，切换方案时信息对不上；进卡片后每条路线各自展示。
 
-          // 途经拍摄点比对
-          //
-          // 【为什么成功方案不列明细】matchedCameras 是"150 米内"的全部点位（含背向、
-          // 含停拍），而卡片上的 cameraCount 是判过方向的"真会被拍到"数量。
-          // 成功方案（cameraCount=0）下这两个数天然对不上：卡片说"无拍摄点"，
-          // 下面却列着十几条"（背向）"设备——用户会问"都成功了还列这些干嘛"。
-          // 所以成功方案只给一句结论，把"附近有设备但拍不到"这层信息压进括号里，
-          // 明细只在真正有风险（cameraCount>0）时才展开。
-          // 【成功方案不列明细】matchedCameras 已按同源判定过滤，成功方案（cameraCount=0）
-          // 下它本身就是空或只剩停拍点位——都不该列给用户看：
-          // 卡片说"无拍摄点"、下面却列着十几条设备，用户只会问"都成功了还列这些干嘛"。
-          // 所以成功方案只给一句结论，附近有设备这层信息压进括号里。
+          // 计数与清单来自同一次判定；只有已完成核对且为 0 才显示无在拍点位。
+          // 清单缺失或未核对时明确提示，不能把空数组当作“无拍摄点”。
           Column() {
             if (this.selectedCameraCount() === 0) {
               Row({ space: 5 }) {
@@ -1607,7 +1285,8 @@ export struct RoutePanel {
               .width('100%')
               .alignItems(VerticalAlign.Center)
             } else if (this.matchedCameras.length === 0) {
-              Text('途经拍摄点：无（所选路线 ' + ROUTE_CAMERA_THRESHOLD_M + ' 米范围内未发现内置拍摄点位）')
+              Text(this.selectedCameraCount() < 0 ? '拍摄点位尚未完成核对，请重新规划'
+                : '当前路线有 ' + this.selectedCameraCount() + ' 处在拍点位，明细暂不可用，请重新规划')
                 .fontSize(TEXT_CAPTION_SMALL - 1)
                 .fontColor(COLOR_TEXT_MUTED)
                 .width('100%')
@@ -1911,18 +1590,20 @@ export struct RoutePanel {
   build() {
     if (this.visible) {
       Column() {
-        this.PanelHeader()
-        // 方案区/按钮区始终渲染：收起档靠 maxHeight + clip 把它们裁到可视区外。
-        // 不用 if 条件渲染——那样切换档位时内容会瞬间消失/出现，抽屉动画直接断掉。
-        this.PanelBody()
-        this.PanelFooter()
+        if (this.editingEnd) {
+          this.EndpointEditor()
+        } else {
+          this.PanelHeader()
+          this.PanelBody()
+          this.PanelFooter()
+        }
       }
       .width('100%')
       // 【高度 = 内容自适应，上限钉死在当前档比例】
       // 钉死 height 会让 Scroll(layoutWeight=1) 吃掉头/底之外的全部剩余空间——
       // 内容少时按钮上方留白，内容多时头部被顶出屏。改用 maxHeight：
       // 内容少时面板贴合内容（无留白），内容多时在滚动区内滚动，头/底永远钉在原位。
-      .constraintSize({ maxHeight: this.panelMaxHeightVp })
+      .constraintSize({ maxHeight: this.editingEnd ? '100%' : this.panelMaxHeightVp })
       .backgroundColor(COLOR_PANEL_BACKGROUND)
       .borderRadius({ topLeft: SIZE_CARD_RADIUS + 6, topRight: SIZE_CARD_RADIUS + 6 })
       .clip(true)

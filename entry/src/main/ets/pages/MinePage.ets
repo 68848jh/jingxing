@@ -19,6 +19,7 @@ import { common } from '@kit.AbilityKit'
 import { BusinessError, pasteboard } from '@kit.BasicServicesKit'
 import { hilog } from '@kit.PerformanceAnalysisKit'
 import { PageHeader } from '../components/PageHeader'
+import { usageAnalytics, UsageAction } from '../services/UsageAnalytics'
 import { SettingItem } from '../components/SettingItem'
 import { REMOTE_CONFIG_VERSION_KEY, remoteConfigService } from '../services/RemoteConfigService'
 import {
@@ -491,6 +492,8 @@ export struct MinePage {
     }
     this.getUIContext().getRouter().pushUrl({
       url: 'pages/PermitApplyPage'
+    }).then((): void => {
+      usageAnalytics.record(UsageAction.PERMIT)
     }).catch((err: BusinessError) => {
       hilog.error(0x0001, 'MinePage', 'Failed to open permit page: %{public}s', JSON.stringify(err))
     })
@@ -644,7 +647,7 @@ export struct MinePage {
             this.AvatarBadge()
 
             Column() {
-              // 名称行：昵称 + 身份标签 + 完善资料入口
+              // 名称行：昵称 + 身份标签
               Row({ space: 8 }) {
                 Text(this.userTitle())
                   .fontSize(TEXT_CARD_TITLE + 2)
@@ -657,21 +660,21 @@ export struct MinePage {
                 if (this.hwAccountLoggedIn) {
                   this.IdentityBadge('华为账号', COLOR_ACCENT, true)
                 }
-
-                // 没拿到头像时才给「完善」入口：已有头像的用户不需要再看到这个按钮
-                if (this.hwAccountLoggedIn && this.hwAvatarUrl.length === 0) {
-                  Text(this.profileLoading ? '授权中…' : '完善资料')
-                    .fontSize(TEXT_NAV)
-                    .fontColor(COLOR_ACCENT)
-                    .padding({ left: 6, right: 6, top: 4, bottom: 4 })
-                    .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
-                    .onClick(() => {
-                      this.requestProfile()
-                    })
-                }
               }
               .width('100%')
               .alignItems(VerticalAlign.Center)
+
+              // 没拿到头像时才给「完善」入口：已有头像的用户不需要再看到这个按钮
+              if (this.hwAccountLoggedIn && this.hwAvatarUrl.length === 0) {
+                Text(this.profileLoading ? '授权中…' : '完善资料')
+                  .fontSize(TEXT_NAV)
+                  .fontColor(COLOR_ACCENT)
+                  .padding({ left: 0, right: 6, top: 4, bottom: 4 })
+                  .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+                  .onClick(() => {
+                    this.requestProfile()
+                  })
+              }
 
               Text(this.userSubtitle())
                 .fontSize(TEXT_CAPTION_SMALL)
@@ -1012,7 +1015,7 @@ export struct MinePage {
 
           SettingItem({
             title: '设置',
-            description: '数据、反馈与关于',
+            description: '显示、数据、反馈与关于',
             icon: $r('sys.symbol.gearshape'),
             onItemClick: (): void => {
               this.openSettingsMenu()

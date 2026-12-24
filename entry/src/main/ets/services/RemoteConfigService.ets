@@ -163,6 +163,8 @@ export interface RemoteShotConfig {
 
 export interface RemotePermitConfig {
   enabled: boolean
+  historyEnabled: boolean
+  historyFilterEnabled: boolean
 }
 
 export interface RemoteRewardConfig {
@@ -184,6 +186,7 @@ export interface RemoteNoticeConfig {
 }
 
 export interface RemoteConfigData {
+  analytics: RemoteAnalyticsConfig
   /** 这份配置内容自身的版本号，仅用于日志与追溯，不参与任何判定 */
   configVersion: number
   ttlSeconds: number
@@ -215,8 +218,13 @@ function cloneFeedbackTypes(src: Array<FeedbackType>): Array<FeedbackType> {
   return out
 }
 
+export interface RemoteAnalyticsConfig {
+  enabled: boolean
+}
+
 function buildDefaultConfig(): RemoteConfigData {
   return {
+    analytics: { enabled: false },
     configVersion: 0,
     ttlSeconds: DEFAULT_TTL_SECONDS,
     community: {
@@ -246,7 +254,9 @@ function buildDefaultConfig(): RemoteConfigData {
       // 【默认关闭】进京证是版本闸门控制的功能：没拉到远程配置前一律不展示，
       // 拉到后由 permit 区块（enabled + minVersionCode）决定是否开放。
       // 默认 true 会让 1.0.1（闸门 min=1.1.0）在拉取完成前先闪出入口。
-      enabled: false
+      enabled: false,
+      historyEnabled: true,
+      historyFilterEnabled: false
     },
     reward: {
       enabled: false
@@ -490,6 +500,10 @@ export class RemoteConfigService {
     return this.current
   }
 
+  isAnalyticsEnabled(): boolean {
+    return this.current.analytics.enabled
+  }
+
   /** 读取并合并反馈类型文案 */
   feedbackTypeLabel(key: string): string {
     const types: Array<FeedbackType> = this.current.feedback.types
@@ -509,6 +523,14 @@ export class RemoteConfigService {
   /** 「我的」页进京证菜单及自动续办是否启用 */
   isPermitEnabled(): boolean {
     return this.current.permit.enabled
+  }
+
+  isPermitHistoryEnabled(): boolean {
+    return this.isPermitEnabled() && this.current.permit.historyEnabled
+  }
+
+  isPermitHistoryFilterEnabled(): boolean {
+    return this.isPermitHistoryEnabled() && this.current.permit.historyFilterEnabled
   }
 
   /** 设置页「打赏」入口是否启用 */
@@ -880,6 +902,8 @@ export class RemoteConfigService {
       this.sectionOf(root['update'], 'update', off, offBlock('baseUrl', ''))
     const shotSec: Record<string, Object> | null =
       this.sectionOf(root['shot'], 'shot', off, offBlock('enabled', false))
+    const analyticsSec: Record<string, Object> | null =
+      this.sectionOf(root['analytics'], 'analytics', off)
     const permitSec: Record<string, Object> | null =
       this.sectionOf(root['permit'], 'permit', off, offBlock('enabled', false))
     const rewardSec: Record<string, Object> | null =
@@ -931,6 +955,7 @@ export class RemoteConfigService {
 
     return {
       configVersion: configVersion,
+      analytics: { enabled: analyticsSec !== null && analyticsSec['enabled'] === true },
       ttlSeconds: ttlSeconds,
       community: {
         qqGroupNumber: communitySec !== null
@@ -983,8 +1008,10 @@ export class RemoteConfigService {
       },
       permit: {
         enabled: permitSec !== null
-          ? readBool(permitSec.enabled, def.permit.enabled)
-          : def.permit.enabled
+          ? readBool(permitSec['enabled'], def.permit.enabled)
+          : def.permit.enabled,
+        historyEnabled: permitSec !== null ? readBool(permitSec['historyEnabled'], true) : true,
+        historyFilterEnabled: permitSec !== null ? readBool(permitSec['historyFilterEnabled'], false) : false
       },
       reward: {
         enabled: rewardSec !== null

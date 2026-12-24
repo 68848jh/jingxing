@@ -1,15 +1,7 @@
 /**
  * 京行 - 设置页
  *
- * 结构：应用卡（是谁 + 版本）→ 地图组（默认地图二选一）→ 三组设置行 → 页脚（备案号 + 版权）。
- *
- * 【地图组为什么排最前】它是唯一会改变"算出来的路线"的设置，
- * 其余三组全是说明与反馈。放在关于/协议后面等于藏起来。
- *
- * 【为什么收成三组】原来「关于 / 数据 / 反馈 / 支持作者」四组七个入口，
- * 每行还带一句描述，一屏塞不下，用户要先读七句话才知道自己在找什么。
- * 现在按"要动数据 / 想说话 / 想了解"三件事分组，每行只有标题。
- *
+ * 应用卡与显示设置常驻，其余入口按配置分组展示。
  * 进京证授权管理单独成组：退出前确认，关闭自动续办并清除本机凭证与固定行程。
  *
  * 【隐私政策也是本地正文】与用户协议共用 SettingPage，不再依赖 AGC 协议服务，
@@ -30,6 +22,8 @@ import { cameraDataUpdater, CameraUpdateResult, describeAddedPoints } from '../s
 import { HdsNavigation, HdsNavigationTitleMode } from '@kit.UIDesignKit'
 import { SettingItem } from '../components/SettingItem'
 import { bjzSessionService, BjzSessionState } from '../services/BjzSessionService'
+import { fontScaleService } from '../services/FontScaleService'
+import { usageAnalytics, UsageAction } from '../services/UsageAnalytics'
 import { bjzRenewService } from '../services/BjzRenewService'
 import {
   COLOR_ACCENT,
@@ -111,6 +105,44 @@ function updateMessage(result: CameraUpdateResult): string {
 @Entry
 @Component
 struct SettingsMenuPage {
+  @State private largeFont: boolean = fontScaleService.enabled
+
+  private changeFont(enabled: boolean): void {
+    if (enabled === this.largeFont) {
+      return
+    }
+    this.largeFont = enabled
+    if (!fontScaleService.setEnabled(enabled)) {
+      this.largeFont = fontScaleService.enabled
+      this.toast('字号设置失败，请重试')
+    } else if (enabled) {
+      usageAnalytics.record(UsageAction.LARGE_FONT)
+    }
+  }
+
+  @Builder
+  DisplaySettings() {
+    Text('显示')
+      .fontSize(TEXT_CAPTION_SMALL).fontColor(COLOR_TEXT_MUTED).letterSpacing(1)
+      .width('100%').padding({ left: 4 }).margin({ bottom: 8 })
+    Row({ space: 12 }) {
+      Text('Aa')
+        .fontSize('18vp').fontWeight(FontWeight.Medium).fontColor(COLOR_ACCENT)
+        .width(SIZE_ICON_TOUCH).height(SIZE_ICON_TOUCH).textAlign(TextAlign.Center)
+        .backgroundColor(COLOR_ACCENT_FILL).borderRadius(SIZE_BUTTON_RADIUS)
+      Text('大字体模式')
+        .fontSize(TEXT_BODY).fontColor(COLOR_TEXT_PRIMARY).layoutWeight(1)
+      Toggle({ type: ToggleType.Switch, isOn: this.largeFont })
+        .accessibilityText('大字体模式')
+        .selectedColor(COLOR_ACCENT)
+        .onChange((enabled: boolean): void => { this.changeFont(enabled) })
+    }
+    .width('100%').padding({ left: 14, right: 12, top: 8, bottom: 8 })
+    .backgroundColor(COLOR_CARD_BACKGROUND).borderRadius(SIZE_CARD_RADIUS)
+    .margin({ bottom: SPACE_SECTION })
+    .onClick((): void => { this.changeFont(!this.largeFont) })
+  }
+
   /** 解析后的分组缓存，随远程配置版本变化重建 */
   private groupCache: ResolvedGroup[] = []
   private groupCacheVersion: number = -1
@@ -385,6 +417,7 @@ struct SettingsMenuPage {
         Scroll(this.pageScroller) {
           Column() {
             this.AppCard()
+            this.DisplaySettings()
 
             // 分组渲染：小标题 + 一张卡片。分组数据在 resolvedGroups 里一次算好。
             ForEach(this.resolvedGroups(), (group: ResolvedGroup) => {

@@ -40,6 +40,7 @@ export function stopNavTracking(page: NavActionHost, backToRoute: boolean): void
   }
   if (backToRoute && page.routeItems.length > 0) {
     page.routePanelVisible = true
+    page.routePanelCollapsed = false
     page.applyRouteSelection(false, page.routePlanSeq).catch((err: Object): void => {
       log.e('restore route view after nav threw: ' + String(err))
     })

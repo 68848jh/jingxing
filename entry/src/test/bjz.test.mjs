@@ -87,6 +87,7 @@ function pageHarness(overrides = {}) {
     .replace('struct PermitApplyPage', 'class PermitApplyPage').replace(/@(State|StorageProp|Watch)(\([^)]*\))? /g, '')
   const js = stripTypeScriptTypes(fields + '}', { mode: 'transform' })
   const page = runInNewContext(js + '\nnew PermitApplyPage()', {
+    remoteConfigService: { isPermitHistoryEnabled: () => true, isPermitHistoryFilterEnabled: () => false },
     ...h, ...overrides, webview: { WebviewController: class {} }, extractSsoToken: () => 'unused',
     Scroller: class {}
   })
@@ -568,4 +569,51 @@ test('apply payload carries rylx (港澳台) and empty dabh', async () => {
     { name: '张三', licenseNo: 'L', fileNo: 'F', foreignPerson: 'yes' },
     { ...trip, applyDate: date(1), foreignPerson: 'yes' }, date(1))
   assert.equal(payloadYes.rylx, '1')
+})
+
+test('permit history isolates vehicles, merges duplicates, sorts valid dates first without new requests', () => {
+  const { permitHistory, car, mock } = harness()
+  const vehicle = car(1)
+  const a = { ...vehicle, applyId: '1', effectiveTime: '2026-01-01' }
+  const b = { ...a, applyId: '2', effectiveTime: '2026-12-01' }
+  const rows = [a, { ...a, hphm: 'other' }, b, { ...a, vId: 'other' }, { ...a },
+    { ...a, applyId: '3', effectiveTime: '' }]
+  assert.deepEqual(Array.from(permitHistory(rows, vehicle), p => p.applyId), ['2', '1', '3'])
+  assert.equal(rows.length, 6)
+  assert.equal(mock.requests.length, 0)
+})
+
+test('permit type filters isolate vehicles and retain unknown permits in all records', () => {
+  const { permitHistory, BjzPermitType: type, car, mock } = harness()
+  const vehicle = car(1)
+  const rows = [type.INNER, type.OUTER, type.UNKNOWN].map(permitType =>
+    ({ ...vehicle, permitType, effectiveTime: '2026-12-20' }))
+  rows.push({ ...rows[0], vId: 'other' })
+  assert.equal(permitHistory(rows, vehicle).length, 3)
+  for (const kind of [type.INNER, type.OUTER]) {
+    assert.deepEqual(Array.from(permitHistory(rows, vehicle, kind), r => r.permitType), [kind])
+  }
+  assert.equal(mock.requests.length, 0)
+})
+
+test('remote rollback clears a stale type and collapses hidden history', () => {
+  let enabled = true, filter = true
+  const { page, source, BjzPermitType } = pageHarness({ remoteConfigService: {
+    isPermitHistoryEnabled: () => enabled, isPermitHistoryFilterEnabled: () => filter
+  } })
+  const start = source.indexOf('  private refreshHistoryConfig()')
+  const body = source.slice(start, source.indexOf('  @Builder', start))
+  const refresh = runInNewContext(stripTypeScriptTypes('class Page {' + body + '} Page.prototype.refreshHistoryConfig',
+    { mode: 'transform' }), { remoteConfigService: {
+    isPermitHistoryEnabled: () => enabled, isPermitHistoryFilterEnabled: () => filter
+  } })
+  page.historyType = BjzPermitType.INNER
+  page.expandedHistory = 'vehicle'
+  filter = false
+  refresh.call(page)
+  assert.equal(page.historyType, undefined)
+  assert.equal(page.expandedHistory, 'vehicle')
+  enabled = false
+  refresh.call(page)
+  assert.equal(page.expandedHistory, '')
 })

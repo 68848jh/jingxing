@@ -854,13 +854,17 @@ export struct MarkerInfoCard {
           .margin({ left: 8 })
       }
 
-      Blank()
-
-      Text(this.data.subtitle)
-        .fontSize(TEXT_CAPTION_SMALL - 1)
-        .fontColor(COLOR_TEXT_MUTED)
-        .maxLines(1)
-        .textOverflow({ overflow: TextOverflow.Ellipsis })
+      // 收藏点可能把同一段文字同时用作副标题和描述，只在下方完整展示一次。
+      if (this.data.subtitle !== '' && this.data.subtitle !== this.data.description) {
+        Text(this.data.subtitle)
+          .layoutWeight(1)
+          .margin({ left: 8 })
+          .textAlign(TextAlign.End)
+          .fontSize(TEXT_CAPTION_SMALL - 1)
+          .fontColor(COLOR_TEXT_MUTED)
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+      }
     }
     .width('100%')
     .margin({ top: 8 })

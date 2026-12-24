@@ -16,9 +16,7 @@ import { FavoritesPage } from './FavoritesPage'
 import { MinePage } from './MinePage'
 import {
   DividerMode,
-  HdsAnimationMode,
   HdsTabs,
-  HdsTabsController,
   HdsTabsFloatingStyle,
   hdsMaterial
 } from '@kit.UIDesignKit'
@@ -45,6 +43,7 @@ import { routeSnapshotService } from '../services/RouteSnapshotService'
 import { onboardingTipService } from '../services/OnboardingTipService'
 import { huaweiAccountService } from '../services/HuaweiAccountService'
 import { remoteConfigService } from '../services/RemoteConfigService'
+import { usageAnalytics } from '../services/UsageAnalytics'
 import {
   cameraDataUpdater,
   CameraUpdateResult,
@@ -71,7 +70,6 @@ const FLOATING_STYLE: HdsTabsFloatingStyle = {
 @Entry
 @Component
 struct Index {
-  @State searchText: string = ''
   /**
    * 当前选中 Tab 下标。
    *
@@ -79,11 +77,9 @@ struct Index {
    * AppStorage.setOrCreate('selectedTab', 0) 主动切回地图页——
    * 例如收藏页点击"定位/路线/导航"时。Props 单项传递做不到这种"子页反向控制"。
    */
-  @StorageLink('selectedTab') @Watch('syncFloatingBarVisibility') selectedTab: number = TAB_MAP
+  @StorageLink('selectedTab') selectedTab: number = TAB_MAP
   /** 地图页底部抽屉（路线规划 / 导航面板）展开时自动收起悬浮底栏，避免遮挡面板底部按钮 */
-  @StorageProp('mapBottomSheetActive') @Watch('syncFloatingBarVisibility') mapBottomSheetActive: boolean = false
-  private tabsController: HdsTabsController = new HdsTabsController()
-  private tabBarHidden: boolean = false
+  @StorageProp('mapBottomSheetActive') mapBottomSheetActive: boolean = false
   /** 次级 Tab 首次访问才创建，之后继续保活。 */
   @State private favoritesVisited: boolean = false
   @State private mineVisited: boolean = false
@@ -216,6 +212,7 @@ struct Index {
         return false
       })
       .then((): Promise<CameraUpdateResult> => {
+        usageAnalytics.foreground(ctx)
         cameraDataUpdater.init(ctx)
         return cameraDataUpdater.check()
       })
@@ -280,27 +277,9 @@ struct Index {
     })
   }
 
-  private syncFloatingBarVisibility(): void {
-    const shouldHide: boolean = this.selectedTab === TAB_MAP && this.mapBottomSheetActive
-    if (shouldHide === this.tabBarHidden) {
-      return
-    }
-    this.tabBarHidden = shouldHide
-    if (shouldHide) {
-      this.tabsController.applyHideAnimation(HdsAnimationMode.CLICK_ANIMATION)
-    } else {
-      this.tabsController.applyShowAnimation(HdsAnimationMode.CLICK_ANIMATION)
-    }
-  }
-
   private switchTab(index: number): void {
     if (index === this.selectedTab) {
       return
-    }
-    // 离开地图页时清空关键词：搜索词是地图页内部状态（点位检索），
-    // 收藏/我的页用不到；留着会让用户回到地图时看到无关残留。
-    if (this.selectedTab === TAB_MAP && index !== TAB_MAP) {
-      this.searchText = ''
     }
     if (index === TAB_FAVORITES) {
       this.favoritesVisited = true
@@ -357,9 +336,9 @@ struct Index {
     // 底部导航浮在它上面；地图底部被导航栏遮住的那一条，由地图自身的
     // 底部内边距/图例让位逻辑处理，不影响画布尺寸。
     Stack({ alignContent: Alignment.Bottom }) {
-      HdsTabs({ index: this.selectedTab, controller: this.tabsController }) {
+      HdsTabs({ index: this.selectedTab }) {
         TabContent() {
-          MapPage({ searchText: this.searchText })
+          MapPage({ mapTabActive: this.selectedTab === TAB_MAP })
         }
         .tabBar(this.BottomTab(TAB_MAP, '⌖', '地图'))
         .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.BOTTOM])
@@ -388,12 +367,13 @@ struct Index {
       .barOverlap(true)
       .scrollable(false)
       .animationDuration(0)
-      .barHeight(SIZE_NAV_BAR_HEIGHT)
+      // 面板出现的同一帧收起底栏，避免隐藏动画覆盖规划按钮。
+      .barHeight(this.selectedTab === TAB_MAP && this.mapBottomSheetActive ? 0 : SIZE_NAV_BAR_HEIGHT)
       .barBackgroundColor(Color.Transparent)
       .divider({ mode: DividerMode.NONE })
       // 液态玻璃：浮动胶囊底栏 + HDS 系统沉浸材质（IMMERSIVE 最高档）
       .barFloatingStyle(FLOATING_STYLE)
-      // 点击底栏统一走 switchTab（清搜索词等副作用）；onChange 只同步状态
+      // 点击底栏统一走 switchTab，首次访问时创建对应页面。onChange 只同步状态。
       .onTabBarClick((index: number) => {
         this.switchTab(index)
       })

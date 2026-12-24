@@ -17,6 +17,7 @@
 import { fileIo } from '@kit.CoreFileKit'
 import { common } from '@kit.AbilityKit'
 import { hilog } from '@kit.PerformanceAnalysisKit'
+import { RouteSegment } from './RouteService'
 
 const DOMAIN: number = 0x0001
 const TAG: string = 'RouteSnapshotService'
@@ -41,6 +42,9 @@ export interface RouteSnapshot {
   flat: number[]
   distanceMeters: number
   durationSeconds: number
+  /** 新快照保留主辅路判定所需信息；旧快照缺失时按当前几何数据复核。 */
+  roadSegments?: Array<RouteSegment>
+  deliveryVerified?: boolean
   /** 交付路线剩余在拍点位数（0 = 全程干净） */
   cameraCount: number
   /** 规划结果摘要 */

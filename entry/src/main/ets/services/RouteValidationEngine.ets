@@ -23,6 +23,7 @@
 
 import { mapCommon } from '@kit.MapKit'
 import { CameraSpatialEngine } from './CameraSpatialEngine'
+import { RouteSegment } from './RouteService'
 import { RouteEvaluation, RouteEvaluationEngine } from './RouteEvaluationEngine'
 
 const DEG_TO_RAD: number = Math.PI / 180
@@ -141,7 +142,7 @@ export class RouteValidationEngine {
    * @param policy 阈值；不传则只按 baseHitCount 判
    */
   assess(polyline: Array<mapCommon.LatLng>, baseHitCount: number,
-    policy?: RoutePrunePolicy): RoutePruneResult {
+    policy?: RoutePrunePolicy, roads?: Array<RouteSegment>): RoutePruneResult {
     // ① 数据有效性：无效折线不值得评估，直接剪
     if (polyline.length < 2) {
       return {
@@ -167,7 +168,7 @@ export class RouteValidationEngine {
       }
     }
     // ③ 实际评估
-    const ev: RouteEvaluation = this.evaluator.evaluate(polyline)
+    const ev: RouteEvaluation = this.evaluator.evaluate(polyline, roads)
     if (ev.hitCount === 0) {
       return {
         verdict: RoutePruneVerdict.KEEP, keep: true, hitCount: 0, passed: true,
@@ -205,7 +206,8 @@ export class RouteValidationEngine {
    * 验证一条路线是否真正满足避让要求。
    * @param searchTruncated 搜索是否被截断（仅作信息记录，不影响避让判定）
    */
-  validate(polyline: Array<mapCommon.LatLng>, searchTruncated: boolean = false): RouteValidationResult {
+  validate(polyline: Array<mapCommon.LatLng>, searchTruncated: boolean = false,
+    roads?: Array<RouteSegment>): RouteValidationResult {
     // 1. 坐标有效性：任何 NaN / Infinity / 超出经纬度合法范围都算无效路线
     let invalid: number = 0
     for (let i = 0; i < polyline.length; i++) {
@@ -278,7 +280,7 @@ export class RouteValidationEngine {
       }
     }
     // 4. 剩余风险：复用统一评估
-    const ev: RouteEvaluation = this.evaluator.evaluate(polyline)
+    const ev: RouteEvaluation = this.evaluator.evaluate(polyline, roads)
     if (ev.hitCount === 0) {
       return {
         passed: true,

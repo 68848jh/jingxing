@@ -4,6 +4,8 @@ import { makeLogger } from '../utils/AppLog'
 import { diagFlush, initDiag } from '../utils/DiagnosticLog'
 import { startCrashWatch } from '../utils/CrashGuard'
 import { remoteConfigService } from '../services/RemoteConfigService'
+import { usageAnalytics } from '../services/UsageAnalytics'
+import { fontScaleService } from '../services/FontScaleService'
 import { bjzRenewService } from '../services/BjzRenewService'
 
 const log = makeLogger('EntryAbility')
@@ -16,6 +18,7 @@ export default class EntryAbility extends UIAbility {
   onCreate(want: Want, launchParam: AbilityConstant.LaunchParam): void {
     initDiag(this.context)
     startCrashWatch()
+    fontScaleService.init(this.context)
     // 前后台信号初值：进程刚起来必然在前台。地图页 @StorageProp 监听这个槽位，
     // 退后台时据此关掉连续定位与方向传感器（见 MapEngine.setForeground）。
     AppStorage.setOrCreate('appForeground', true)
@@ -66,6 +69,7 @@ export default class EntryAbility extends UIAbility {
           return false
         })
         .then((): void => {
+          usageAnalytics.foreground(this.context)
           if (AppStorage.get<boolean>('bjzServicesReady') === true && remoteConfigService.isPermitEnabled()) {
             bjzRenewService.autoRenewIfDue().then((result): void => {
               log.i('bjz foreground check outcome=' + String(result.outcome))
@@ -82,6 +86,7 @@ export default class EntryAbility extends UIAbility {
     // 退后台：先广播前后台状态，地图页据此关掉"我的位置"图层——
     // 连续定位与方向跟随会持有定位/传感器资源，无长时任务保活时属于审核红线
     AppStorage.setOrCreate('appForeground', false)
+    usageAnalytics.background()
     // 切后台是最安全的落盘时机：用户走了，进程随时可能被回收
     diagFlush()
   }

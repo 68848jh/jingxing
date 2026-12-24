@@ -4,7 +4,7 @@ import { mapCommon } from '@kit.MapKit'
 import { CoordSystem, GeoPoint, MapMarkerData, MarkerKind } from '../models/MapDataSource'
 import { VerifyStatus } from '../models/RoadModel'
 import { placeSearchService, PlaceHit, PlaceSearchResult } from '../services/PlaceSearchService'
-import { SearchHistoryItem, searchHistoryService } from '../services/SearchHistoryService'
+import { searchHistoryService } from '../services/SearchHistoryService'
 import {
   AVOID_MIN_END_DIST_M,
   AVOID_MIN_WAYPOINT_GAP_M,
@@ -14,7 +14,7 @@ import {
 import { distanceBetweenM } from '../services/RouteGeometry'
 import { makeLogger } from '../utils/AppLog'
 import { ORIGIN_FOLLOW_LABEL, RoutePanelState, toFixedPointName } from './MapRouteState'
-import { SearchUiState } from './MapSearchState'
+import { clearEndpointEditorState, SearchUiState } from './MapSearchState'
 import { MapEngine } from '../map/MapEngine'
 
 const log = makeLogger('MapEndpointActions')
@@ -54,27 +54,31 @@ export function beginEndpointEdit(host: EndpointActionHost, which: string): void
     || host.routeOriginLabel.indexOf('未能获取定位') >= 0)) {
     text = ''
   }
+  host.endpointSeq++
   host.editingEnd = which
   host.editingText = text
-  host.editSuggestions = searchHistoryService.suggest(text)
-    .map((item: SearchHistoryItem): string => item.text)
+  host.refreshSearchHistory()
 }
 
 export function changeEndpointText(host: EndpointActionHost, text: string): void {
+  // 选中历史写回输入框时，输入法可能再次通知同一文本。
+  if (host.editingText === text) {
+    return
+  }
+  host.endpointSeq++
   host.editingText = text
-  host.editSuggestions = searchHistoryService.suggest(text)
-    .map((item: SearchHistoryItem): string => item.text)
+  host.refreshSearchHistory()
 }
 
 export function cancelEndpointEdit(host: EndpointActionHost): void {
-  clearEndpointEditor(host)
+  clearEndpointEditorState(host)
 }
 
 /** 「使用我的位置」：清掉手改起点，退回定位默认值 */
 export function useMyLocationAsOrigin(host: EndpointActionHost): void {
   host.routeOriginOverride = null
   host.routeOriginLabel = ''
-  clearEndpointEditor(host)
+  clearEndpointEditorState(host)
   // 等待确认态不立刻重算：用户可能还想再改终点，"开始规划"按钮按下时才统一发起。
   if (host.routeAwaitingConfirm) {
     return
@@ -108,9 +112,8 @@ export async function confirmEndpoint(host: EndpointActionHost, which: string, t
     host.showToast('请先在地图上选择终点，再修改终点名称', true)
     return
   }
-  // 这里不能拿 routeLoading 当锁：规划请求一发起就是 true，而规避重规划要跑好几秒，
-  // 用户改完起点想马上再改终点时会被静默吞掉。真正要防的是"两端同时提交"，
-  // 用 editingEnd 已清空来判定即可（提交瞬间就清了）。
+  // 输入变化、切换端点或再次提交后，旧查询不能覆盖用户的新选择。
+  const request = ++host.endpointSeq
   const ctx: common.Context = host.getUIContext().getHostContext() as common.Context
   const bias: mapCommon.LatLng = {
     latitude: host.currentCenter.latitude,
@@ -119,6 +122,9 @@ export async function confirmEndpoint(host: EndpointActionHost, which: string, t
   let hit: PlaceHit | null = null
   try {
     const outcome: PlaceSearchResult = await placeSearchService.searchPlace(ctx, kw, bias)
+    if (!host.routePanelVisible || host.editingEnd !== which || request !== host.endpointSeq) {
+      return
+    }
     if (!outcome.serviceOk) {
       host.showToast(outcome.message, true)
       return
@@ -133,14 +139,8 @@ export async function confirmEndpoint(host: EndpointActionHost, which: string, t
     host.showToast('未找到"' + kw + '"，换个说法试试', true)
     return
   }
-  // 检索期间用户可能已关掉面板：此时这次结果已经过期，不能拿它去覆盖现状。
-  // 终点是否为空不再作为过期条件——改起点时终点本来就可能还没设（见下方分支），
-  // 旧写法把它一并判成过期，表现就是"起点改了没反应"。
-  if (!host.routePanelVisible) {
-    return
-  }
   const point: mapCommon.LatLng = { latitude: hit.latitude, longitude: hit.longitude }
-  clearEndpointEditor(host)
+  clearEndpointEditorState(host)
   // 起终点写进搜索历史：这两处是用户真正想导航去的地方，比纯搜索更值得复用
   searchHistoryService.record(kw).then((ok: boolean): void => {
     if (ok) {
@@ -207,12 +207,6 @@ export async function confirmEndpoint(host: EndpointActionHost, which: string, t
     .catch((err: Object): void => {
       log.e('replan by destination failed: ' + String(err))
     })
-}
-
-function clearEndpointEditor(host: EndpointActionHost): void {
-  host.editingEnd = ''
-  host.editingText = ''
-  host.editSuggestions = []
 }
 
 /**

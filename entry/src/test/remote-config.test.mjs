@@ -39,6 +39,20 @@ function serviceHarness() {
   return service
 }
 
+test('usage reporting requires explicit enablement and an applicable build', () => {
+  const service = serviceHarness()
+  assert.equal(service.isAnalyticsEnabled(), false)
+  for (const [analytics, enabled] of [
+    [undefined, false], [{ enabled: 'true' }, false], [{ enabled: false }, false],
+    [{ enabled: true, minVersionCode: 1010002 }, false], [{ enabled: true, maxVersionCode: 1010000 }, false],
+    [{ enabled: true, minVersionCode: 1010001, maxVersionCode: 1010001 }, true],
+    [{ enabled: true, maxVersionCode: 'invalid' }, false]
+  ]) {
+    service.current = service.parseConfig(JSON.stringify({ analytics }))
+    assert.equal(service.isAnalyticsEnabled(), enabled)
+  }
+})
+
 test('reward menu defaults off and follows remote enabled flag', () => {
   const service = serviceHarness()
   assert.equal(service.isRewardEnabled(), false)
@@ -71,5 +85,22 @@ test('reward menu stays off when remote section is missing, invalid, or outside 
     assert.ok(parsed)
     service.current = parsed
     assert.equal(service.isRewardEnabled(), false)
+  }
+})
+
+test('permit history and type filter respect parent gate, legacy defaults and rollback', () => {
+  const service = serviceHarness()
+  for (const [permit, history, filter] of [
+    [{ enabled: true }, true, false],
+    [{ enabled: true, historyFilterEnabled: true }, true, true],
+    [{ enabled: true, historyFilterEnabled: 'true' }, true, false],
+    [{ enabled: true, historyEnabled: false, historyFilterEnabled: true }, false, false],
+    [{ enabled: true, minVersionCode: 1010002, historyFilterEnabled: true }, false, false],
+    [{ enabled: false, historyFilterEnabled: true }, false, false],
+    [undefined, false, false]
+  ]) {
+    service.current = service.parseConfig(JSON.stringify({ configVersion: 1, permit }))
+    assert.equal(service.isPermitHistoryEnabled(), history)
+    assert.equal(service.isPermitHistoryFilterEnabled(), filter)
   }
 })

@@ -608,11 +608,16 @@ const WALK_CORRIDOR_BURST_MS: number = 30000
  * 现在改成由调用方持有对象：同一次点击发起的多个基准方案（baseOrder 循环）
  * 共用一个对象，新的规划请求新建一个，天然隔离，不需要时间窗去猜。
  */
-export interface WalkCorridorBudget {
+export class AvoidRound {
+  readonly fills: Map<string, RoutePlanResult> = new Map<string, RoutePlanResult>()
+  fillReuse: number = 0
+  evaluator?: RouteEvaluationEngine
+  index?: CameraSpatialEngine
+  summaries?: Map<RoutePlanItem, RouteCameraSummary>
   /** 本轮已为步行通道花掉的毫秒数 */
-  spentMs: number
+  spentMs: number = 0
   /** 上次进入通道探测的时刻；距此超过 WALK_CORRIDOR_BURST_MS 视为新一轮 */
-  lastAt: number
+  lastAt: number = 0
 }
 
 
@@ -869,6 +874,11 @@ export interface RoutePlanItem {
    *  与 avoidedCount 不同：avoidsCount 是"比基准少了几处"，这里是"自己还剩几处"。
    *  只有 remainingActiveCameras === 0 才算规避成功。 */
   remainingActiveCameras: number
+  /** 规避结果相对基准路线的里程/时长，仅用于结果解释。 */
+  baselineDistanceMeters?: number
+  baselineDurationSeconds?: number
+  /** 已执行交付验证的方案保留结论，零点位不能覆盖其他交付失败。 */
+  deliveryVerified?: boolean
   /** 分段路名与转向（按 navi 返回的 roads 顺序）。
    *  用途一：日志诊断"这条路线实际走了哪几条路"——同成街那种绕法能不能算出来，
    *          看路名序列一目了然，不必对着折线坐标猜。
@@ -1022,6 +1032,17 @@ export interface AvoidFailedCluster {
   radiusM: number
 }
 
+/** 自动规避结果的机器可读原因，页面文案只做展示层转换。 */
+export enum RouteFailureReason {
+  NONE = 'none',
+  NO_SAFE_ROUTE = 'no_safe_route',
+  REMAINING_CAMERA_RISK = 'remaining_camera_risk',
+  WAYPOINT_REJECTED = 'waypoint_rejected',
+  SEARCH_TRUNCATED = 'search_truncated',
+  DEGRADED_COMPLEX_ROUTE = 'degraded_complex_route',
+  INVALID_ROUTE = 'invalid_route'
+}
+
 /** 自动规避的最终交付结果：无论成败都给出可展示的结论 */
 export interface AvoidPlanOutcome {
   /** 规避成功的路线；规避失败为 null（失败的绕线不进方案列表，只用红圈标出位置） */
@@ -1059,6 +1080,8 @@ export interface AvoidPlanOutcome {
   farDetour?: boolean
   /** 比基准路线多走的里程比例（0.5 = 多走一半）；farDetour 为 true 时有值 */
   extraRatio?: number
+  /** 失败原因；成功结果为 NONE 或省略。 */
+  failureReason?: RouteFailureReason
 }
 
 /**
@@ -1069,6 +1092,8 @@ export interface AvoidPlanOutcome {
  * 38km 路线 × 6300 点位一遍就是 500ms，叠加起来就是主线程 6 秒冻结。
  */
 export interface RouteCameraSummary {
+  /** 与 hits 同一次判定生成的清单，保留道路分段和点位状态口径。 */
+  matchedCameras: Array<MatchedCamera>
   /** 会被拍到的在拍点位（按弧长升序）。同一条路线的红圈、徽标、精简预算都从它派生 */
   hits: Array<RouteHit>
   /** 会被拍到的在拍点位数（= hits.length，与 countRemainingActiveOnRoute 同口径） */
@@ -1080,6 +1105,35 @@ export interface RouteCameraSummary {
 }
 
 export class RouteService {
+  // 仅缓存同一轮、同一有序途经点请求的成功结果。交付时会改写路线标记，需隔离副本。
+  private async planFill(round: AvoidRound, context: common.Context, origin: mapCommon.LatLng,
+    destination: mapCommon.LatLng, via: Array<mapCommon.LatLng>): Promise<RoutePlanResult> {
+    const key: string = JSON.stringify([origin, destination].concat(via))
+    const prior = round.fills.get(key)
+    if (prior !== undefined) {
+      round.fillReuse++
+      return RouteService.copyFill(prior)
+    }
+    const result = await this.planDrivingRoute(context, origin, destination, via)
+    if (result.serviceOk && result.routes.length > 0 && round.fills.size < 16) {
+      round.fills.set(key, RouteService.copyFill(result))
+    }
+    return result
+  }
+
+  private static copyFill(plan: RoutePlanResult): RoutePlanResult {
+    const routes: Array<RoutePlanItem> = []
+    for (let i = 0; i < plan.routes.length; i++) {
+      const r = plan.routes[i]
+      routes.push({ distanceMeters: r.distanceMeters, durationSeconds: r.durationSeconds,
+        polyline: r.polyline, roadSegments: r.roadSegments, trafficLightCount: r.trafficLightCount,
+        destinationRestricted: r.destinationRestricted, cameraCount: r.cameraCount,
+        isAvoiding: r.isAvoiding, avoidFailed: r.avoidFailed, avoidedCount: r.avoidedCount,
+        remainingActiveCameras: r.remainingActiveCameras })
+    }
+    return { serviceOk: plan.serviceOk, message: plan.message, routes: routes }
+  }
+
   /**
    * 驾车路线规划（起终点必须已是底图坐标系）。
    * 短中距离保留多方案，长距离只取单条基础方案，兼顾规避成功率与响应性。
@@ -1402,57 +1456,12 @@ export class RouteService {
    * 结果按距离升序；只返"会被拍到"的——与红圈/徽标/交付判据同一个判定入口。
    */
   static matchCamerasOnRoute(polyline: Array<mapCommon.LatLng>,
-    candidates: Array<CameraCandidate>, thresholdM: number): Array<MatchedCamera> {
+    candidates: Array<CameraCandidate>, thresholdM: number,
+    roadSegments?: Array<RouteSegment>): Array<MatchedCamera> {
     const matched: Array<MatchedCamera> = []
-    // 长距离路线（外地→北京）必须先把折线裁到"靠近池内点位的有效段"——
-    // 否则 844km 折线 + 6347 个点位 = 千万级同步投影，主线程冻结被看门狗强杀。
-    // 反剪后再抽稀，双管齐下把单次比对的折线点数压到 1500 以内。
-    const clipped: Array<mapCommon.LatLng> = clipPolylineToPool(
-      polyline, candidates, MATCH_POLYLINE_POOL_CLIP_RADIUS_M)
-    if (clipped.length < 2) {
-      // 整条路线都不在任何点位覆盖区附近：如实返回空，不做无意义扫描
-      return matched
-    }
-    // 长距离激进抽稀：路线 >50km 时压到 300 点，否则 6347×1500 仍是百万级投影
-    const clippedLenM: number = RouteService.polylineLengthM(clipped)
-    const maxPts: number = clippedLenM > MATCH_LONG_HAUL_LENGTH_M
-      ? MATCH_POLYLINE_LONG_HAUL_POINTS : MATCH_POLYLINE_MAX_POINTS
-    const line: Array<mapCommon.LatLng> = decimatePolyline(clipped, maxPts)
-    const bbox: PolylineBBox | null = RouteService.bboxOf(line)
-    // 分块粗筛：单次比对从"每个点位扫完整条折线"降到"只扫挨着的那一两块"
-    const chunks: PolylineChunks = buildPolylineChunks(line)
-    for (let i = 0; i < candidates.length; i++) {
-      const aligned: mapCommon.LatLng | null = candidates[i].aligned
-      if (aligned === null) {
-        continue
-      }
-      const dirText: string | undefined = candidates[i].data.captureDirection
-      const reachM: number = CameraDirectionEngine.captureReachM(dirText, thresholdM)
-      if (bbox !== null && !RouteService.withinExpandedBBox(aligned, bbox, reachM)) {
-        continue
-      }
-      const hit: RouteHit | null = RouteService.closestOnPolylineWithin(
-        aligned, chunks, reachM, dirText)
-      if (hit === null || hit.cameraOffsetM > reachM) {
-        continue
-      }
-      // 与红圈/徽标同源：只留"会被拍到"的，否则清单会列出根本拍不到的设备
-      if (!RouteService.isDirectionRelevant(hit)) {
-        continue
-      }
-      // 主辅路：设备在另一条平行车道上时同样不算命中——这条关原先只有
-      // 评估引擎那边过，清单这边漏了，于是"判定说绕开了、清单still列着它"。
-      // 路名判据需要分段信息，这里拿不到（只有折线），几何判据仍需生效。
-      if (!RouteService.sameCarriageway(undefined, hit.point, candidates[i].data.title,
-        hit.camera, hit.captureDirection)) {
-        continue
-      }
-      matched.push({
-        data: candidates[i].data,
-        distanceMeters: hit.cameraOffsetM,
-        alignedPosition: aligned
-      })
-    }
+    const route: RoutePlanItem = RouteService.wrapPolyline(polyline)
+    route.roadSegments = roadSegments
+    RouteService.collectHits(route, candidates, thresholdM, matched)
     matched.sort((x: MatchedCamera, y: MatchedCamera): number => x.distanceMeters - y.distanceMeters)
     return matched
   }
@@ -1515,7 +1524,7 @@ export class RouteService {
     pool: Array<CameraCandidate>, mode?: string,
     fixedWaypoints?: Array<mapCommon.LatLng>,
     extraBases?: Array<RoutePlanItem>, manualDetour: boolean = false,
-    reducedBudget?: boolean, walkBudget?: WalkCorridorBudget): Promise<AvoidPlanOutcome> {
+    reducedBudget?: boolean, round: AvoidRound = new AvoidRound()): Promise<AvoidPlanOutcome> {
     const t0: number = Date.now()
     const spec: RouteModeSpec = routeModeSpec(mode === undefined ? routePlanModeService.current() : mode)
     const fixed: Array<mapCommon.LatLng> = fixedWaypoints === undefined ? [] : fixedWaypoints
@@ -1553,44 +1562,37 @@ export class RouteService {
     // 写入共享字段，前一轮会在 await 后用到后一轮的索引，结论与折线对不上。
     // 建索引 + 基准评估 + 交叉校验是连续三段同步计算，进门前先让一帧
     await yieldToUi('index+base-eval')
-    const index: CameraSpatialEngine = new CameraSpatialEngine(pool)
-    const evaluator: RouteEvaluationEngine = new RouteEvaluationEngine(index)
+    const index: CameraSpatialEngine = round.index ?? new CameraSpatialEngine(pool)
+    round.index = index
+    const evaluator: RouteEvaluationEngine = round.evaluator ?? new RouteEvaluationEngine(
+      (line: Array<mapCommon.LatLng>, roads?: Array<RouteSegment>,
+        subset?: Array<CameraCandidate>): Array<MatchedCamera> =>
+        RouteService.matchCamerasOnRoute(line, subset ?? pool, ROUTE_CAMERA_THRESHOLD_M, roads))
+    round.evaluator = evaluator
     const validator: RouteValidationEngine = new RouteValidationEngine(evaluator, index)
-    // 长距离路线（>30km 注定要走 degraded 分支）跳过基准评估：
-    // 评估目的是判"基准是否干净可走捷径"，长距离路线几乎不会干净，
-    // 而 844km 折线 × 6347 点位的全量比对在主线程要跑数秒，会被看门狗强杀。
-    // 既然结果反正都是 fallback，不如把代价省下来——交给 degrade 分支处理。
-    const baseLenM: number = RouteService.polylineLengthM(base.polyline)
+    // 复用页面同一批点位的真实结果，长途也不再虚构一个命中作为占位。
+    const baseEval = evaluator.evaluate(base.polyline, base.roadSegments, round.summaries?.get(base)?.matchedCameras)
+    const baseLenM: number = baseEval.lengthM
     // 精简预算（见 AVOID_SPREAD_CLUSTERS）：页面侧算过就直接用，没算过这里补算。
     // manualDetour 一律按全量跑——用户已经明确点了"再试一次"，就该给全量预算。
     const reduced: boolean = !manualDetour && (reducedBudget !== undefined
       ? reducedBudget : RouteService.autoBudgetReduced(base, pool))
-    const skipBaseEval: boolean = !manualDetour && baseLenM > AUTO_DETOUR_MAX_DISTANCE_M
-    const baseEval: RouteEvaluation = skipBaseEval
-      ? {
-          hitCount: 1, nearCount: 0, clearM: 0, riskCost: 0,
-          lengthM: baseLenM, hitIds: [], hitPositions: []
-        }
-      : evaluator.evaluate(base.polyline)
-    // 双引擎交叉校验：新旧两套评估必须在同一批点位上给出同一个结论。
-    // 长距离场景下跳过：baseEval 是占位值，不存在交叉校验的对象。
     // 默认关闭（见 ENABLE_DUAL_ENGINE_CROSSCHECK）：这是第二遍全量比对，
     // 只在排查两套引擎结论不一致时才值得付这份代价。
-    const crosscheckOn: boolean = ENABLE_DUAL_ENGINE_CROSSCHECK && !skipBaseEval
+    const crosscheckOn: boolean = ENABLE_DUAL_ENGINE_CROSSCHECK
     if (crosscheckOn) {
       await yieldToUiIfDue('legacy-crosscheck')
     }
     const legacyHits: number = crosscheckOn
       ? RouteService.evaluateAvoidMetrics(base.polyline, pool, base.roadSegments).remaining
       : baseEval.hitCount
-    logi('smart avoid base eval: hits=' + baseEval.hitCount + ', near=' + baseEval.nearCount
+    logi('smart avoid base eval: hits=' + baseEval.hitCount
       + ', clear=' + Math.round(Math.min(baseEval.clearM, 99999)) + 'm, length='
       + Math.round(baseEval.lengthM) + 'm, ' + (Date.now() - t0) + 'ms'
-      + (skipBaseEval ? ' (skipped: long-haul)' : '')
       + (crosscheckOn ? ', legacy hits=' + legacyHits
         + (legacyHits !== baseEval.hitCount ? ' <<< MISMATCH' : '') : '')
       + (reduced ? ' [reduced budget: spread clusters]' : '')
-      + ', ' + RouteEvaluationEngine.zoneStatsText())
+      + ', evalReuse=' + evaluator.cacheHits())
     if (crosscheckOn && legacyHits !== baseEval.hitCount) {
       // 不一致时逐点位打印两套引擎的判定，定位是哪一步分叉
       RouteService.traceLegacyVerdicts(base.polyline, pool)
@@ -1609,7 +1611,7 @@ export class RouteService {
         route: base, evaluatedRoute: base, success: true, baseActiveCount: 0, routeActiveCount: 0,
         waypoints: [], failedClusters: [],
         mode: spec.value, minClearM: baseEval.clearM, requiredClearM: spec.minClearM,
-        validation: validator.validate(base.polyline)
+        validation: validator.validate(base.polyline, false, base.roadSegments)
       }
     }
 
@@ -1624,9 +1626,10 @@ export class RouteService {
         baseActiveCount: baseEval.hitCount, routeActiveCount: baseEval.hitCount,
         waypoints: [], failedClusters: RouteService.collectFailedClusters(base, pool),
         mode: spec.value, minClearM: baseEval.clearM, requiredClearM: spec.minClearM,
-        validation: validator.validate(base.polyline),
+        validation: validator.validate(base.polyline, false, base.roadSegments),
         degradedReason: '路线较复杂，已先展示基础路线，可手动尝试自动绕行',
-        manualDetourAvailable: true
+        manualDetourAvailable: true,
+        failureReason: RouteFailureReason.DEGRADED_COMPLEX_ROUTE
       }
     }
 
@@ -1674,7 +1677,7 @@ export class RouteService {
     // 构造前先让一帧，别让它和前面的基准评估连成一大段无帧区间
     await yieldToUi('build-graph')
     const engine: SmartRoutePlanningEngine = new SmartRoutePlanningEngine(
-      index, spec, origin, destination, seedRoutes, learningProfile)
+      index, spec, origin, destination, seedRoutes, evaluator, learningProfile)
     engine.setBaseline(base)
     // ── 大图不再"整个放弃"，只降低预算 ────────────────────────────────
     //
@@ -1694,7 +1697,7 @@ export class RouteService {
     // （见 DiagnosticLog.write 的过滤），所以关键边界必须用 diagEvent 记，
     // 否则"卡在哪一段"只能靠猜。
     diagEvent(TAG, 'avoid-phase', 'base-eval hits=' + baseEval.hitCount
-      + ' len=' + Math.round(baseEval.lengthM) + 'm skip=' + skipBaseEval
+      + ' len=' + Math.round(baseEval.lengthM) + 'm'
       + ' reduced=' + reduced)
     const graphNodes: number = engine.graphNodeCount()
     const graphEdges: number = engine.graphEdgeCount()
@@ -1743,7 +1746,7 @@ export class RouteService {
         baseActiveCount: baseEval.hitCount, routeActiveCount: 0,
         waypoints: [], failedClusters: [],
         mode: spec.value, minClearM: farClearM, requiredClearM: spec.minClearM,
-        validation: validator.validate(fr.polyline),
+        validation: validator.validate(fr.polyline, false, fr.roadSegments),
         farDetour: true,
         extraRatio: baseLenM > 0 ? farLenM / baseLenM - 1 : 0
       }
@@ -1804,7 +1807,7 @@ export class RouteService {
           waypoints: [], failedClusters: [],
           mode: spec.value, minClearM: graphBest.evaluation.clearM,
           requiredClearM: spec.minClearM,
-          validation: validator.validate(delivered.polyline, graphBest.truncated)
+          validation: validator.validate(delivered.polyline, graphBest.truncated, delivered.roadSegments)
         }
       } else if (graphPassesFixed) {
         safeGraphBest = graphBest
@@ -1835,9 +1838,10 @@ export class RouteService {
         waypoints: [], failedClusters: RouteService.collectFailedClusters(evalRoute, pool),
         mode: spec.value, minClearM: safeGraphBest !== null ? safeGraphBest.evaluation.clearM : baseEval.clearM,
         requiredClearM: spec.minClearM,
-        validation: validator.validate(evalRoute.polyline),
+        validation: validator.validate(evalRoute.polyline, engine.wasSearchTruncated(), evalRoute.roadSegments),
         degradedReason: '路网较复杂，已先展示基础路线，可手动尝试自动绕行',
-        manualDetourAvailable: true
+        manualDetourAvailable: true,
+        failureReason: RouteFailureReason.DEGRADED_COMPLEX_ROUTE
       }
     }
 
@@ -1848,7 +1852,7 @@ export class RouteService {
       + (safeGraphBest === null ? 'null' : 'hits ' + safeGraphBest.evaluation.hitCount))
     const naviOutcome: AvoidPlanOutcome = await this.legacyAvoidPlan(
       context, origin, destination, base, pool, spec, fixed, extraBases, engine,
-      baseEval, safeGraphBest, evaluator, validator, manualDetour, reduced, index)
+      baseEval, safeGraphBest, evaluator, validator, manualDetour, reduced, round, index)
 
     // navi 补路阶段已经会自己保留绕远档并在最后交付（见 legacyAvoidPlan）；
     // 只有它没给出可用结论时，才退回图搜索阶段留下的那条
@@ -1866,12 +1870,9 @@ export class RouteService {
     // P0 会按当前最优路线重算剩余簇，并累计已接受通道，多簇改善可以串联。
     let outcome: AvoidPlanOutcome = naviOutcome
     if (WALK_CORRIDOR_ENABLED && !reduced && !naviOutcome.success) {
-      // 没传预算对象就自己建一个：单次调用内部自洽，绝不与其它请求共享
-      const budget: WalkCorridorBudget = walkBudget === undefined
-        ? { spentMs: 0, lastAt: 0 } : walkBudget
       const alt: AvoidPlanOutcome | null = await this.walkCorridorAttempt(
         context, origin, destination, base, pool, spec, fixed,
-        extraBases === undefined ? [] : extraBases, naviOutcome, evaluator, validator, budget)
+        extraBases === undefined ? [] : extraBases, naviOutcome, evaluator, validator, round)
       if (alt !== null) {
         outcome = alt
       }
@@ -1910,7 +1911,7 @@ export class RouteService {
     base: RoutePlanItem, pool: Array<CameraCandidate>, spec: RouteModeSpec,
     fixed: Array<mapCommon.LatLng>, extraBases: Array<RoutePlanItem>,
     prev: AvoidPlanOutcome, evaluator: RouteEvaluationEngine,
-    validator: RouteValidationEngine, budget: WalkCorridorBudget): Promise<AvoidPlanOutcome | null> {
+    validator: RouteValidationEngine, budget: AvoidRound): Promise<AvoidPlanOutcome | null> {
     // 以"当前最好的那条线"为基准：失败时 evaluatedRoute 才是真正评估过的那条。
     // P0：每接受一条改善路线，就把它作为下一轮剩余点位分析与通道累计的新基准。
     let line: RoutePlanItem = prev.evaluatedRoute === undefined ? base : prev.evaluatedRoute
@@ -2013,8 +2014,8 @@ export class RouteService {
       }
       await yieldToUiIfDue('walk-corridor-plan')
       // 累计已经接受的自动通道点：第二簇是在第一簇改善后的可行域里继续找解
-      const plan: RoutePlanResult = await this.planDrivingRoute(context, origin, destination,
-        fixed.concat(bestWaypoints).concat([stat.devMid]))
+      const plan: RoutePlanResult = await this.planFill(budget, context, origin, destination,
+          fixed.concat(bestWaypoints).concat([stat.devMid]))
       if (!plan.serviceOk || plan.routes.length === 0) {
         logi('walk corridor ' + c.id + ': plan failed (' + plan.message + ')')
         diagEvent(TAG, 'walk-corridor', c.id + ' cor=' + Math.round(stat.devLenM)
@@ -2033,7 +2034,7 @@ export class RouteService {
             + warp.reason + '), skip')
           continue
         }
-        const ev: RouteEvaluation = evaluator.evaluate(cand.polyline)
+        const ev: RouteEvaluation = evaluator.evaluate(cand.polyline, cand.roadSegments)
         // 车有没有真的拐进那条通道：途经点偏移恒为 0（navi 原样插入坐标），
         // 只能量返回折线相对参照组的偏离；两边都要裁到同一窗口内才可比
         const devM: number = WalkRoadDiscovery.maxDeviation(
@@ -2089,7 +2090,7 @@ export class RouteService {
       return null
     }
     // 先过最终验收和固定途经点校验，再标成功、写学习库，避免沉淀实际未交付的路线
-    const validation = validator.validate(bestRoute.polyline)
+    const validation = validator.validate(bestRoute.polyline, false, bestRoute.roadSegments)
     if (!validation.passed || (fixed.length > 0
       && !RouteService.polylinePassesWaypoints(bestRoute.polyline, fixed))) {
       diagEvent(TAG, 'walk-corridor-rejected', 'validation=' + validation.passed
@@ -2415,7 +2416,7 @@ export class RouteService {
     extraBases: Array<RoutePlanItem> | undefined, engine: SmartRoutePlanningEngine,
     baseEval: RouteEvaluation, graphBest: GraphCandidate | null,
     evaluator: RouteEvaluationEngine, validator: RouteValidationEngine,
-    manualDetour: boolean, reduced: boolean,
+    manualDetour: boolean, reduced: boolean, session: AvoidRound,
     index: CameraSpatialEngine | null = null): Promise<AvoidPlanOutcome> {
     const poolSize: number = pool.length
     // 里程预算的锚点：所有"候选值不值得交付"的判断都以基准路线长度为参考
@@ -2612,8 +2613,8 @@ export class RouteService {
         }
         triedWaypointSets.push([probePt])
         probes++
-        const plan: RoutePlanResult = await this.planDrivingRoute(
-          context, origin, destination, fixed.concat([probePt]))
+        const plan: RoutePlanResult = await this.planFill(session, context, origin, destination,
+          fixed.concat([probePt]))
         if (!plan.serviceOk || plan.routes.length === 0) {
           continue
         }
@@ -2654,7 +2655,7 @@ export class RouteService {
         // 等于花 2~4 秒问来的答案从没进过图，A* 永远不知道有小路。
         // 翘曲候选已在上面被 skip，走到这里的折线都过了一遍 sanity check。
         engine.addSourcesAndRebuild([r0])
-        const ev: RouteEvaluation = evaluator.evaluate(r0.polyline)
+        const ev: RouteEvaluation = evaluator.evaluate(r0.polyline, r0.roadSegments)
         // 中间断言：探测出来的候选如果比当前最好结果更差，立即剪掉。
         // 探测阶段每条候选都要花一次 navi 请求，剪枝省下的是最有价值的那部分预算。
         const riskChanged: boolean = RouteService.changesRiskPlateau(ev, bestRemaining, refineHitIds)
@@ -2799,7 +2800,7 @@ export class RouteService {
         }
         triedWaypointSets.push(strategy.waypoints.slice())
         plans++
-        const plan: RoutePlanResult = await this.planDrivingRoute(context, origin, destination,
+        const plan: RoutePlanResult = await this.planFill(session, context, origin, destination,
           fixed.concat(strategy.waypoints))
         if (!plan.serviceOk || plan.routes.length === 0) {
           continue
@@ -2821,7 +2822,7 @@ export class RouteService {
             continue
           }
           freshRoutes.push(cand)
-          const ev: RouteEvaluation = evaluator.evaluate(cand.polyline)
+          const ev: RouteEvaluation = evaluator.evaluate(cand.polyline, cand.roadSegments)
           // 中间断言：命中的轨迹还没被评估过就先判一次——
           // freshRoutes 已经收下（并入图有价值，与它能不能交付无关），
           // 但"值不值得作为交付候选 / 值不值得再重搜一次"由断言决定。
@@ -2970,8 +2971,8 @@ export class RouteService {
             triedWaypointSets.push(strategy.waypoints.slice())
             plans++
             finalPlans++
-            const plan: RoutePlanResult = await this.planDrivingRoute(
-              context, origin, destination, fixed.concat(strategy.waypoints))
+            const plan: RoutePlanResult = await this.planFill(session, context, origin, destination,
+          fixed.concat(strategy.waypoints))
             if (!plan.serviceOk || plan.routes.length === 0) {
               continue
             }
@@ -2985,7 +2986,7 @@ export class RouteService {
                 continue
               }
               fresh.push(cand)
-              const ev: RouteEvaluation = evaluator.evaluate(cand.polyline)
+              const ev: RouteEvaluation = evaluator.evaluate(cand.polyline, cand.roadSegments)
               const riskChanged: boolean = RouteService.changesRiskPlateau(
                 ev, bestRemaining, refineHitIds)
               const riskKey: string = RouteService.riskPlateauKey(ev.hitIds)
@@ -3116,8 +3117,8 @@ export class RouteService {
           }
           triedWaypointSets.push([pt])
           plans++
-          const cand: RoutePlanResult = await this.planDrivingRoute(
-            context, origin, destination, fixed.concat([pt]))
+          const cand: RoutePlanResult = await this.planFill(session, context, origin, destination,
+          fixed.concat([pt]))
           if (!cand.serviceOk || cand.routes.length === 0) {
             continue
           }
@@ -3173,7 +3174,7 @@ export class RouteService {
           }
           // 折线先进图：这一轮问出来的那条"贴着的路"就是后面定向禁行的解空间
           engine.addSourcesAndRebuild([c0])
-          const ev: RouteEvaluation = evaluator.evaluate(c0.polyline)
+          const ev: RouteEvaluation = evaluator.evaluate(c0.polyline, c0.roadSegments)
           // 命中更少但多绕太远的不采纳：这一轮问的是"贴着走的下一条路"，
           // 正常只多几十米。实测基准 2285m，成功那条 2354m（+69m）；
           // 同一轮另一侧给出的 3103m 就该被挡住。
@@ -3274,7 +3275,7 @@ export class RouteService {
           mode: spec.value,
           minClearM: farClearM,
           requiredClearM: spec.minClearM,
-          validation: validator.validate(farOnly.polyline),
+          validation: validator.validate(farOnly.polyline, false, farOnly.roadSegments),
           farDetour: true,
           extraRatio: baseLenM > 0 ? farLenM / baseLenM - 1 : 0
         }
@@ -3301,9 +3302,13 @@ export class RouteService {
         mode: spec.value,
         minClearM: deliveredClear,
         requiredClearM: spec.minClearM,
-        validation: validator.validate(bestRoute.polyline),
+        validation: validator.validate(bestRoute.polyline, engine.wasSearchTruncated(), bestRoute.roadSegments),
         // 长途 OD 是"自动档省时间"而不是"这条路不可能"：把完整预算留给用户主动点击
-        manualDetourAvailable: reduced
+        manualDetourAvailable: reduced,
+        failureReason: deliveredWarp.warped ? RouteFailureReason.INVALID_ROUTE
+          : (!bestPassesFixed ? RouteFailureReason.WAYPOINT_REJECTED
+            : (engine.wasSearchTruncated() ? RouteFailureReason.SEARCH_TRUNCATED
+              : RouteFailureReason.REMAINING_CAMERA_RISK))
       }
     }
     bestRoute.cameraCount = 0
@@ -3322,7 +3327,7 @@ export class RouteService {
       mode: spec.value,
       minClearM: deliveredClear,
       requiredClearM: spec.minClearM,
-      validation: validator.validate(bestRoute.polyline)
+      validation: validator.validate(bestRoute.polyline, false, bestRoute.roadSegments)
     }
   }
 
@@ -3376,7 +3381,7 @@ export class RouteService {
    */
   static countRemainingActiveOnRoute(polyline: Array<mapCommon.LatLng>,
     pool: Array<CameraCandidate>, roadSegments?: Array<RouteSegment>): number {
-    return RouteService.evaluateAvoidMetrics(polyline, pool, roadSegments).remaining
+    return RouteService.matchCamerasOnRoute(polyline, pool, ROUTE_CAMERA_THRESHOLD_M, roadSegments).length
   }
 
   /**
@@ -3428,8 +3433,11 @@ export class RouteService {
    * 三条候选各打一遍只是噪声，等真要画圈时再聚合。
    */
   static summarizeRoute(route: RoutePlanItem, pool: Array<CameraCandidate>): RouteCameraSummary {
-    const hits: Array<RouteHit> = RouteService.activeHitsOnRoute(route, pool)
+    const matched: Array<MatchedCamera> = []
+    const hits: Array<RouteHit> = RouteService.collectHits(route, pool, ROUTE_CAMERA_THRESHOLD_M, matched)
+    matched.sort((x: MatchedCamera, y: MatchedCamera): number => x.distanceMeters - y.distanceMeters)
     return {
+      matchedCameras: matched,
       hits: hits,
       count: hits.length,
       clusterCount: hits.length === 0 ? 0 : analyzeRiskClusters(hits).length,
@@ -3675,7 +3683,7 @@ export class RouteService {
    * 详见 isDirectionRelevant 的说明。
    */
   private static collectHits(route: RoutePlanItem, pool: Array<CameraCandidate>,
-    radiusM: number): Array<RouteHit> {
+    radiusM: number, matched?: Array<MatchedCamera>): Array<RouteHit> {
     const hits: Array<RouteHit> = []
     if (route.polyline.length < 2) {
       return hits
@@ -3728,6 +3736,9 @@ export class RouteService {
         continue
       }
       hits.push(hit)
+      if (matched !== undefined) {
+        matched.push({ data: pool[i].data, distanceMeters: hit.cameraOffsetM, alignedPosition: aligned })
+      }
     }
     if (carriagewaySkipped > 0) {
       logi('carriageway filtered ' + carriagewaySkipped + ' camera(s) on ' + route.polyline.length + 'pt route')

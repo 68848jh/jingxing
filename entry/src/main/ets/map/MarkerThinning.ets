@@ -46,39 +46,41 @@ const GRID_LNG_STRIDE: number = 100000
 /**
  * 根据当前 zoom 与上一档位（prevTier < 0 表示首次判定无滞回）计算目标 LOD 档位。
  */
-export function resolveLodTier(zoom: number, prevTier: number): number {
+export function resolveLodTier(zoom: number, prevTier: number, routeVisible: boolean = false): number {
+  // 路线总览优先保证折线可见。仅调整背景图标，街道级恢复全量，命中圈始终独立绘制。
+  const displayZoom: number = routeVisible ? zoom - 2.5 : zoom
   if (prevTier < 0) {
-    if (zoom < ZOOM_THRESHOLD_T0_T1) {
+    if (displayZoom < ZOOM_THRESHOLD_T0_T1) {
       return LOD_TIER_OVERVIEW
     }
-    if (zoom < ZOOM_THRESHOLD_T1_T2) {
+    if (displayZoom < ZOOM_THRESHOLD_T1_T2) {
       return LOD_TIER_DISTRICT
     }
     return LOD_TIER_FULL
   }
   if (prevTier === LOD_TIER_OVERVIEW) {
-    if (zoom >= ZOOM_THRESHOLD_T1_T2 + ZOOM_HYSTERESIS) {
+    if (displayZoom >= ZOOM_THRESHOLD_T1_T2 + ZOOM_HYSTERESIS) {
       return LOD_TIER_FULL
     }
-    if (zoom >= ZOOM_THRESHOLD_T0_T1 + ZOOM_HYSTERESIS) {
+    if (displayZoom >= ZOOM_THRESHOLD_T0_T1 + ZOOM_HYSTERESIS) {
       return LOD_TIER_DISTRICT
     }
     return LOD_TIER_OVERVIEW
   }
   if (prevTier === LOD_TIER_DISTRICT) {
-    if (zoom >= ZOOM_THRESHOLD_T1_T2 + ZOOM_HYSTERESIS) {
+    if (displayZoom >= ZOOM_THRESHOLD_T1_T2 + ZOOM_HYSTERESIS) {
       return LOD_TIER_FULL
     }
-    if (zoom < ZOOM_THRESHOLD_T0_T1 - ZOOM_HYSTERESIS) {
+    if (displayZoom < ZOOM_THRESHOLD_T0_T1 - ZOOM_HYSTERESIS) {
       return LOD_TIER_OVERVIEW
     }
     return LOD_TIER_DISTRICT
   }
   // prevTier === LOD_TIER_FULL
-  if (zoom < ZOOM_THRESHOLD_T0_T1 - ZOOM_HYSTERESIS) {
+  if (displayZoom < ZOOM_THRESHOLD_T0_T1 - ZOOM_HYSTERESIS) {
     return LOD_TIER_OVERVIEW
   }
-  if (zoom < ZOOM_THRESHOLD_T1_T2 - ZOOM_HYSTERESIS) {
+  if (displayZoom < ZOOM_THRESHOLD_T1_T2 - ZOOM_HYSTERESIS) {
     return LOD_TIER_DISTRICT
   }
   return LOD_TIER_FULL

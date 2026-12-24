@@ -69,3 +69,84 @@ data
 limitedTime
 limitedWeek
 limitedNumber
+# 用户活跃统计上报（UsageAnalytics，服务端按固定字段名校验）
+# release 混淆会把 installId/counts 改名成 o178/p178，服务端按严格 schema 直接回 400
+installId
+day
+versionCode
+versionName
+counts
+search
+plan
+navigate
+permit
+favorite
+largeFont
+# 【必须保留】本地持久化的 JSON 字段：release 混淆每次构建生成不同属性名，
+# 跨版本/跨构建读取旧数据会因键名对不上而全部丢弃（规划历史、收藏路线、快照、学习库等）
+# 规划历史（RouteHistoryService，Preferences）
+destName
+destLat
+destLng
+destCoord
+originLabel
+originLat
+originLng
+summary
+ok
+distanceMeters
+durationSeconds
+cameraCount
+viaWaypoints
+plannedAt
+# 收藏项与收藏路线附加数据（FavoriteModel）
+route
+flat
+roadSegments
+deliveryVerified
+savedAt
+snapshot
+# 路线段（RouteSegment / LearningSegmentData）
+name
+action
+start
+end
+# 匿名绕行学习本地缓存（RouteLearningService）
+source
+support
+origin
+destination
+polyline
+segments
+via
+avoided
+roads
+baseRoads
+# 活跃统计本地日累计状态（UsageAnalytics）
+current
+pending
+previous
+# 华为账号资料缓存（HuaweiAccountService）
+unionId
+nickName
+avatarUri
+# 进京证自动续办行程与待核实记录（BjzRenewService）
+vId
+plate
+hpzl
+info
+effectiveDate
+startedAt
+district
+districtCode
+address
+mapLongitude
+mapLatitude
+reasonCode
+reasonLabel
+roadCode
+roadName
+applyDate
+foreignPerson
+inBeijing
+stayAddress

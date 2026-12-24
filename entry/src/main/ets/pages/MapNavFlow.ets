@@ -6,6 +6,7 @@ import { mapCommon } from '@kit.MapKit'
 import { CoordSystem } from '../models/MapDataSource'
 import { LocateResult, LocateState, LocationPermLevel, LocationService } from '../services/LocationService'
 import { NavProgress, NavService, RouteProjection } from '../services/NavService'
+import { usageAnalytics, UsageAction } from '../services/UsageAnalytics'
 import { CameraPointStatus, MapMarkerData } from '../models/MapDataSource'
 import { CameraCandidate, MatchedCamera, RoutePlanItem, RouteService, ROUTE_CAMERA_THRESHOLD_M } from '../services/RouteService'
 import { makeLogger } from '../utils/AppLog'
@@ -81,9 +82,9 @@ export interface NavFlowHost extends NavTrackingState {
   navTickBusy: boolean
   navTickOwner: number
   routePanelVisible: boolean
+  routePanelCollapsed: boolean
   editingEnd: string
   editingText: string
-  editSuggestions: Array<string>
   engine: MapEngine
   showToast(message: string, isError: boolean): void
   stopNav(backToRoute: boolean): void
@@ -136,7 +137,6 @@ export async function startNavFlow(host: NavFlowHost): Promise<void> {
 
   host.editingEnd = ''
   host.editingText = ''
-  host.editSuggestions = []
   host.navStopFlag = false
   host.navTickBusy = false
   host.navTickOwner = 0
@@ -149,6 +149,7 @@ export async function startNavFlow(host: NavFlowHost): Promise<void> {
   host.navRouteCameras = buildRouteCameras(route, host.routeCameraPool)
   host.navNextCamera = nextCameraAhead(host.navRouteCameras, 0)
   host.routePanelVisible = false
+  host.routePanelCollapsed = false
   host.showToast('导航已开始，正在沿路线跟踪进度', false)
   host.engine.clearAvoidFailureCircles()
   // 描线只建一次，后续每次 tick 只改"剩余段"的点（见 MapEngine.updateNavProgressLine）
@@ -164,6 +165,7 @@ export async function startNavFlow(host: NavFlowHost): Promise<void> {
     host.engine.updateNavProgressLine(route.polyline, 0)
     host.navDrawnM = 0
   }
+  usageAnalytics.record(UsageAction.NAVIGATE)
   log.i('nav started: route[' + idx + '] ' + Math.round(route.distanceMeters) + 'm, '
     + route.polyline.length + ' points')
   // 连续定位订阅（NAVIGATION 场景）：导航期间系统持续上报，tick 只读最新帧。
@@ -306,7 +308,7 @@ export function buildRouteCameras(route: RoutePlanItem,
     return out
   }
   const matched: Array<MatchedCamera> = RouteService.matchCamerasOnRoute(
-    route.polyline, routeCameraPool, ROUTE_CAMERA_THRESHOLD_M)
+    route.polyline, routeCameraPool, ROUTE_CAMERA_THRESHOLD_M, route.roadSegments)
   for (let i = 0; i < matched.length; i++) {
     // 停拍点位不该出现在"下一拍摄点"里
     const status: CameraPointStatus | undefined = matched[i].data.pointStatus

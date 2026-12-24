@@ -40,6 +40,7 @@ import { mapCommon } from '@kit.MapKit'
 import { RoadEdge, RoadNetworkEngine, RoadNode } from './RoadNetworkEngine'
 import { pointToSegmentDistanceM } from './RouteGeometry'
 import { CameraDirectionEngine } from './CameraDirectionEngine'
+import { CameraCandidate } from './RouteService'
 import { CameraSpatialEngine } from './CameraSpatialEngine'
 import { LearningProfile, LearnedRiskArea } from './RouteLearningService'
 import { yieldToUiIfDue } from '../utils/CoopYield'
@@ -186,6 +187,7 @@ export interface RouteSearchOptions {
    * 默认 false（软避让）。用户明确要求"严格避让"时才传 true。
    */
   hardAvoid: boolean
+  edgeHit?: (from: mapCommon.LatLng, to: mapCommon.LatLng, name: string, camera: CameraCandidate) => boolean
   /**
    * 搜索节点上限：防止在大图上无解搜索吃掉几百毫秒。
    * 超出上限返回当前最优（不保证最优），日志会标注 truncated。
@@ -365,7 +367,7 @@ interface SettledNode {
   prevViaEdge: number
 }
 
-/** 一条路径的完整代价统计（统一重算口径，rebuild 与 concatPaths 共用） */
+/** 一条路径的完整代价统计（统一重算口径，主路径与偏离路径 共用） */
 interface PathMetrics {
   lengthM: number
   durationS: number
@@ -441,7 +443,7 @@ export class RouteSearchEngine {
    * bannedEdges / bannedNodes 是 Yen 算法用来"绕开上一次路径的某个偏离点"的。
    */
   private astar(fromNode: number, toNode: number, bannedEdges: Set<number>,
-    bannedNodes: Set<number>): SearchResult {
+    bannedNodes: Set<number>, prefixNodes: Array<number> = [], prefixEdges: Array<number> = []): SearchResult {
     if (fromNode < 0 || toNode < 0 || this.graph.nodeCount() === 0) {
       return { path: null, expanded: 0, truncated: false, cost: Number.MAX_VALUE }
     }
@@ -500,7 +502,10 @@ export class RouteSearchEngine {
         if (bannedNodes.has(edge.to)) {
           continue
         }
-        const edgeCost: number = this.edgeCost(edge, cur.viaEdge)
+        // 偏离后的第一步也计入前缀驶入路口的转弯成本。
+        const incoming: number = cur.viaEdge < 0 && prefixEdges.length > 0
+          ? prefixEdges[prefixEdges.length - 1] : cur.viaEdge
+        const edgeCost: number = this.edgeCost(edge, incoming)
         if (!isFinite(edgeCost)) {
           continue
         }
@@ -521,13 +526,13 @@ export class RouteSearchEngine {
     if (goalViaEdge < 0) {
       return { path: null, expanded: expanded, truncated: truncated, cost: Number.MAX_VALUE }
     }
-    const path: GraphPathEx = this.rebuild(fromNode, toNode, goalViaEdge, settled)
+    const path: GraphPathEx = this.rebuild(fromNode, toNode, goalViaEdge, settled, prefixNodes, prefixEdges)
     return { path: path, expanded: expanded, truncated: truncated, cost: path.totalCost }
   }
 
   /** 从 settled 表回溯出完整路径（顶点序列 + 边序列 + 各项代价） */
   private rebuild(fromNode: number, toNode: number, goalViaEdge: number,
-    settled: Map<number, SettledNode>): GraphPathEx {
+    settled: Map<number, SettledNode>, prefixNodes: Array<number>, prefixEdges: Array<number>): GraphPathEx {
     const nodeSeq: Array<number> = []
     const edgeSeq: Array<number> = []
     let cur: number = toNode
@@ -548,10 +553,12 @@ export class RouteSearchEngine {
     nodeSeq.push(fromNode)
     nodeSeq.reverse()
     edgeSeq.reverse()
-    const metrics: PathMetrics = this.computePathMetrics(edgeSeq)
+    // 只评估拼接后的整条候选，避免重复计算偏离段。
+    const edges: Array<number> = prefixEdges.length === 0 ? edgeSeq : prefixEdges.concat(edgeSeq)
+    const metrics: PathMetrics = this.computePathMetrics(edges)
     return {
-      nodes: nodeSeq,
-      edges: edgeSeq,
+      nodes: prefixEdges.length === 0 ? nodeSeq : prefixNodes.slice(0, -1).concat(nodeSeq),
+      edges: edges,
       lengthM: metrics.lengthM,
       durationS: metrics.durationS,
       riskCost: metrics.riskCost,
@@ -562,7 +569,7 @@ export class RouteSearchEngine {
 
   /**
    * 对完整边序列统一重算代价（里程 / 时长 / 风险 / 转弯 / 总代价 / 命中 tag）。
-   * rebuild 与 concatPaths 都走它，保证两处口径一致。
+   * 主路径与偏离路径 都走它，保证两处口径一致。
    *
    * 【时长口径】逐边按"该边所属源路线的平均速度"累加，取不到才回落到全图均值。
    * 此前这里用全程统一平均速度，而 A* 的 edgeCost 用固定 8m/s，
@@ -612,6 +619,10 @@ export class RouteSearchEngine {
     if (edgeSeq.length === 0) {
       return 0
     }
+    // 经过 A* 的硬约束边已经逐边验过，不能用丢失路名的整线近似再次判死。
+    if (this.options.hardAvoid && this.options.edgeHit !== undefined) {
+      return 0
+    }
     const points: Array<mapCommon.LatLng> = []
     points.push(this.graph.node(this.graph.edge(edgeSeq[0]).from).position)
     for (let i = 0; i < edgeSeq.length; i++) {
@@ -642,6 +653,9 @@ export class RouteSearchEngine {
     let cost: number = 0
     for (let i = 0; i < nearby.length; i++) {
       const cam = nearby[i]
+      if (this.options.edgeHit !== undefined && this.bannedCameras.has(cam.candidate.data.id)) {
+        continue
+      }
       const near: Array<number> = this.nearestSegment(cam.position, points)
       const d: number = near[0]
       if (d >= RISK_RADIUS_M) {
@@ -961,6 +975,16 @@ export class RouteSearchEngine {
       if (d >= RISK_RADIUS_M) {
         continue
       }
+      // 加宽半径仅粗筛。硬避让和定向禁行使用与最终验收相同的扇形投影及主辅路规则。
+      if (this.options.edgeHit !== undefined && (this.options.hardAvoid || this.bannedCameras.has(cam.candidate.data.id))) {
+        if (d <= HARD_BLOCK_RADIUS_M && this.options.edgeHit(from, to, edge.roadName, cam.candidate)) {
+          if (hardBlocks !== undefined) {
+            hardBlocks.push({ cameraId: cam.candidate.data.id, detail: 'edge=' + edge.id + ' shared-match' })
+          }
+          return Number.POSITIVE_INFINITY
+        }
+        continue
+      }
       // 车相对镜头的方位（镜头→车）：镜头视野锥角要用。
       //
       // 【必须用最近投影点，不能用边中点】一条 200 米的边穿过单向摄像头时，
@@ -1165,7 +1189,7 @@ export class RouteSearchEngine {
   }
 
   /**
-   * 在整条路径上挑偏离点：优先路口和风险附近，数量不足时用均匀采样补齐；
+   * 在整条路径上挑偏离点：唯一出边必然已被禁用，偏离预算只用于有分支的路口；
    * 点太多时也在完整路径范围内抽样，不再固定截取起点侧前 8 个顶点。
    */
   private selectSpurIndices(path: GraphPathEx, maxCount: number,
@@ -1175,42 +1199,16 @@ export class RouteSearchEngine {
     if (count <= 0 || maxCount <= 0) {
       return out
     }
-    const preferred: Array<number> = []
+    const junctions: Array<number> = []
     for (let i = 0; i < count; i++) {
-      if (excluded.has(i)) {
-        continue
-      }
-      const node: RoadNode = this.graph.node(path.nodes[i])
-      if (node.outEdges.length > 1
-        || this.index.queryRadius(node.position, RISK_RADIUS_M, true).length > 0) {
-        preferred.push(i)
+      if (!excluded.has(i) && this.graph.node(path.nodes[i]).outEdges.length > 1) {
+        junctions.push(i)
       }
     }
-    const selected: Set<number> = new Set<number>()
-    const preferredCount: number = Math.min(maxCount, preferred.length)
-    for (let s = 0; s < preferredCount; s++) {
-      const pos: number = preferredCount === 1 ? 0
-        : Math.round(s * (preferred.length - 1) / (preferredCount - 1))
-      selected.add(preferred[pos])
-    }
-    // 优先点不足时仍从完整路径均匀采样；排除已经试过的点，供下一批继续搜索
-    for (let s = 0; s < maxCount && selected.size < maxCount; s++) {
-      const idx: number = maxCount === 1 ? Math.floor((count - 1) / 2)
-        : Math.round(s * (count - 1) / (maxCount - 1))
-      if (!excluded.has(idx)) {
-        selected.add(idx)
-      }
-    }
-    // 排除点与均匀采样点重叠时，顺序补齐，保证这一批真正用满名额
-    for (let i = 0; i < count && selected.size < maxCount; i++) {
-      if (!excluded.has(i)) {
-        selected.add(i)
-      }
-    }
-    for (let i = 0; i < count && out.length < maxCount; i++) {
-      if (selected.has(i)) {
-        out.push(i)
-      }
+    const take: number = Math.min(maxCount, junctions.length)
+    for (let i = 0; i < take; i++) {
+      const pos: number = take === 1 ? 0 : Math.round(i * (junctions.length - 1) / (take - 1))
+      out.push(junctions[pos])
     }
     return out
   }
@@ -1300,7 +1298,8 @@ export class RouteSearchEngine {
     const out: Array<GraphPathEx> = []
     let truncated: boolean = false
     let expandedNodes: number = 0
-    if (k <= 0) {
+    if (!Number.isInteger(k) || k <= 0 || !Number.isInteger(fromNode) || !Number.isInteger(toNode)
+      || fromNode < 0 || toNode < 0 || fromNode >= this.graph.nodeCount() || toNode >= this.graph.nodeCount()) {
       return { paths: out, truncated: truncated, expandedNodes: 0, reason: 'invalid' }
     }
     // 连通性预检：起终点在图上根本不连通时，A* 要把整个可达集探完才能确认失败
@@ -1315,10 +1314,13 @@ export class RouteSearchEngine {
     await yieldToUiIfDue('first-astar')
     const first: SearchResult = this.astar(fromNode, toNode, new Set<number>(), new Set<number>())
     expandedNodes += first.expanded
-    if (first.path === null) {
-      return { paths: out, truncated: truncated, expandedNodes: expandedNodes, reason: 'no_path' }
-    }
     truncated = truncated || first.truncated
+    if (first.path === null) {
+      return {
+        paths: out, truncated: truncated, expandedNodes: expandedNodes,
+        reason: truncated ? 'partial' : 'no_path'
+      }
+    }
     out.push(first.path)
     // 候选池：每次迭代都从池里取最小代价，取完补新的
     const candidates: Array<GraphPathEx> = []
@@ -1377,7 +1379,8 @@ export class RouteSearchEngine {
           // Yen 一轮里会对多个偏离点各跑一次 A*，全部在同一个同步块里。
           // 复杂图上 8 个偏离点就是几百毫秒无帧——每次 A* 前先让一帧。
           await yieldToUiIfDue('yen-spur')
-          const spurResult: SearchResult = this.astar(spurNode, toNode, bannedEdges, bannedNodes)
+          const spurResult: SearchResult = this.astar(spurNode, toNode, bannedEdges, bannedNodes,
+            prefixNodes, prefixEdges)
           expandedNodes += spurResult.expanded
           if (spurResult.truncated) {
             truncated = true
@@ -1385,8 +1388,7 @@ export class RouteSearchEngine {
           if (spurResult.path === null) {
             continue
           }
-          // 拼接：前缀边 + 偏离段
-          const merged: GraphPathEx = this.concatPaths(prefixNodes, prefixEdges, spurResult.path)
+          const merged: GraphPathEx = spurResult.path
           const key: string = RouteSearchEngine.pathKey(merged)
           if (seen.has(key)) {
             continue
@@ -1435,22 +1437,5 @@ export class RouteSearchEngine {
 
   private static pathKey(p: GraphPathEx): string {
     return p.nodes.join('-')
-  }
-
-  /** 把"前缀 + 偏离段"拼成一条完整路径，并重算全部代价 */
-  private concatPaths(prefixNodes: Array<number>,
-    prefixEdges: Array<number>, spur: GraphPathEx): GraphPathEx {
-    const nodes: Array<number> = prefixNodes.slice(0, prefixNodes.length - 1).concat(spur.nodes)
-    const edges: Array<number> = prefixEdges.concat(spur.edges)
-    const metrics: PathMetrics = this.computePathMetrics(edges)
-    return {
-      nodes: nodes,
-      edges: edges,
-      lengthM: metrics.lengthM,
-      durationS: metrics.durationS,
-      riskCost: metrics.riskCost,
-      totalCost: metrics.totalCost,
-      hitTags: metrics.hitTags
-    }
   }
 }

@@ -54,9 +54,14 @@ export function toFixedPointName(label: string): string {
   return rest !== '' ? rest : ORIGIN_FOLLOW_LABEL
 }
 
-export interface RoutePanelState extends MarkerSelectionState {
-  selectedMarker: MapMarkerData | null
+export interface RoutePanelCollapseState {
   routePanelVisible: boolean
+  /** 信息卡打开时临时收起路线面板；路线数据与地图折线仍保留 */
+  routePanelCollapsed: boolean
+}
+
+export interface RoutePanelState extends MarkerSelectionState, RoutePanelCollapseState {
+  selectedMarker: MapMarkerData | null
   routeLoading: boolean
   /** 「等待用户点开始规划」状态：面板已开但还没真正算路 */
   routeAwaitingConfirm: boolean
@@ -104,7 +109,6 @@ export interface RoutePanelState extends MarkerSelectionState {
    */
   routeStale: boolean
   editingEnd: string
-  editSuggestions: Array<string>
 }
 
 /**
@@ -125,6 +129,7 @@ export function prepareRoutePlanningState(
 ): void {
   dismissSelectedMarkerState(state)
   state.routePanelVisible = true
+  state.routePanelCollapsed = false
   // 【不立刻 loading】等用户点面板底部的「开始规划」才真正发起请求。
   // 这里只把面板打开、起终点填好，让用户先确认要算这条线。
   state.routeLoading = false
@@ -141,7 +146,6 @@ export function prepareRoutePlanningState(
   state.routeCameraPool = []
   state.routeFailedClusters = []
   state.editingEnd = ''
-  state.editSuggestions = []
   state.routeTarget = target
   if (!keepOrigin) {
     state.routeOriginLabel = ''
@@ -155,6 +159,7 @@ export function prepareRoutePlanningState(
 
 export function resetRoutePlanState(state: RoutePanelState): void {
   state.routePanelVisible = false
+  state.routePanelCollapsed = false
   state.routeLoading = false
   state.routeAwaitingConfirm = false
   state.routeStale = false
@@ -171,5 +176,20 @@ export function resetRoutePlanState(state: RoutePanelState): void {
   state.routeViaWaypoints = []
   state.routeAvoidPoints = []
   state.editingEnd = ''
-  state.editSuggestions = []
+}
+
+export function collapseRoutePanelForMarker(state: RoutePanelCollapseState): void {
+  if (!state.routePanelVisible) {
+    return
+  }
+  state.routePanelVisible = false
+  state.routePanelCollapsed = true
+}
+
+export function restoreRoutePanelAfterMarker(state: RoutePanelCollapseState): void {
+  if (!state.routePanelCollapsed) {
+    return
+  }
+  state.routePanelCollapsed = false
+  state.routePanelVisible = true
 }

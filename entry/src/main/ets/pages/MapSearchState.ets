@@ -6,7 +6,6 @@ export interface SearchUiState {
   searchHistoryItems: SearchHistoryItem[]
   editingEnd: string
   editingText: string
-  editSuggestions: Array<string>
 }
 
 export function updateSearchHistoryBoard(
@@ -30,19 +29,7 @@ export function resetSearchHistory(state: SearchUiState): void {
   state.searchHistoryVisible = false
 }
 
-export function setEndpointEditorState(
-  state: SearchUiState,
-  which: string,
-  text: string,
-  suggestions: Array<string>
-): void {
-  state.editingEnd = which
-  state.editingText = text
-  state.editSuggestions = suggestions
-}
-
 export function clearEndpointEditorState(state: SearchUiState): void {
   state.editingEnd = ''
   state.editingText = ''
-  state.editSuggestions = []
 }

@@ -1,3 +1,4 @@
+import { REMOTE_CONFIG_VERSION_KEY, remoteConfigService } from '../services/RemoteConfigService'
 import { HdsNavDestination, HdsNavDestinationTitleMode } from '@kit.UIDesignKit'
 import { BjzSessionState, bjzSessionService } from '../services/BjzSessionService'
 import { bjzPermitService, BjzOuterApplicationInfo, validTrip } from '../services/BjzPermitService'
@@ -15,7 +16,7 @@ import {
   isExpiredPermit,
   isRejectedPermit,
   isPendingEffectPermit,
-  parseBjzTime, todayStart, formatBjzDate
+  permitHistory, parseBjzTime, todayStart, formatBjzDate
 } from '../models/BjzModels'
 import {
   COLOR_ACCENT,
@@ -132,6 +133,11 @@ struct PermitApplyPage {
   /** 车辆列表 */
   @State private vehicles: Array<BjzVehicle> = []
   /** 证件列表 */
+  @State private expandedHistory: string = ''
+  @State private historyType: BjzPermitType | undefined = undefined
+  @StorageProp(REMOTE_CONFIG_VERSION_KEY) @Watch('refreshHistoryConfig') configRevision: number = 0
+  @State private showHistory: boolean = remoteConfigService.isPermitHistoryEnabled()
+  @State private showHistoryFilter: boolean = remoteConfigService.isPermitHistoryFilterEnabled()
   @State private permits: Array<BjzPermitRecord> = []
   /** 页面提示（一句话） */
   @State private tip: string = ''
@@ -380,6 +386,8 @@ struct PermitApplyPage {
     this.consent = false
     this.autoRenew = false
     this.cancelEditing()
+    this.expandedHistory = ''
+    this.historyType = undefined
     this.vehicles = []
     this.permits = []
     try {
@@ -1553,7 +1561,7 @@ struct PermitApplyPage {
   PermitStatus(label: string, record: BjzPermitRecord | undefined) {
     Column({ space: 8 }) {
       Row({ space: 12 }) {
-        Text(label).fontSize(TEXT_CAPTION).fontColor(COLOR_TEXT_SECONDARY).width(52)
+        Text(label).fontSize(TEXT_CAPTION).fontColor(COLOR_TEXT_SECONDARY).constraintSize({ maxWidth: '40%' })
         Text(record ? this.permitSummary(record) : '未办理')
           .fontSize(TEXT_CAPTION).fontWeight(FontWeight.Medium)
           .fontColor(record ? this.permitColor(record) : COLOR_TEXT_MUTED)
@@ -1565,6 +1573,61 @@ struct PermitApplyPage {
           .width('100%').padding(12).backgroundColor(COLOR_BUTTON_BACKGROUND).borderRadius(SIZE_BUTTON_RADIUS)
       }
     }.width('100%').alignItems(HorizontalAlign.Start)
+  }
+
+  private refreshHistoryConfig(): void {
+    this.showHistory = remoteConfigService.isPermitHistoryEnabled()
+    this.showHistoryFilter = remoteConfigService.isPermitHistoryFilterEnabled()
+    if (!this.showHistory) {
+      this.expandedHistory = ''
+    }
+    if (!this.showHistoryFilter) {
+      this.historyType = undefined
+    }
+  }
+
+  @Builder
+  HistoryFilter(label: string, type?: BjzPermitType) {
+    Button(label)
+      .layoutWeight(1).constraintSize({ minHeight: 44 })
+      .fontSize(TEXT_CAPTION)
+      .fontColor(this.historyType === type ? COLOR_TEXT_ON_COLOR : COLOR_TEXT_PRIMARY)
+      .backgroundColor(this.historyType === type ? COLOR_ACCENT : COLOR_BUTTON_BACKGROUND)
+      .onClick(() => { this.historyType = type })
+  }
+
+  @Builder
+  PermitHistory(vehicle: BjzVehicle) {
+    Button(this.expandedHistory === vehicle.vId ? '收起办理记录' : '查看办理记录')
+      .width('100%').fontSize(TEXT_CAPTION).fontColor(COLOR_ACCENT)
+      .backgroundColor(COLOR_BUTTON_BACKGROUND)
+      .onClick(() => {
+        this.historyType = undefined
+        this.expandedHistory = this.expandedHistory === vehicle.vId ? '' : vehicle.vId
+      })
+    if (this.expandedHistory === vehicle.vId) {
+      Text('仅显示本次查询返回的记录，完整历史以官方渠道为准。')
+        .fontSize(TEXT_CAPTION_SMALL).fontColor(COLOR_TEXT_SECONDARY).width('100%')
+      if (this.showHistoryFilter) {
+        Row({ space: 6 }) {
+          this.HistoryFilter('全部')
+          this.HistoryFilter('六环内', BjzPermitType.INNER)
+          this.HistoryFilter('六环外', BjzPermitType.OUTER)
+        }.width('100%')
+      }
+      if (permitHistory(this.permits, vehicle, this.historyType).length === 0) {
+        Text(this.historyType === undefined ? '本次未查到办理记录' : '本次未查到该类型的办理记录').fontColor(COLOR_TEXT_MUTED).fontSize(TEXT_CAPTION)
+      }
+      ForEach(permitHistory(this.permits, vehicle, this.historyType), (record: BjzPermitRecord) => {
+        Column({ space: 5 }) {
+          this.PermitStatus(record.permitType === BjzPermitType.INNER ? '六环内' :
+            (record.permitType === BjzPermitType.OUTER ? '六环外' : '待核实'), record)
+          Text('有效期：' + (record.effectiveTime.substring(0, 10) || '待核实') + ' 至 '
+            + (record.expireTime.substring(0, 10) || '待核实'))
+            .fontSize(TEXT_CAPTION_SMALL).fontColor(COLOR_TEXT_SECONDARY).width('100%')
+        }.width('100%')
+      }, (record: BjzPermitRecord): string => JSON.stringify(record))
+    }
   }
 
   @Builder
@@ -1583,6 +1646,9 @@ struct PermitApplyPage {
       Divider().color(COLOR_DIVIDER)
       this.PermitStatus('六环外', this.outerLatestOf(vehicle.vId))
       this.PermitStatus('六环内', this.innerLatestOf(vehicle.vId))
+      if (this.showHistory) {
+        this.PermitHistory(vehicle)
+      }
 
       if (bjzRenewService.pendingDate(vehicle) !== '') {
         Text(bjzRenewService.pendingDate(vehicle) + ' 申请待核实，已暂停重提')

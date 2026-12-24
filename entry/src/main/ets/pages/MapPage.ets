@@ -47,6 +47,7 @@ import { makeLogger } from '../utils/AppLog'
 import { yieldToUi as yieldFrame, resetYieldClock } from '../utils/CoopYield'
 import { image } from '@kit.ImageKit'
 import { SearchBar } from '../components/SearchBar'
+import { usageAnalytics, UsageAction } from '../services/UsageAnalytics'
 import { FixedConfig } from '../config/FixedConfig'
 import { ToastTip } from '../components/ToastTip'
 import { StartupNoticeCard } from '../components/StartupNoticeCard'
@@ -84,7 +85,7 @@ import {
 } from '../models/FavoriteModel'
 import { favoriteService } from '../services/FavoriteService'
 import { LocateResult, LocateState, LocationPermLevel, LocationService } from '../services/LocationService'
-import { SearchHistoryItem, searchHistoryService } from '../services/SearchHistoryService'
+import { SearchHistoryItem } from '../services/SearchHistoryService'
 import {
   PENDING_ROUTE_NAV,
   RouteNavRequest,
@@ -114,10 +115,12 @@ import {
 } from './MapPlaceActions'
 import { dismissSelectedMarkerState } from './MapSelectionState'
 import {
+  collapseRoutePanelForMarker,
   isFollowOriginLabel,
   ORIGIN_FOLLOW_LABEL,
   ORIGIN_FOLLOW_SEP,
-  prepareRoutePlanningState
+  prepareRoutePlanningState,
+  restoreRoutePanelAfterMarker
 } from './MapRouteState'
 import { closeRouteMode, stopNavTracking } from './MapNavActions'
 import {
@@ -126,12 +129,11 @@ import {
   buildRouteCameraPool as buildRouteCameraPoolAction,
   describeAvoidSuccess,
   describeSelectedRoute,
-  describeSelectedRouteByCount,
+  updateRouteCameraSummary,
   pickAvoidBases
 } from './MapRouteActions'
 import { navTickFlow, startNavFlow } from './MapNavFlow'
 import { NavRouteCamera } from './MapNavState'
-import { updateSearchHistoryBoard } from './MapSearchState'
 import { bindEngineCallbacks, LONG_PRESS_MARKER_ID } from './MapEngineBindings'
 import {
   closeShotViewer,
@@ -142,6 +144,7 @@ import {
   changeSearchText,
   clearSearchHistory,
   pickSearchHistory,
+  refreshHistory,
   removeSearchHistory,
   submitSearch
 } from './MapSearchActions'
@@ -176,7 +179,6 @@ import {
   AvoidFailedCluster,
   AvoidPlanOutcome,
   AVOID_VARIANT_POLICIES,
-  AVOID_WAYPOINT_LIMIT,
   AUTO_DETOUR_MAX_DISTANCE_M,
   CameraCandidate,
   MatchedCamera,
@@ -184,9 +186,10 @@ import {
   RoutePlanItem,
   RoutePlanResult,
   RouteService,
-  routeService,
-  WalkCorridorBudget
+  routeService
 } from '../services/RouteService'
+import { avoidFailureText } from './MapAvoidResult'
+import { selectAvoidRoute } from './MapAvoidFlow'
 import {
   LOGIN_TIP_NAVI,
   LOGIN_TIP_ROUTE,
@@ -318,16 +321,8 @@ const RELOAD_GAP_MS: number = 150
  * 实测按钮横向占 1145~1280px（135px ≈ 34vp），取 36 留 2vp 保险。
  */
 const MAP_LOCATE_BTN_RESERVED: number = 36
-/**
- * 色标卡内容宽度（vp）。两列各占 50%，最长一项是"高峰期限行"5 个字。
- *
- * 【为什么是 148】两列各 74，减去圆点 12 + 间距 4，留给文字 58；
- * 11 号字 5 个字是 55，还剩 3vp 余量。原来是 132（每列 66、留给文字 50），
- * 5 个字的说明被硬切掉末尾——应用市场 UX 自检（2026-12-04）报的
- * "文字内容截断"就落在底部色标卡这一片。卡片总宽 148 + 左右内边距 20 = 168，
- * 屏幕 387.7 减去页面边距 32 与定位按钮让位 36 仍有 319，不会顶到右边。
- */
-const LEGEND_CARD_WIDTH: number = 148
+/** 两列各容纳 5 个放大后的汉字及色点，窄屏由父容器限制宽度。 */
+const LEGEND_CARD_WIDTH: number = 210
 /**
  * 底部色标卡占用的高度（vp），供其他浮层让位。
  *
@@ -502,8 +497,8 @@ const LAYER_PANEL_EXTRA_HEIGHT: number = 520
 @Component
 
 export struct MapPage {
-  // 与其他页面共享的搜索内容
-  @Link searchText: string
+  @Prop @Watch('onMapTabActiveChanged') mapTabActive: boolean = true
+  @State searchText: string = ''
 
   /** 搜索历史下拉面板是否展开（内容由 searchHistoryService 提供，这里只管开合） */
   @State searchHistoryVisible: boolean = false
@@ -745,6 +740,7 @@ export struct MapPage {
 
   // 应用内路线规划（Map Kit navi 驾车规划 + 途经拍摄点比对）
   @State @Watch('syncBottomSheetState') routePanelVisible: boolean = false
+  @State routePanelCollapsed: boolean = false
   @State routeLoading: boolean = false
   /**
    * 规划阶段文案（"正在请求路线规划…"等）。
@@ -775,7 +771,6 @@ export struct MapPage {
   // 起终点就地编辑：''=不在编辑，'origin' / 'destination'=正在改哪一端
   @State editingEnd: string = ''
   @State editingText: string = ''
-  @State editSuggestions: Array<string> = []
   /**
    * 用户手动指定的起点（改过起点才非 null）。
    * 不为 null 时重规划不再调定位——否则每次改终点都会把起点拽回当前位置，
@@ -1015,18 +1010,16 @@ export struct MapPage {
 
   /**
    * 选中一个点位并弹出信息卡。
-   * 路线规划面板打开时先收起路线模式（清折线），避免两个底部面板叠加。
+   * 路线规划面板打开时只临时收起面板，保留路线结果；信息卡关闭后恢复面板。
    *
    * @param compact 精简内容（搜索结果、底图要素这类临时展示）
    * @param placeOnly 底图要素模式：去掉核实徽标与路线/导航按钮，只留名称与坐标
-   * @param keepRouteMode 路线模式长按选点卡专用：保住路线模式不被这里关掉。
-   *   选点卡弹出的目的是"给当前这条线补一个角色"，closeRouteMode 会把
-   *   起终点/途经点/避让点全部清空，恰恰毁掉用户正在配的东西。
+   * @param keepRouteMode 路线模式长按选点卡专用：保留面板打开，以便给当前路线添加角色点。
    */
   selectMarker(data: MapMarkerData, compact: boolean, placeOnly: boolean = false,
     keepRouteMode: boolean = false): void {
     if (this.routePanelVisible && !keepRouteMode) {
-      this.closeRouteMode()
+      collapseRoutePanelForMarker(this)
     }
     // 信息卡弹出 = 用户的注意力已转移到点位：搜索框与历史面板没必要再占屏。
     // 这里收一次是兜底——submitSearch/searchPlaceFallback 已分别收过一次，
@@ -1356,7 +1349,7 @@ export struct MapPage {
   }
 
   /**
-   * 模式变了且当前正处于路线模式 → 立即按新模式重算。
+   * 模式变了且当前有路线结果 → 立即按新模式重算。
    * 重算期间置忙标志；期间用户又改了模式时不叠加请求，而是记下来在收尾后再跑一轮，
    * 保证最终展示的结果一定对应当前模式（否则会出现"选的安全模式、结果却是常规的"）。
    */
@@ -1364,7 +1357,8 @@ export struct MapPage {
     if (this.lastPlanMode === '' || this.lastPlanMode === this.routePlanMode) {
       return
     }
-    if (!this.routePanelVisible || this.routeTarget === null || this.routeLoading) {
+    if ((!this.routePanelVisible && !this.routePanelCollapsed)
+      || this.routeTarget === null || this.routeLoading) {
       // 没有在展示的路线：只同步记录，等下次规划自然用新模式。
       // （手动途经点下同样要重算：自动规避照常运行，模式改变绕行净空/偏移档。）
       this.lastPlanMode = this.routePlanMode
@@ -1400,7 +1394,8 @@ export struct MapPage {
       .finally((): void => {
         this.modeReplanBusy = false
         // 规划途中用户又切了模式：再跑一轮，直到结果对应当前模式
-        if (this.lastPlanMode !== this.routePlanMode && this.routePanelVisible
+        if (this.lastPlanMode !== this.routePlanMode
+          && (this.routePanelVisible || this.routePanelCollapsed)
           && this.routeTarget !== null) {
           this.runReplan()
         }
@@ -1807,10 +1802,18 @@ export struct MapPage {
    * 供 MapEndpointActions 等拆分模块通过 host 接口调用，不能声明为 private。
    */
   refreshSearchHistory(): void {
-    updateSearchHistoryBoard(this, searchHistoryService.suggest(this.searchText))
+    refreshHistory(this)
   }
 
   // --- 搜索框输入与历史（实现见 MapSearchActions） ---
+
+  private onMapTabActiveChanged(): void {
+    if (!this.mapTabActive) {
+      // 地图页会保活，关键词为空时也要收起搜索框和历史。
+      this.collapseSearch()
+      this.searchText = ''
+    }
+  }
 
   private onSearchTextChange(value: string): void {
     changeSearchText(this, value)
@@ -1852,14 +1855,14 @@ export struct MapPage {
 
   /**
    * 退出登录后清掉路线模式：路线规划是登录后功能，
-   * 登录态一没，已经展开的路线（折线、方案、面板）就不该继续留着。
+   * 登录态一没，已展开或临时收起的路线（折线、方案、面板）都不该继续留着。
    * 只处理"退出"方向，登录成功不做任何事——用户可能正在别的 Tab。
    */
   private onLoginStateChanged(): void {
     if (this.hwAccountLoggedIn) {
       return
     }
-    if (this.routePanelVisible || this.navActive) {
+    if (this.routePanelVisible || this.routePanelCollapsed || this.navActive) {
       this.closeRouteMode()
       this.showToast('已退出登录，路线规划需重新登录后使用', true)
     }
@@ -2010,6 +2013,7 @@ export struct MapPage {
   private openPetalNavi(params: petalMaps.NaviParams, label: string): void {
     const ctx: common.Context = this.getUIContext().getHostContext() as common.Context
     petalMaps.openMapNavi(ctx, params).then((): void => {
+      usageAnalytics.record(UsageAction.NAVIGATE)
       logi('openMapNavi ok: ' + label)
     }).catch((err: BusinessError): void => {
       loge('openMapNavi failed: ' + sv(err.code) + ' ' + sv(err.message))
@@ -2030,11 +2034,7 @@ export struct MapPage {
   // --- 起终点就地编辑（实现见 MapEndpointActions） ---
 
   private onEditEndpoint(which: string): void {
-    // 进入起终点编辑前先收起搜索历史面板：
-    // 两者都是"输入辅助"浮层，同时出现会互相遮挡、也让人分不清在编辑什么。
-    // 之前确认起终点会写搜索历史 → 刷新数组 → 组件自动弹面板，
-    // 面板一旦弹出就没人关，下次点输入框就变成两个列表叠在一起。
-    this.searchHistoryVisible = false
+    this.collapseSearch()
     beginEndpointEdit(this, which)
   }
 
@@ -2140,7 +2140,8 @@ export struct MapPage {
     }
     this.followOriginLabel(here)
       .then((label: string): void => {
-        if (this.routeOriginOverride !== null || !this.routePanelVisible) {
+        if (this.routeOriginOverride !== null
+          || (!this.routePanelVisible && !this.routePanelCollapsed)) {
           return
         }
         const current: string = this.routeOriginLabel
@@ -2291,22 +2292,16 @@ export struct MapPage {
     await yieldFrame(tag)
   }
 
-  /**
-   * 自动规避是否按精简预算跑（判据在 RouteService.AVOID_SPREAD_*）。
-   *
-   * 【优先复用已有命中】第 5 步已经为每条方案扫过一次点位，命中数组还在手上；
-   * 池子没变（没有避让点）时直接拿它判簇数，不再全量重扫。
-   * 池子变了（并入避让点伪候选）就必须重算——那批伪候选也参与簇数统计。
-   */
-  private reducedBudgetFor(route: RoutePlanItem, pool: Array<CameraCandidate>,
-    cached: Map<RoutePlanItem, RouteCameraSummary> | undefined): boolean {
-    if (cached !== undefined) {
-      const summary: RouteCameraSummary | undefined = cached.get(route)
-      if (summary !== undefined) {
-        return RouteService.autoBudgetReducedFromHits(summary.hits, summary.polylineLength)
-      }
-    }
-    return RouteService.autoBudgetReduced(route, pool)
+  private failRoutePlan(message: string): void {
+    this.engine.clearRouteLines()
+    this.routeItems = []
+    this.routeCameras = []
+    this.routeFailedClusters = []
+    this.routeResultOk = false
+    this.routeResultText = ''
+    this.planStageText = ''
+    this.routeLoading = false
+    this.routeMessage = message || '未找到可用路线，请调整起终点后重试'
   }
 
   /**
@@ -2392,6 +2387,7 @@ export struct MapPage {
     // 否则旧规划（定位/坐标转换/navi 规划/规避重规划可达数秒）的迟到回调
     // 会覆盖本轮的路线/面板/红圈。
     const planSeq: number = ++this.routePlanSeq
+    usageAnalytics.record(UsageAction.PLAN)
     // 【开始算】prepareRoutePlanningState 只负责把面板打开（routeAwaitingConfirm=true），
     // 真正发起算路由本函数负责。可能是面板「开始规划」按钮触发，也可能是
     // 模式切换时的 runReplan——两种入口都在这里统一进入 loading 态。
@@ -2465,8 +2461,7 @@ export struct MapPage {
         return
       }
       if (destination === null) {
-        this.routeLoading = false
-        this.routeMessage = '终点坐标无法对齐到底图坐标系，无法规划路线'
+        this.failRoutePlan('终点坐标无法对齐到底图坐标系，无法规划路线')
         return
       }
 
@@ -2490,11 +2485,9 @@ export struct MapPage {
         log.evt('via_base_filtered', 'raw=' + plan.routes.length + ' valid=' + validBaseRoutes.length)
       }
       if (!plan.serviceOk || validBaseRoutes.length === 0) {
-        this.engine.clearRouteLines()
-        this.routeLoading = false
-        this.routeMessage = plan.serviceOk && viaWaypoints.length > 0
+        this.failRoutePlan(plan.serviceOk && viaWaypoints.length > 0
           ? '算路结果未经过所选途经点，请把途经点移到可通行道路上'
-          : plan.message
+          : plan.message)
         return
       }
       this.routeItems = validBaseRoutes
@@ -2629,95 +2622,16 @@ export struct MapPage {
         poolWithAvoid, samePool ? routeSummaries : undefined)
       markPlan('bases')
       this.planStageText = '正在尝试规避绕行…'
-      let outcome: AvoidPlanOutcome | null = null
-      /** 真正产成交付路线的基准：学习案例必须绑定它，不能误用 baseOrder[0] */
-      let successfulBase: RoutePlanItem | null = null
-      // 绕远档（全避开但超常规里程预算）：常规档优先，各基准都没给出常规档才用它
-      let farOutcome: AvoidPlanOutcome | null = null
-      let farBase: RoutePlanItem | null = null
-      let triedBases: number = 0
-      // 【手动途经点 + 自动规避共用同一流程】用户长按添加的途经点作为"固定途经点"
-      // 传给规避算法：每次绕行重规划都带上它们（路线必经过用户指定的点），
-      // 绕行布点只在剩余的 navi 名额（5 - 用户途经点数）内生成。
-      // 基准方案（第 3 步）本身已按用户途经点规划，基准干净时算法直接判成功。
       const viaCount: number = viaWaypoints.length
-      // 自动档收手的判据：剩余命中又多又散（见 RouteService.AVOID_SPREAD_HITS / _CLUSTERS）。
-      // 一旦成立，换基准方案再试也没意义——三条基准面对的是同一批簇，各跑一轮只是
-      // 把失败时间乘三；基准排序已经把"剩余点位最少"的那条排在最前面。
-      // 路线本来就干净时先用 cameraCount 挡掉，不为省时间反而多付一次全量评估。
-      // 评估是同步的折线 × 点位池比对，前面先让一帧，别和 pickAvoidBases 连成一大段。
-      await this.yieldToUi('spread-check')
-      if (planSeq !== this.routePlanSeq) {
+      const selection = await selectAvoidRoute(ctx, origin, destination, baseOrder, poolWithAvoid,
+        spec, viaWaypoints, manualDetour, samePool ? routeSummaries : undefined,
+        (): boolean => planSeq === this.routePlanSeq)
+      if (selection === null || planSeq !== this.routePlanSeq) {
         return
       }
-      const reducedBudget: boolean = !manualDetour && baseOrder.length > 0
-        && baseOrder[0].cameraCount > 0
-        && this.reducedBudgetFor(baseOrder[0], poolWithAvoid,
-          samePool ? routeSummaries : undefined)
-      const baseLimit: number = reducedBudget ? 1 : baseOrder.length
-      log.evt('avoid_budget', 'reduced=' + reducedBudget + ' bases=' + baseLimit + '/'
-        + baseOrder.length + ' hits=' + (baseOrder.length > 0 ? baseOrder[0].cameraCount : 0))
-      if (baseLimit < baseOrder.length) {
-        logi('avoid: hits spread over multiple clusters, try 1 base only')
-      }
-      // 步行通道预算：本次点击内的所有基准方案共用一份，新的规划请求会新建。
-      // 原来这是 RouteService 里的模块级变量，两个规划并发时会互相清预算。
-      const walkBudget: WalkCorridorBudget = { spentMs: 0, lastAt: 0 }
-      for (let b = 0; b < baseLimit; b++) {
-        // 把"除当前基准之外的其它方案"一并传入，供末段束搜索当种子：
-        // navi 返回的备选是路网上真实不同的路线，比在同一条路上换偏移角度更容易跨走廊。
-        const otherBases: Array<RoutePlanItem> = []
-        for (let o = 0; o < baseOrder.length; o++) {
-          if (o !== b) {
-            otherBases.push(baseOrder[o])
-          }
-        }
-        const attempt: AvoidPlanOutcome = await routeService.planCameraAvoidingRoute(
-          ctx, origin, destination, baseOrder[b], poolWithAvoid, spec.value,
-          viaCount > 0 ? viaWaypoints : undefined, otherBases, manualDetour, reducedBudget,
-          walkBudget)
-        if (planSeq !== this.routePlanSeq) {
-          return
-        }
-        triedBases++
-        if (attempt.success && attempt.route !== null && attempt.farDetour === true) {
-          // 绕远档不算常规档：留作兜底，继续试下一条基准，优先拿预算内的干净路线
-          if (farOutcome === null) {
-            farOutcome = attempt
-            farBase = baseOrder[b]
-          }
-          logi('avoid attempt ' + b + ' [' + spec.value + '] far detour only, try next base')
-          await this.yieldToUi('next-base')
-          if (planSeq !== this.routePlanSeq) {
-            return
-          }
-          continue
-        }
-        if (attempt.success && attempt.route !== null) {
-          outcome = attempt
-          successfulBase = baseOrder[b]
-          break
-        }
-        // 记下本轮结果（outcome 始终是最后一次尝试）；失败簇留到循环外统一取，
-        // 不在这里逐轮写入——否则多基准方案尝试时，红圈可能来自上一条基准方案的折线。
-        outcome = attempt
-        logi('avoid attempt ' + b + ' [' + spec.value + '] failed, remaining='
-          + attempt.routeActiveCount + ', clear=' + Math.round(
-          isFinite(attempt.minClearM) ? Math.min(attempt.minClearM, 99999) : 99999)
-          + 'm, try next base if any')
-        // 每条基准方案尝试完让出一帧：规避评估内部是同步几何计算，
-        // 多基准串行时主线程会连续占用，转圈图标停住。
-        await this.yieldToUi('next-base')
-        if (planSeq !== this.routePlanSeq) {
-          return
-        }
-      }
-      // 没有常规档、但某条基准给出了绕远档：交付绕远档
-      if (farOutcome !== null && (outcome === null || !outcome.success
-        || outcome.route === null)) {
-        outcome = farOutcome
-        successfulBase = farBase
-      }
+      const outcome = selection.outcome
+      const successfulBase = selection.successfulBase
+      const triedBases = selection.triedBases
       // 复杂路线只展示“手动尝试”入口；用户点击后按同样的单次预算再试一次。
       this.routeManualDetourAvailable = outcome !== null && outcome.manualDetourAvailable === true
       markPlan('avoid')
@@ -2735,8 +2649,15 @@ export struct MapPage {
         ? outcome.validation.passed
         : false
       if (outcome !== null && outcome.route !== null && deliveredPassed) {
+        outcome.route.deliveryVerified = true
         // 基准路线本来就干净时，service 会把基准路线本体回传（route === baseOrder[0]）。
         // 那种情况下它已经在列表里了，不能再插一条重复方案。
+        const baselineRoute: RoutePlanItem | null = this.routeItems.length > 0
+          ? this.routeItems[0] : null
+        if (baselineRoute !== null && outcome.route !== baselineRoute) {
+          outcome.route.baselineDistanceMeters = baselineRoute.distanceMeters
+          outcome.route.baselineDurationSeconds = baselineRoute.durationSeconds
+        }
         if (this.routeItems.indexOf(outcome.route) < 0) {
           this.routeItems = [outcome.route].concat(this.routeItems)
         }
@@ -2780,46 +2701,15 @@ export struct MapPage {
           samePool ? routeSummaries.get(shownRoute) : undefined
         const shownSummary: RouteCameraSummary = cachedShown !== undefined
           ? cachedShown : RouteService.summarizeRoute(shownRoute, poolWithAvoid)
+        // 本轮没有交付成功方案。切到未经验收的零命中备选也不能清掉失败状态。
+        for (let i = 0; i < this.routeItems.length; i++) {
+          this.routeItems[i].deliveryVerified = false
+        }
+        shownRoute.deliveryVerified = false
         this.routeFailedClusters = RouteService.failedClustersFromHits(shownSummary.hits)
         const remaining: number = shownSummary.count
-        // 能走到这里只有一个原因：评估路线仍然"经过"若干点位（命中口径内）。
-        // 净空不足不再算失败——那只是"离得不够远"，不是"走了那条路"，
-        // 用户看不出区别，却会看到"规划成功"旁边的红圈，反而更困惑。
-        if (viaRejected) {
-          resultText = '绕行候选未经过所选途经点，已保留原途经点路线'
-          if (remaining > 0) {
-            resultText += '；仍有 ' + remaining + ' 处在拍点位没能避开'
-          }
-        } else if (remaining === 0) {
-          // 理论兜底：进入失败分支但评估路线一个都不剩，属于计数与判定漂移，
-          // 如实说明而不是硬报 N 处（那会和空地图自相矛盾）
-          resultText = '规避失败（' + spec.label + '）：当前路线已不经过在拍点位，'
-            + '但未能确认可交付，请重试'
-        } else {
-          // 有避让点时剩余计数里含避让点：文案要说清"在拍点位/避让点"，
-          // 否则用户数红圈对不上"在拍点位"的措辞
-          resultText = '规避失败（' + spec.label + '）：仍有 ' + remaining
-            + (this.routeAvoidPoints.length > 0
-              ? ' 处在拍点位/避让点没能避开（地图红圈标出）'
-              : ' 处在拍点位没能避开（地图红圈标出）')
-            + '，已按 ' + triedBases
-            + ' 条基准方案尝试，都没有找到全程干净的路线'
-        }
-        // 极端复杂路线为保住响应性只展示基础方案：不能再说"已经尝试绕行但失败"。
-        if (outcome !== null && outcome.degradedReason !== undefined) {
-          resultText = outcome.degradedReason + '；仍有 ' + remaining
-            + (this.routeAvoidPoints.length > 0 ? ' 处在拍点位/避让点' : ' 处在拍点位')
-            + '（地图红圈标出）'
-        }
-        // 手动途经点场景的补充说明：途经点占满 navi 名额时连绕行点都布不了，
-        // 要说清"删途经点才能恢复绕行"，不能让用户以为规避坏了
-        if (viaCount > 0) {
-          resultText = '已按 ' + viaCount + ' 个途经点规划；' + resultText
-          if (viaCount >= AVOID_WAYPOINT_LIMIT) {
-            resultText += '。途经点已占满 ' + AVOID_WAYPOINT_LIMIT
-              + ' 个名额，无法再布绕行点；可删除部分途经点后重试'
-          }
-        }
+        resultText = avoidFailureText(outcome, spec.label, remaining, triedBases, viaCount,
+          viaRejected, this.routeAvoidPoints.length > 0)
         resultOk = false
         // 【不再补 Toast】成败都有面板内的常驻反馈：失败走顶部横幅（含具体 N 处）
         // + 地图红圈 + 下方清单行，成功走清单行绿字。Toast 只是同一结论的第三次播报，
@@ -2849,11 +2739,12 @@ export struct MapPage {
       // 那次成不成"，而不是"哪次算成功了"——难绕的区域往往正是用户反复要去的，
       // 只记成功会让列表在这些场景里永远是空的。成败由 ok + summary 如实标注。
       if (this.routeItems.length > 0 && this.routeSelectedIndex < this.routeItems.length) {
-        this.recordRouteHistory(target, this.routeItems[this.routeSelectedIndex], resultText, resultOk)
+        this.recordRouteHistory(target, this.routeItems[this.routeSelectedIndex],
+          this.routeResultText, this.routeResultOk)
       }
       // 用户手动途经点真正促成了一次全程干净的交付：把这条已验证走法沉淀进学习库。
       // 放在路线绘制之后执行，学习落盘失败也不影响本轮结果。
-      if (resultOk && outcome !== null && outcome.route !== null && viaCount > 0
+      if (this.routeResultOk && outcome !== null && outcome.route !== null && viaCount > 0
         && successfulBase !== null && successfulBase.cameraCount > 0) {
         this.recordManualAvoidanceLearning(ctx, origin, destination, successfulBase,
           outcome.route, poolWithAvoid, viaWaypoints)
@@ -2873,9 +2764,7 @@ export struct MapPage {
       // 异常兜底：同样要把示意线清掉，否则失败提示与地图上的灰线自相矛盾；
       // 只有本轮仍是最新代际时才写回状态，否则交给最新一轮自己收尾。
       if (planSeq === this.routePlanSeq) {
-        this.engine.clearRouteLines()
-        this.routeLoading = false
-        this.routeMessage = '路线规划失败，请稍后重试'
+        this.failRoutePlan('路线规划失败，请稍后重试')
       }
     }
   }
@@ -2886,8 +2775,8 @@ export struct MapPage {
   }
 
   /** 按当前选中方案画折线、比对途经摄像头、移动视野到整条路线（实现见 MapRouteActions） */
-  async applyRouteSelection(fit: boolean, planSeq: number): Promise<void> {
-    await applyRouteSelectionAction(this, fit, planSeq)
+  async applyRouteSelection(fit: boolean, planSeq: number, summary?: RouteCameraSummary): Promise<void> {
+    await applyRouteSelectionAction(this, fit, planSeq, summary)
   }
 
   /**
@@ -3116,19 +3005,49 @@ export struct MapPage {
         avoidedCount: 0,
         remainingActiveCameras: snap.cameraCount
       }
+      restored.roadSegments = snap.roadSegments
+      restored.deliveryVerified = snap.deliveryVerified
       this.stopNav(false)
       this.routeItems = [restored]
       this.routeSelectedIndex = 0
       this.routeDestinationName = snap.destName
       this.routeOriginLabel = snap.originLabel
-      this.routeResultText = snap.summary
-      this.routeResultOk = snap.cameraCount === 0
+      this.routeResultText = '正在复核收藏路线的拍摄点位'
+      this.routeResultOk = false
+      this.routeCameras = []
+      this.routeCameraPool = []
+      this.routeFailedClusters = []
+      this.routeAvoidPoints = []
+      this.routeViaWaypoints = []
+      this.routeOriginOverride = polyline[0]
+      this.engine.clearAvoidPointMarkers()
+      this.engine.clearViaWaypointMarkers()
       this.routeMessage = ''
       this.routeAwaitingConfirm = false
       this.routePanelVisible = true
+      this.routePanelCollapsed = false
       this.routeFavorited = true
+      this.routeStale = false
+      this.routeManualDetourAvailable = false
+      this.routeSearchNote = ''
       const seq: number = ++this.routePlanSeq
-      await this.applyRouteSelection(true, seq)
+      this.routeLoading = true
+      this.planStageText = '正在复核收藏路线的拍摄点位…'
+      try {
+        const pool: Array<CameraCandidate> = await this.buildRouteCameraPool()
+        if (seq !== this.routePlanSeq) {
+          return
+        }
+        this.routeCameraPool = pool
+        const summary: RouteCameraSummary = RouteService.summarizeRoute(restored, pool)
+        updateRouteCameraSummary(this, summary, true)
+        await this.applyRouteSelection(true, seq, summary)
+      } finally {
+        if (seq === this.routePlanSeq) {
+          this.routeLoading = false
+          this.planStageText = ''
+        }
+      }
       if (seq !== this.routePlanSeq) {
         return
       }
@@ -3173,6 +3092,8 @@ export struct MapPage {
       flat: flat,
       distanceMeters: route.distanceMeters,
       durationSeconds: route.durationSeconds,
+      roadSegments: route.roadSegments,
+      deliveryVerified: route.deliveryVerified,
       cameraCount: route.cameraCount,
       summary: this.routeResultText,
       savedAt: Date.now()
@@ -3269,6 +3190,26 @@ export struct MapPage {
     return await pickAvoidBases(this.routeItems, pool, cached)
   }
 
+  /** 清单中的坐标已经对齐到底图，定位时不退出当前路线。 */
+  private async focusRouteCamera(item: MatchedCamera): Promise<void> {
+    const seq: number = this.routePlanSeq
+    const position: GeoPoint = {
+      latitude: item.alignedPosition.latitude,
+      longitude: item.alignedPosition.longitude,
+      coord: CoordSystem.GCJ02
+    }
+    const moved: boolean = await this.engine.moveCameraTo(position, 16)
+    if (this.pageDisposed || seq !== this.routePlanSeq) {
+      return
+    }
+    if (!moved) {
+      this.showToast('地图尚未就绪，请稍后重试', true)
+      return
+    }
+    this.selectMarker(item.data, false, false, true)
+    await this.engine.showSearchHighlight(position)
+  }
+
   /** 路线面板：切换主选方案（重画折线 + 重新比对 + 视野适配） */
   private onSelectRoute(index: number): void {
     if (index < 0 || index >= this.routeItems.length || index === this.routeSelectedIndex) {
@@ -3280,9 +3221,8 @@ export struct MapPage {
     // 一次扫描同时给出"还剩几处"和命中点位：文案与成功标记都从它派生，
     // 不再为了一句文案把同一条路线重扫一遍（点击响应时延直接吃这段）。
     const summary: RouteCameraSummary = RouteService.summarizeRoute(route, this.routeCameraPool)
-    this.routeResultText = describeSelectedRouteByCount(route, summary.count)
-    this.routeResultOk = summary.count === 0
-    this.applyRouteSelection(true, planSeq).catch((err: Object): void => {
+    updateRouteCameraSummary(this, summary, true)
+    this.applyRouteSelection(true, planSeq, summary).catch((err: Object): void => {
       loge('apply route selection threw: ' + sv(err))
     })
   }
@@ -3470,7 +3410,9 @@ export struct MapPage {
       // 顶部浮层：搜索/筛选。整体压在地图上，半透明过渡到底图。
       // 【必须排在捕获层之后】两者同为默认层时按插入顺序比较，顶栏后插入
       // 才能在展开态压住捕获层、正常接住输入框的点击。
-      this.TopBar()
+      if (!this.editingEnd) {
+        this.TopBar()
+      }
 
       // 信息图例：改到底部悬浮，内容过长时横向滚动。
       // 【路线面板打开时让位】图例卡片锚定在页面底部，会与路线面板抢同一块屏幕下沿。
@@ -3567,8 +3509,8 @@ export struct MapPage {
       // 用户已经开了面板就说明用上了，让开即可（"已看过"在弹出时就写进
       // Preferences，重启不会再回来）。
       // 顶部常驻公告条：贴在搜索栏下方，限行/缩放按钮会自动让它（见 topReserved）。
-      // 路线面板展开时收起——面板占到下半屏，公告条的"常驻"没必要跟面板抢注意力。
-      if (!this.routePanelVisible) {
+      // 历史下拉属于顶栏（20），公告（22）会覆盖它。只临时让位，不改变关闭记录或地图布局。
+      if (!this.routePanelVisible && !(this.searchHistoryVisible && this.searchHistoryItems.length > 0)) {
         this.NoticeBar()
       }
       // 公告详情弹窗：点整条打开，覆盖一切
@@ -3723,7 +3665,7 @@ export struct MapPage {
             // 边框与输入框严格对齐，同时面板收起/弹出也不再顶动下面的地图。
             panelAsOverlay: true,
             onHistoryVisibleChange: (visible: boolean) => {
-              this.searchHistoryVisible = visible
+              this.searchHistoryVisible = visible && this.searchExpanded
             },
             onTextChange: (value: string) => {
               this.onSearchTextChange(value)
@@ -3823,7 +3765,9 @@ export struct MapPage {
         destinationName: this.routeDestinationName,
         editingEnd: this.editingEnd,
         editingText: this.editingText,
-        editSuggestions: this.editSuggestions,
+        historyItems: this.searchHistoryItems,
+        onRemoveHistory: (key: string): void => { this.onRemoveSearchHistory(key) },
+        onClearHistory: (): void => { this.onClearSearchHistory() },
         canEditEndpoints: !this.navActive,
         onEditEndpoint: (which: string): void => {
           this.onEditEndpoint(which)
@@ -3877,6 +3821,12 @@ export struct MapPage {
         onSelectRoute: (index: number): void => {
           this.onSelectRoute(index)
         },
+        onSelectCamera: (item: MatchedCamera): void => {
+          this.focusRouteCamera(item).catch((err: Object): void => {
+            loge('focus route camera failed: ' + sv(err))
+            this.showToast('点位定位失败，请重试', true)
+          })
+        },
         onStartPlan: (): void => {
           // 面板底部「开始规划」按钮：真正发起算路。
           // target 已在 prepareRoutePlanningState 里写入 routeTarget，这里复用它即可。
@@ -3899,6 +3849,7 @@ export struct MapPage {
             // 面板可能已被 startNav 收起，异常时补回，否则用户看到的是空白地图
             if (!this.navActive && this.routeItems.length > 0) {
               this.routePanelVisible = true
+              this.routePanelCollapsed = false
             }
           })
         },
@@ -3915,7 +3866,6 @@ export struct MapPage {
     }
     .width('100%')
     .height('100%')
-    // 内容贴底：面板坐落在屏幕下沿，不随内容多少上下浮动
     .justifyContent(FlexAlign.End)
     // 【必须显式给 zIndex，否则面板永远点不到】
     // MapComponent 内部自带一个铺满全屏、clickable=true 的容器（见本文件 2079 行注释），
@@ -4026,9 +3976,10 @@ export struct MapPage {
       // 半宽格子本来就紧，系统字号放大后更容易溢出，所以给字号一个可收缩区间：
       // 放不下时先缩字号（最低 9），而不是裁字。
       Text(label)
+        .layoutWeight(1)
         .fontSize(TEXT_NAV)
         .maxLines(1)
-        .minFontSize(9)
+        .minFontSize('9vp')
         .maxFontSize(TEXT_NAV)
         .heightAdaptivePolicy(TextHeightAdaptivePolicy.MIN_FONT_SIZE_FIRST)
         .fontColor(COLOR_BORDER_TEXT)
@@ -4611,6 +4562,7 @@ export struct MapPage {
           },
           onClose: () => {
             dismissSelectedMarkerState(this)
+            restoreRoutePanelAfterMarker(this)
           }
         })
       }

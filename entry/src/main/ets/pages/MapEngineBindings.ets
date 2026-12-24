@@ -3,6 +3,7 @@ import { CoordSystem, GeoPoint, MapMarkerData, MarkerKind } from '../models/MapD
 import { VerifyStatus } from '../models/RoadModel'
 import { makeLogger } from '../utils/AppLog'
 import { dismissSelectedMarkerState, MarkerSelectionState } from './MapSelectionState'
+import { restoreRoutePanelAfterMarker, RoutePanelCollapseState } from './MapRouteState'
 import { deferMapContentLoad, MapLifecycleHost } from './MapLifecycle'
 import { privacyConsentService } from '../services/PrivacyConsentService'
 
@@ -17,14 +18,13 @@ const log = makeLogger('MapEngineBindings')
  */
 export const LONG_PRESS_MARKER_ID: string = 'map-long-press'
 
-export interface MapPageBindingHost extends MarkerSelectionState, MapLifecycleHost {
+export interface MapPageBindingHost extends MarkerSelectionState, MapLifecycleHost, RoutePanelCollapseState {
   engine: MapEngine
   mapReady: MapReadyState
   mapFailDetail: string
   currentZoom: number
   currentCenter: GeoPoint
   markerCount: number
-  routePanelVisible: boolean
   /** 图层面板（Map Kit 自带底图类型切换）是否展开，点地图空白处时收起 */
   layerPanelVisible: boolean
   /** 底部图例是否收起；点地图空白且无其他浮层可关时置 true，给这一下点击一个可见响应 */
@@ -125,6 +125,8 @@ export function bindEngineCallbacks(page: MapPageBindingHost): void {
     const hadCard: boolean = page.selectedMarker !== null
     if (hadCard) {
       dismissSelectedMarkerState(page)
+      // 点空白关闭信息卡与点 ✕ 一样：若路线面板是因信息卡临时收起，这里恢复显示
+      restoreRoutePanelAfterMarker(page)
     }
     // 图层面板浮在地图上，点地图（拖动/点击空白）即视为看完，顺手收起
     const hadPanel: boolean = page.layerPanelVisible

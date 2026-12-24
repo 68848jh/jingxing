@@ -4,6 +4,7 @@ import { BEIJING_ZOOM } from '../map/MapEngine'
 import { GeoPoint, MapMarkerData, MapMarkerProvider, MarkerFetchResult } from '../models/MapDataSource'
 import { BEIJING_LANDMARKS, LandmarkEntry, landmarkPoint } from '../models/ViolationSmsParser'
 import { SearchHistoryItem, searchHistoryService } from '../services/SearchHistoryService'
+import { usageAnalytics, UsageAction } from '../services/UsageAnalytics'
 import { makeLogger } from '../utils/AppLog'
 import { SearchUiState, updateSearchHistoryBoard, hideSearchHistory, resetSearchHistory } from './MapSearchState'
 import { dismissSelectedMarkerState } from './MapSelectionState'
@@ -32,7 +33,7 @@ export interface SearchActionHost extends SearchUiState, MapPlaceActionHost {
 
 /** 刷新搜索历史候选：输入为空 → 全部历史；有输入 → 匹配项（前缀优先） */
 export function refreshHistory(host: SearchActionHost): void {
-  updateSearchHistoryBoard(host, searchHistoryService.suggest(host.searchText))
+  updateSearchHistoryBoard(host, searchHistoryService.suggest(host.editingEnd ? host.editingText : host.searchText))
 }
 
 /**
@@ -43,6 +44,11 @@ export function refreshHistory(host: SearchActionHost): void {
  * 只更新数据，不再越权改 visible（避免异步 record 回调覆盖 collapseSearch）。
  */
 export function changeSearchText(host: SearchActionHost, value: string): void {
+  // 切换标签时清空关键词也会触发监听，不能打开历史或覆盖起终点候选。
+  if (!host.searchExpanded || host.editingEnd) {
+    hideSearchHistory(host)
+    return
+  }
   const items: SearchHistoryItem[] = searchHistoryService.suggest(value)
   updateSearchHistoryBoard(host, items)
   host.searchHistoryVisible = items.length > 0
@@ -100,6 +106,7 @@ export function submitSearch(host: SearchActionHost, keyword: string): void {
   // 没必要再压屏。系统替用户收起（用户也可在搜索框 ✕ 手动清空内容）。
   // 注意：搜索词不清空——用户可能只是想看看结果，再点回搜索还想继续编辑。
   host.collapseSearch()
+  usageAnalytics.record(UsageAction.SEARCH)
 
   // 有实际搜索动作才记历史：空词、纯空格不算（清空搜索框不该污染历史）
   searchHistoryService.record(kw).then((ok: boolean): void => {

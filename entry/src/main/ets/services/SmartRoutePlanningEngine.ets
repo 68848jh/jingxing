@@ -83,6 +83,7 @@ export interface SmartPlanResult {
 /** 图搜索的一条候选：路径 + 其折线 + 评估结果 */
 export interface GraphCandidate {
   path: GraphPathEx
+  roadSegments: Array<RouteSegment>
   polyline: Array<mapCommon.LatLng>
   evaluation: RouteEvaluation
   /** 比基准多走的里程（米），负值表示更短 */
@@ -90,6 +91,19 @@ export interface GraphCandidate {
   /** 比基准多花的时长（秒） */
   extraDurationS: number
   /** 图搜索是否被截断（信息性，不参与避让判定） */
+  truncated: boolean
+}
+
+/** 单轮图搜索诊断，不包含坐标或用户位置。 */
+export interface GraphSearchDiagnostic {
+  mode: string
+  reason: string
+  searchMs: number
+  evaluationMs: number
+  nodeCount: number
+  edgeCount: number
+  expandedNodes: number
+  candidateCount: number
   truncated: boolean
 }
 
@@ -112,12 +126,23 @@ export class SmartRoutePlanningEngine {
   private readonly sources: Array<RoadSourceLine> = []
   /** 阶段耗时记录 */
   private readonly stageMs: Array<string> = []
+  private readonly searchDiagnostics: Array<GraphSearchDiagnostic> = []
+
+  /** 任一轮预算耗尽都保留该事实；后续失败不能再宣称已搜索完整。 */
+  wasSearchTruncated(): boolean {
+    for (let i = 0; i < this.searchDiagnostics.length; i++) {
+      if (this.searchDiagnostics[i].truncated) {
+        return true
+      }
+    }
+    return false
+  }
 
   constructor(index: CameraSpatialEngine, spec: RouteModeSpec,
     origin: mapCommon.LatLng, destination: mapCommon.LatLng,
-    baseRoutes: Array<RoutePlanItem>, learning?: LearningProfile) {
+    baseRoutes: Array<RoutePlanItem>, evaluator: RouteEvaluationEngine, learning?: LearningProfile) {
     this.index = index
-    this.evaluator = new RouteEvaluationEngine(index)
+    this.evaluator = evaluator
     this.spec = spec
     this.learning = learning
     this.origin = origin
@@ -195,28 +220,45 @@ export class SmartRoutePlanningEngine {
         + ' (graph ' + this.graph.nodeCount() + 'n/' + this.graph.edgeCount() + 'e)')
       return out
     }
+    // 仅对已经耗时较长的后续轮次减少备选数量。保留首次搜索和硬约束的完整预算。
+    let spentMs: number = 0
+    for (let i = 0; i < this.searchDiagnostics.length; i++) {
+      const prev = this.searchDiagnostics[i]
+      spentMs += prev.searchMs + prev.evaluationMs
+    }
+    const limited = spentMs >= 1200 && this.graph.edgeCount() > 2000 && !hardAvoid
+    const requested = limited ? Math.min(k, 2) : k
     const engine: RouteSearchEngine = new RouteSearchEngine(this.graph, this.index, {
       // 先用软代价找低风险的短路线；没有干净解时再禁止风险边，避免长绕行被里程价淘汰
       hardAvoid: hardAvoid,
+      edgeHit: (from: mapCommon.LatLng, to: mapCommon.LatLng, name: string, camera: CameraCandidate): boolean =>
+        this.evaluator.edgeHit(from, to, name, camera),
       // A* 展开上限：开放集已换成二叉堆（见 OpenHeap），单次展开是 O(log n)，
       // 节点太多仍会拖长，所以保留上限兜底。本应用图只有几百个顶点，
       // 3000 次展开足够覆盖任何两点间的搜索。
-      maxExpand: 3000,
+      maxExpand: limited ? Math.min(3000, Math.max(2000, this.graph.nodeCount())) : 3000,
       // 定向禁行：只禁调用方点名的点位（见 RouteSearchOptions.bannedCameraIds）
       bannedCameraIds: bannedIds,
       // 用户历史成功经验：只调整搜索代价，不改变命中判定与最终验收
       learning: this.learning
     })
-    const kResult: RouteSearchResult = await engine.searchKShortest(fromNode, toNode, k)
+    const kResult: RouteSearchResult = await engine.searchKShortest(fromNode, toNode, requested)
     const paths: Array<GraphPathEx> = kResult.paths
-    const truncated: boolean = kResult.truncated
+    const truncated: boolean = kResult.truncated || requested < k
     const searchMs: number = Date.now() - t0
+    const diagnostic: GraphSearchDiagnostic = {
+      mode: hardAvoid ? 'hard' : (bannedIds.length > 0 ? 'targeted' : 'soft'),
+      reason: truncated ? 'partial' : kResult.reason, searchMs: searchMs, evaluationMs: 0,
+      nodeCount: this.graph.nodeCount(), edgeCount: this.graph.edgeCount(),
+      expandedNodes: kResult.expandedNodes, candidateCount: paths.length, truncated: truncated
+    }
+    this.searchDiagnostics.push(diagnostic)
     const searchKind: string = hardAvoid ? 'hardGraphSearch'
       : (bannedIds.length > 0 ? 'bannedGraphSearch' : 'graphSearch')
     this.stageMs.push(searchKind + '=' + paths.length + 'path/' + searchMs + 'ms')
     // 单条 A* 的耗时拆开看：Yen 内部 N 次 A*，这条日志用来判断慢在算法还是图规模
     logi('graph search timing: mode=' + (hardAvoid ? 'hard'
-      : (bannedIds.length > 0 ? 'banned(' + bannedIds.length + ')' : 'soft')) + ', k=' + k
+      : (bannedIds.length > 0 ? 'banned(' + bannedIds.length + ')' : 'soft')) + ', k=' + requested + '/' + k
       + ' total=' + searchMs + 'ms'
       + ', nodes=' + this.graph.nodeCount() + ', edges=' + this.graph.edgeCount()
       + ', reason=' + kResult.reason + ', expanded=' + kResult.expandedNodes
@@ -230,9 +272,13 @@ export class SmartRoutePlanningEngine {
       if (polyline.length < 2) {
         continue
       }
-      const ev: RouteEvaluation = this.evaluator.evaluate(polyline)
+      const evalT0: number = Date.now()
+      const roads = this.pathSegments(paths[i])
+      const ev: RouteEvaluation = this.evaluator.evaluate(polyline, roads)
+      diagnostic.evaluationMs += Date.now() - evalT0
       out.push({
         path: paths[i],
+        roadSegments: roads,
         polyline: polyline,
         evaluation: ev,
         extraLengthM: ev.lengthM - this.baseLengthM,
@@ -241,7 +287,7 @@ export class SmartRoutePlanningEngine {
       })
       logi('graph path[' + i + ']: ' + Math.round(ev.lengthM) + 'm/'
         + Math.round(this.totalDurationS(paths[i], ev.lengthM)) + 's, hits=' + ev.hitCount
-        + ', near=' + ev.nearCount + ', clear=' + Math.round(Math.min(ev.clearM, 99999))
+         + ', clear=' + Math.round(Math.min(ev.clearM, 99999))
         + 'm, risk=' + Math.round(ev.riskCost) + ', cost=' + Math.round(paths[i].totalCost)
         + SmartRoutePlanningEngine.describeRoads(this.graph, paths[i]))
       // 每条候选评估完让出一帧：evaluate 是"点位 × 折线段"的同步投影，
@@ -474,7 +520,7 @@ export class SmartRoutePlanningEngine {
     return true
   }
 
-  /** 粗判重：点数 + 首尾点一致视为同一条源折线 */
+  /** 同起终点同点数也可能走不同支路；仅丢弃完全相同的建图源 */
   private hasSourceLine(line: RoadSourceLine): boolean {
     for (let j = 0; j < this.sources.length; j++) {
       const old: Array<mapCommon.LatLng> = this.sources[j].polyline
@@ -482,34 +528,39 @@ export class SmartRoutePlanningEngine {
         && old[0].latitude === line.polyline[0].latitude
         && old[0].longitude === line.polyline[0].longitude
         && old[old.length - 1].latitude === line.polyline[line.polyline.length - 1].latitude
-        && old[old.length - 1].longitude === line.polyline[line.polyline.length - 1].longitude) {
+        && old[old.length - 1].longitude === line.polyline[line.polyline.length - 1].longitude
+        && JSON.stringify(this.sources[j]) === JSON.stringify(line)) {
         return true
       }
     }
     return false
   }
 
-  /** 把一条图候选转成指标完整的 RoutePlanItem；成功交付前仍须经 navi 验证。 */
-  toPlanItem(cand: GraphCandidate, base: RoutePlanItem): RoutePlanItem {
+  private pathSegments(path: GraphPathEx): Array<RouteSegment> {
     const segments: Array<RouteSegment> = []
-    if (cand.path.nodes.length > 0) {
-      const first = this.graph.node(cand.path.nodes[0]).position
+    if (path.nodes.length > 0) {
+      const first = this.graph.node(path.nodes[0]).position
       if (CameraSpatialEngine.planeDist2M(this.origin, first) > 0) {
         segments.push({ name: '', action: '', start: this.origin, end: first })
       }
     }
-    for (let i = 0; i < cand.path.edges.length; i++) {
-      const e = this.graph.edge(cand.path.edges[i])
+    for (let i = 0; i < path.edges.length; i++) {
+      const e = this.graph.edge(path.edges[i])
       const from = this.graph.node(e.from).position
       const to = this.graph.node(e.to).position
       segments.push({ name: e.roadName, action: '', start: from, end: to })
     }
-    if (cand.path.nodes.length > 0) {
-      const last = this.graph.node(cand.path.nodes[cand.path.nodes.length - 1]).position
+    if (path.nodes.length > 0) {
+      const last = this.graph.node(path.nodes[path.nodes.length - 1]).position
       if (CameraSpatialEngine.planeDist2M(last, this.destination) > 0) {
         segments.push({ name: '', action: '', start: last, end: this.destination })
       }
     }
+    return segments
+  }
+
+  /** 把一条图候选转成指标完整的 RoutePlanItem；成功交付前仍须经 navi 验证。 */
+  toPlanItem(cand: GraphCandidate, base: RoutePlanItem): RoutePlanItem {
     return {
       distanceMeters: Math.round(cand.evaluation.lengthM),
       durationSeconds: Math.round(this.totalDurationS(cand.path, cand.evaluation.lengthM)),
@@ -523,7 +574,7 @@ export class SmartRoutePlanningEngine {
       avoidFailed: cand.evaluation.hitCount > 0,
       avoidedCount: 0,
       remainingActiveCameras: cand.evaluation.hitCount,
-      roadSegments: segments
+      roadSegments: cand.roadSegments
     }
   }
 
@@ -536,7 +587,7 @@ export class SmartRoutePlanningEngine {
       }
       s += this.stageMs[i]
     }
-    return s
+    return s + ', graphDiagnostics=' + JSON.stringify(this.searchDiagnostics)
   }
 }
 

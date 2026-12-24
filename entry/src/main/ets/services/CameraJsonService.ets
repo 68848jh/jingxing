@@ -27,6 +27,8 @@
  * - verifyStatus 保持 PENDING：数据源是整理数据，逐点核实状态不由映射推导。
  * - 数据量级：六千余条点位，地图渲染走 Map Kit 原生聚合（ClusterOverlay），
  *   本服务只负责加载与模型转换，不感知渲染方式。
+ * - 当前政策兼容映射：延庆区原 iconType='2' 的六环内进京证点位按六环外进京证处理；
+ *   仅转换这一类，早晚高峰/待确认/其他类型保持原值。
  */
 
 import { parseFirstSeenAt } from '../models/CameraRecency'
@@ -57,6 +59,16 @@ const RAWFILE_NAME: string = 'cameras.json'
 /** 每日更新下载下来的数据存放位置：<沙箱>/files/camera_data/cameras.json */
 const DATA_DIR: string = 'camera_data'
 const CACHE_NAME: string = 'cameras.json'
+
+/**
+ * 延庆区执法口径调整后的兼容映射。
+ * 数据服务尚未同步时，内置包和沙箱缓存也必须使用同一套分类；
+ * 只改原六环内类型，不能把待确认或早晚高峰点位强行归为六环外。
+ */
+export function normalizeCameraIconType(roadName: string, iconType: string): string {
+  const name: string = roadName.replace(/【[^】]*】/g, '').trim()
+  return iconType === '2' && name.startsWith('延庆') ? '6' : iconType
+}
 
 function logi(msg: string): void {
   hilog.info(DOMAIN, TAG, '%{public}s', msg)
@@ -403,7 +415,8 @@ export class CameraJsonService {
    */
   private static resolveIconSemantics(p: CameraPoint): CameraIconSemantics {
     const inShunyi: boolean = p.roadName.indexOf('顺义') >= 0
-    switch (p.iconType) {
+    const iconType: string = normalizeCameraIconType(p.roadName, p.iconType)
+    switch (iconType) {
       case '1':
         return {
           types: [EnforcementType.PEAK_HOURS],
@@ -438,7 +451,7 @@ export class CameraJsonService {
         return {
           types: [],
           status: CameraPointStatus.UNCERTAIN,
-          description: '图标类型未约定（iconType=' + p.iconType + '），待核实'
+          description: '图标类型未约定（iconType=' + iconType + '），待核实'
         }
     }
   }

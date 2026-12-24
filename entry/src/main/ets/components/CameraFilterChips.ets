@@ -33,7 +33,9 @@ export struct CameraFilterChips {
     Row() {
       ForEach(CAMERA_FILTERS, (filter: CameraFilterKind) => {
         Text(cameraFilterLabel(filter))
-          .fontSize(TEXT_CHIP_TIGHT)
+          .minFontSize('8vp')
+          .maxFontSize(TEXT_CHIP_TIGHT)
+          .heightAdaptivePolicy(TextHeightAdaptivePolicy.MIN_FONT_SIZE_FIRST)
           .fontWeight(this.filter === filter ? FontWeight.Medium : FontWeight.Normal)
           .fontColor(this.filter === filter ? COLOR_TEXT_ON_COLOR : COLOR_TEXT_PRIMARY)
           .backgroundColor(this.filter === filter ? COLOR_ACCENT : Color.Transparent)

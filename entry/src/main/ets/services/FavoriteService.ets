@@ -16,6 +16,7 @@ import { common } from '@kit.AbilityKit'
 import { hilog } from '@kit.PerformanceAnalysisKit'
 import { FavoriteItem, FavoriteType, RouteFavoritePayload, buildFavoriteId } from '../models/FavoriteModel'
 import { GeoPoint } from '../models/MapDataSource'
+import { usageAnalytics, UsageAction } from './UsageAnalytics'
 
 const DOMAIN: number = 0x0001
 const TAG: string = 'FavoriteService'
@@ -82,7 +83,8 @@ export class FavoriteService {
    */
   async add(type: FavoriteType, bizId: string, title: string, subtitle: string,
     position?: GeoPoint, route?: RouteFavoritePayload): Promise<boolean> {
-    return this.enqueue((): boolean => {
+    let inserted: boolean = false
+    const saved = await this.enqueue((): boolean => {
       const id: string = buildFavoriteId(type, bizId)
       if (this.items.some((item: FavoriteItem) => item.id === id)) {
         return true
@@ -101,8 +103,13 @@ export class FavoriteService {
         item.route = route
       }
       this.items = this.items.concat([item])
+      inserted = true
       return true
     })
+    if (saved && inserted) {
+      usageAnalytics.record(UsageAction.FAVORITE)
+    }
+    return saved
   }
 
   /** 取消收藏。返回是否成功。 */

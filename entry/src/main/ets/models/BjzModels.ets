@@ -202,3 +202,23 @@ export function formatBjzDate(timeMs: number): string {
 export function dayStartOffset(baseMs: number, offsetDays: number): number {
   return baseMs + offsetDays * DAY_MS
 }
+
+/** 仅展示本次查询返回的记录，不持久化车牌和申请信息。 */
+export function permitHistory(records: Array<BjzPermitRecord>, vehicle: BjzVehicle,
+  type?: BjzPermitType): Array<BjzPermitRecord> {
+  const result: Array<BjzPermitRecord> = []
+  const seen = new Set<string>()
+  for (let i = 0; i < records.length; i++) {
+    const r = records[i]
+    if (r.vId !== vehicle.vId || r.hphm !== vehicle.hphm || (type !== undefined && r.permitType !== type)) {
+      continue
+    }
+    const key = JSON.stringify([r.applyId, r.permitType, r.jjzzl, r.effectiveTime, r.expireTime, r.status, r.rejectReason ?? ''])
+    if (!seen.has(key)) {
+      seen.add(key)
+      result.push(r)
+    }
+  }
+  return result.sort((a: BjzPermitRecord, b: BjzPermitRecord): number =>
+    parseBjzTime(b.effectiveTime) - parseBjzTime(a.effectiveTime))
+}

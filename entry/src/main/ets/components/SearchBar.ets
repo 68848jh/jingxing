@@ -6,8 +6,8 @@
  *   - 点击键盘搜索键 / 右侧放大镜触发 onSubmit 提交搜索
  *   - 有内容时显示清空按钮
  *
- * 【搜索历史】只在"已经输入了内容"时，在搜索框下方浮出补全面板：
- *   - 输入为空 → 不弹面板：点搜索框是为了打字，先糊一屏历史只会挡住地图
+ * 【搜索历史】仅在输入框展开时显示：
+ *   - 主动打开搜索时输入为空 → 展示全部历史
  *   - 已有输入 → 展示匹配的历史词（前缀命中优先，其次包含命中）
  *   - 点条目直接发起搜索（与手动输入一致），并把自己的文字填回输入框
  *   - 每条右侧有 ✕ 可单独删除，面板底部有"清空"
@@ -18,11 +18,9 @@
 
 import {
   COLOR_ACCENT,
-  COLOR_DIVIDER,
   COLOR_GLASS_BORDER,
   COLOR_TEXT_MUTED,
   COLOR_TEXT_PRIMARY,
-  COLOR_TEXT_SEARCH_ICON,
   COLOR_TEXT_SECONDARY,
   GLASS_FLOAT_SHADOW,
   SIZE_GLASS_BORDER_WIDTH,
@@ -40,8 +38,7 @@ import { SearchHistoryItem } from '../services/SearchHistoryService'
 import { BusinessError, pasteboard } from '@kit.BasicServicesKit'
 import { hilog } from '@kit.PerformanceAnalysisKit'
 
-/** 下拉面板最多显示几条：再多就要滚动，反而不好点 */
-const HISTORY_VISIBLE_MAX: number = 8
+import { SearchGlyph, SearchHistoryPanel } from './SearchHistoryPanel'
 
 @Component
 export struct SearchBar {
@@ -158,14 +155,7 @@ export struct SearchBar {
    * 输入有内容时只是把列表筛成匹配项，面板照常显示。
    */
   private panelVisible(): boolean {
-    return this.showHistory && this.historyItems.length > 0
-  }
-
-  /** 实际渲染的条目（超出上限截断） */
-  private visibleItems(): SearchHistoryItem[] {
-    return this.historyItems.length > HISTORY_VISIBLE_MAX
-      ? this.historyItems.slice(0, HISTORY_VISIBLE_MAX)
-      : this.historyItems
+    return (!this.iconOnly || this.expanded) && this.showHistory && this.historyItems.length > 0
   }
 
   private submit(): void {
@@ -263,42 +253,6 @@ export struct SearchBar {
     this.onPickHistory(item)
   }
 
-  /**
-   * 放大镜图标。
-   *
-   * 【为什么不用 "⌕" 字形】它是文字字形，不是图标：字形中心比同一行的
-   * 中文文字中心低 5~6px，容器居中、padding-bottom、offset 都试过，
-   * 每次都是"看着调好、换个字号又歪"，因为偏的是字形内部的绘制位置，
-   * 不在布局盒子上。这里改成两个几何图形叠出来：一个圆环 + 一根斜柄，
-   * 纯几何图形没有基线概念，跟任何高度的文字并排都能真居中。
-   */
-  @Builder
-  SearchGlyph(size: number) {
-    Stack() {
-      // 镜头圆环：略向左上偏，给右下角的柄让出位置
-      Circle()
-        .width(size * 0.62)
-        .height(size * 0.62)
-        .fill(Color.Transparent)
-        .stroke(COLOR_TEXT_SEARCH_ICON)
-        .strokeWidth(size * 0.1)
-        .offset({ x: -size * 0.1, y: -size * 0.05 })
-
-      // 镜柄：45° 斜线，从圆环右下缘伸出。
-      // 粗细与圆环同宽，太细会让放大镜看着像"圆圈带个小尾巴"。
-      Line()
-        .width(size * 0.34)
-        .height(size * 0.34)
-        .startPoint([0, size * 0.34])
-        .endPoint([size * 0.34, 0])
-        .stroke(COLOR_TEXT_SEARCH_ICON)
-        .strokeWidth(size * 0.1)
-        .offset({ x: size * 0.18, y: size * 0.21 })
-    }
-    .width(size)
-    .height(size)
-  }
-
   build() {
     Column() {
       // 搜索框本体（折叠胶囊 / 展开输入框）。
@@ -357,7 +311,7 @@ export struct SearchBar {
       // 图标改用几何图形绘制（见 SearchGlyph），与文字天然居中对齐。
       if (this.iconOnly && !this.expanded) {
         Row({ space: 4 }) {
-          this.SearchGlyph(TEXT_ICON_SEARCH_SMALL)
+          SearchGlyph(TEXT_ICON_SEARCH_SMALL)
 
           Text('搜索')
             .fontSize(TEXT_CAPTION_SMALL)
@@ -389,7 +343,7 @@ export struct SearchBar {
           // 点击沿用"提交搜索"，与输入框右侧的放大镜行为一致。
           // @Builder 调用返回 void，不能链式接 .onClick，必须外包一层容器接事件。
           Row() {
-            this.SearchGlyph(TEXT_ICON_SEARCH)
+            SearchGlyph(TEXT_ICON_SEARCH)
           }
           .width(SIZE_ICON_TOUCH)
           .height(SIZE_ICON_TOUCH)
@@ -513,75 +467,15 @@ export struct SearchBar {
   @Builder
   HistoryPanel() {
     Column() {
-      Row() {
-        Text('搜索历史')
-          .fontSize(TEXT_CAPTION_SMALL)
-          .fontColor(COLOR_TEXT_MUTED)
-
-        Blank()
-
-        Text('清空')
-          .fontSize(TEXT_CAPTION_SMALL)
-          .fontColor(COLOR_TEXT_SECONDARY)
-          .padding({ left: 8, right: 8, top: 4, bottom: 4 })
-          .clickEffect({ level: ClickEffectLevel.LIGHT })
-          .onClick(() => {
-            this.onHistoryVisibleChange(false)
-            this.onClearHistory()
-          })
-      }
-      .width('100%')
-      .padding({ left: 14, right: 10, top: 10, bottom: 6 })
-
-      Divider()
-        .strokeWidth(0.5)
-        .color(COLOR_DIVIDER)
-
-      ForEach(this.visibleItems(), (item: SearchHistoryItem) => {
-        Row() {
-          // 历史条目前缀与上方输入框保持同样的功能图标尺寸。
-          this.SearchGlyph(SIZE_ICON)
-
-          Text(item.text)
-            .fontSize(TEXT_INPUT)
-            .fontColor(COLOR_TEXT_PRIMARY)
-            .maxLines(1)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
-            .layoutWeight(1)
-            .margin({ left: 8 })
-
-          Text('✕')
-            .fontSize(SIZE_ICON)
-            .fontColor(COLOR_TEXT_MUTED)
-            .width(SIZE_ICON_TOUCH)
-            .height(SIZE_ICON_TOUCH)
-            .textAlign(TextAlign.Center)
-            .borderRadius(SIZE_ICON_TOUCH / 2)
-            .clickEffect({ level: ClickEffectLevel.LIGHT })
-            .onClick(() => {
-              this.onRemoveHistory(item.key)
-            })
+      SearchHistoryPanel({
+        historyItems: this.historyItems,
+        onPickHistory: (item: SearchHistoryItem): void => { this.pick(item) },
+        onRemoveHistory: this.onRemoveHistory,
+        onClearHistory: (): void => {
+          this.onHistoryVisibleChange(false)
+          this.onClearHistory()
         }
-        .width('100%')
-        .height(48)
-        .padding({ left: 14, right: 8 })
-        .alignItems(VerticalAlign.Center)
-        .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.98 })
-        .onClick(() => {
-          this.pick(item)
-        })
-      }, (item: SearchHistoryItem) => item.key)
-
-      // 超出上限时提示还有几条，避免用户以为历史丢了
-      if (this.historyItems.length > HISTORY_VISIBLE_MAX) {
-        Text('还有 ' + (this.historyItems.length - HISTORY_VISIBLE_MAX) + ' 条历史，继续输入可筛选')
-          .fontSize(TEXT_CAPTION_SMALL)
-          .fontColor(COLOR_TEXT_MUTED)
-          .width('100%')
-          .padding({ left: 14, top: 6, bottom: 10 })
-      } else {
-        Blank().height(6)
-      }
+      })
     }
     // 【宽度只在流里写 100%】overlay 里的子组件按"最大约束"测量，
     // width('100%') 会铺满整屏而不是对齐输入框，所以 overlay 挂载时交给内容撑开。

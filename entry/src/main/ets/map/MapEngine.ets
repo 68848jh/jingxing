@@ -1268,6 +1268,7 @@ export class MapEngine {
           }
         }
       }
+      this.onCameraIdle(ctrl)
       logi('route lines drawn: alt=' + (this.routePolylines.length - 2) + ' primary=1')
       return true
     } catch (err) {
@@ -1343,7 +1344,11 @@ export class MapEngine {
         logw('route line remove failed: ' + sv(err))
       }
     }
+    const hadRoute: boolean = this.routePolylines.length > 0
     this.routePolylines = []
+    if (hadRoute && this.ctrl !== undefined && this.currentLodTier >= 0) {
+      this.onCameraIdle(this.ctrl)
+    }
     this.clearRouteDestMarker()
     this.clearRouteOriginMarker()
     this.clearNavProgressLine()
@@ -2351,7 +2356,7 @@ export class MapEngine {
       this.scheduleIdleRender()
       return
     }
-    const target: number = resolveLodTier(this.readZoom(ctrl), this.currentLodTier)
+    const target: number = resolveLodTier(this.readZoom(ctrl), this.currentLodTier, this.routePolylines.length > 0)
     if (target === this.currentLodTier) {
       return
     }
@@ -2487,7 +2492,7 @@ export class MapEngine {
       this.lodAppliedSrc = null
     }
     const tiers: Array<Array<MapMarkerData>> = this.lodTiersFor(result.markers)
-    const tier: number = resolveLodTier(zoom, this.currentLodTier)
+    const tier: number = resolveLodTier(zoom, this.currentLodTier, this.routePolylines.length > 0)
     if (tier === this.currentLodTier && this.lodAppliedSrc === result.markers
       && this.lodAppliedFilter === this.cameraFilter) {
       this.emitMarkerCount()
